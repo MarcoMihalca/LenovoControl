@@ -33,9 +33,9 @@ use crate::ui::fans::{render_fans_tab, FanUiAction};
 use crate::ui::hardware_tab::{render_hardware_tab, HardwareUiAction};
 use crate::ui::icons::{draw_icon, paint_icon, IconKind};
 use crate::ui::theme::{
-    apply_loq_theme, icon_button, mode_color, status_badge, ACCENT_OK, ACCENT_PERFORMANCE,
-    ACCENT_QUIET, ACCENT_WARN, BG_ACTIVE, BG_CANVAS, BG_HOVER, BG_SIDEBAR, BG_WELL, BORDER_STRONG,
-    BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+    apply_loq_theme, icon_button, mode_color, status_badge, toggle_switch, ACCENT_CUSTOM,
+    ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN, BG_ACTIVE, BG_CANVAS, BG_CARD,
+    BG_HOVER, BG_SIDEBAR, BG_WELL, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +67,7 @@ pub struct LoqApp {
     draft_limits: BTreeMap<u32, u32>,
     diagnostic_text: String,
     pending_gpu_reboot_mode: Option<GpuWorkingMode>,
+    show_custom_editor: bool,
     status_toast: Option<(String, bool, Instant)>,
 }
 
@@ -134,6 +135,7 @@ impl LoqApp {
             draft_limits,
             diagnostic_text,
             pending_gpu_reboot_mode: None,
+            show_custom_editor: false,
             status_toast: None,
         }
     }
@@ -544,41 +546,18 @@ impl eframe::App for LoqApp {
                     ui.add_space(10.0);
                 }
 
-                // Transient Status Toast (6 seconds)
-                if let Some((ref msg, is_err, ts)) = self.status_toast.clone() {
-                    if ts.elapsed() < Duration::from_secs(6) {
-                        let color = if is_err { ACCENT_PERFORMANCE } else { ACCENT_OK };
-                        let icon = if is_err {
-                            IconKind::Warning
-                        } else {
-                            IconKind::Check
-                        };
-                        Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 20))
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 120),
-                            ))
-                            .corner_radius(CornerRadius::same(7))
-                            .inner_margin(Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    draw_icon(ui, icon, 14.0, color);
-                                    ui.label(RichText::new(msg).size(12.5).color(color));
-                                });
-                            });
-                        ui.add_space(10.0);
-                    } else {
-                        self.status_toast = None;
-                    }
-                }
-
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.tab {
                         Tab::Dashboard => {
                             let mut actions = Vec::new();
-                            render_dashboard(ui, &self.snap, &tel_snapshot, &mut actions);
+                            render_dashboard(
+                                ui,
+                                &self.snap,
+                                &tel_snapshot,
+                                self.config.ai_engine_balanced,
+                                &mut actions,
+                            );
                             for act in actions {
                                 match act {
                                     DashboardAction::SetPowerMode(m) => {
@@ -586,6 +565,14 @@ impl eframe::App for LoqApp {
                                             Ok(actual) => {
                                                 self.snap.gamezone_state.power_mode = Some(actual);
                                                 self.viewed_fan_mode = actual;
+                                                if actual == PowerMode::Balanced
+                                                    && self.config.ai_engine_balanced
+                                                    && self.snap.gamezone_caps.ai_mode_supported
+                                                {
+                                                    if let Ok(sub) = self.hw.set_ai_engine(true) {
+                                                        self.snap.gamezone_state.intelligent_submode = sub;
+                                                    }
+                                                }
                                                 if actual != m {
                                                     self.notify(
                                                         format!(
@@ -607,6 +594,29 @@ impl eframe::App for LoqApp {
                                             }
                                         }
                                     }
+                                    DashboardAction::SetAiEngine(enabled) => {
+                                        match self.hw.set_ai_engine(enabled) {
+                                            Ok(sub) => {
+                                                self.snap.gamezone_state.intelligent_submode = sub;
+                                                self.config.ai_engine_balanced = enabled;
+                                                let _ = self.config.save();
+                                                self.notify(
+                                                    if enabled {
+                                                        "AI Engine (Balanced) -> PORNIT"
+                                                    } else {
+                                                        "AI Engine (Balanced) -> Oprit"
+                                                    },
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.notify(format!("Eroare AI Engine: {e}"), true)
+                                            }
+                                        }
+                                    }
+                                    DashboardAction::OpenCustomEditor => {
+                                        self.show_custom_editor = true;
+                                    }
                                     DashboardAction::SetFullSpeed(v) => {
                                         match self.hw.set_fan_full_speed(v) {
                                             Ok(actual) => {
@@ -614,6 +624,9 @@ impl eframe::App for LoqApp {
                                                 if actual {
                                                     self.snap.gamezone_state.power_mode =
                                                         Some(PowerMode::Custom);
+                                                    self.viewed_fan_mode = PowerMode::Custom;
+                                                } else {
+                                                    self.snap.gamezone_state.fan_cooling_boost = false;
                                                 }
                                                 self.notify(
                                                     if actual {
@@ -718,6 +731,10 @@ impl eframe::App for LoqApp {
                                                 if actual {
                                                     self.snap.gamezone_state.power_mode =
                                                         Some(PowerMode::Custom);
+                                                    self.viewed_fan_mode = PowerMode::Custom;
+                                                } else {
+                                                    self.snap.gamezone_state.fan_cooling_boost =
+                                                        false;
                                                 }
                                                 self.notify(
                                                     if actual {
@@ -733,11 +750,31 @@ impl eframe::App for LoqApp {
                                             }
                                         }
                                     }
+                                    FanUiAction::SetFanCoolingBoost(v) => {
+                                        match self.hw.set_fan_cooling_boost(v) {
+                                            Ok(actual) => {
+                                                self.snap.gamezone_state.fan_cooling_boost = actual;
+                                                self.notify(
+                                                    if actual {
+                                                        "Max Boost (BIOS SetFanCooling) PORNIT"
+                                                    } else {
+                                                        "Max Boost (BIOS) oprit"
+                                                    },
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.notify(format!("Eroare Max Boost: {e}"), true)
+                                            }
+                                        }
+                                    }
                                     FanUiAction::ApplyCurve(curve) => {
-                                        match self.hw.apply_custom_fan_curve(&curve) {
+                                        let ladder = self.snap.bios_default_curve.rpm_points;
+                                        match self.hw.apply_custom_fan_curve(&curve, &ladder) {
                                             Ok(()) => {
                                                 self.snap.gamezone_state.power_mode =
                                                     Some(PowerMode::Custom);
+                                                self.snap.gamezone_state.fan_full_speed = false;
                                                 self.snap.active_fan_curve = curve;
                                                 self.notify(
                                                     "Curba de ventilatoare a fost aplicată în Custom Mode.",
@@ -777,7 +814,11 @@ impl eframe::App for LoqApp {
                                     }
                                     FanUiAction::ResetToBiosDefault => {
                                         self.fan_curve = self.snap.bios_default_curve.clone();
-                                        match self.hw.apply_custom_fan_curve(&self.fan_curve) {
+                                        let ladder = self.snap.bios_default_curve.rpm_points;
+                                        match self
+                                            .hw
+                                            .apply_custom_fan_curve(&self.fan_curve, &ladder)
+                                        {
                                             Ok(()) => self.notify(
                                                 "Curba a fost resetată la valorile implicite BIOS.",
                                                 false,
@@ -1192,6 +1233,294 @@ impl eframe::App for LoqApp {
                         }
                     });
                 });
+        }
+
+        // Quick Custom Mode Editor modal (opened from Custom card "Editează" button)
+        if self.show_custom_editor {
+            let mut open = self.show_custom_editor;
+            let mut open_fans = false;
+            let mut toggle_fs: Option<bool> = None;
+            let mut apply_all = false;
+            let mut reset_defaults = false;
+
+            egui::Window::new("Configurare Mod Custom")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(560.0, 440.0))
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let fs = self.snap.gamezone_state.fan_full_speed;
+                        let fs_enabled = live_on_ac || fs;
+                        draw_icon(
+                            ui,
+                            IconKind::Fan,
+                            14.0,
+                            if fs { ACCENT_PERFORMANCE } else { ACCENT_QUIET },
+                        );
+                        ui.label(
+                            RichText::new("Full Speed")
+                                .size(12.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        if toggle_switch(ui, fs, fs_enabled).clicked() && fs_enabled {
+                            toggle_fs = Some(!fs);
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(
+                                ui,
+                                IconKind::Fan,
+                                "Editează Curba Ventilatoare",
+                                Some(ACCENT_CUSTOM),
+                                true,
+                            )
+                            .clicked()
+                            {
+                                open_fans = true;
+                            }
+                        });
+                    });
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    if self.snap.power_limits.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "Nu s-au detectat limite configurabile în LENOVO_CAPABILITY_DATA_01.",
+                            )
+                            .color(ACCENT_WARN),
+                        );
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("custom_modal_limits")
+                            .max_height(315.0)
+                            .show(ui, |ui| {
+                                for spec in &self.snap.power_limits {
+                                    let entry = self
+                                        .draft_limits
+                                        .entry(spec.id)
+                                        .or_insert(spec.current_value);
+                                    let dirty = *entry != spec.current_value;
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&spec.name)
+                                                .size(12.5)
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        if dirty {
+                                            status_badge(ui, "Modificat", ACCENT_QUIET);
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Curent {}{}  ·  Def {}{}",
+                                                        spec.current_value,
+                                                        spec.unit,
+                                                        spec.default_value,
+                                                        spec.unit
+                                                    ))
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(TEXT_MUTED),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.horizontal(|ui| {
+                                        let mut val = *entry;
+                                        let slider = egui::Slider::new(&mut val, spec.min..=spec.max)
+                                            .step_by(spec.step.max(1) as f64)
+                                            .suffix(spec.unit);
+                                        if ui.add_enabled(live_on_ac, slider).changed() {
+                                            *entry = spec.snap_value(val);
+                                        }
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "[{}..{} {}]",
+                                                spec.min, spec.max, spec.unit
+                                            ))
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(TEXT_MUTED),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                            });
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if icon_button(
+                                ui,
+                                IconKind::Check,
+                                "Aplică Toate Limitele",
+                                Some(ACCENT_CUSTOM),
+                                live_on_ac,
+                            )
+                            .clicked()
+                            {
+                                apply_all = true;
+                            }
+                            if icon_button(
+                                ui,
+                                IconKind::Reset,
+                                "Reset Default BIOS",
+                                None,
+                                live_on_ac,
+                            )
+                            .clicked()
+                            {
+                                reset_defaults = true;
+                            }
+                        });
+                    }
+                });
+
+            self.show_custom_editor = open;
+            if open_fans {
+                self.show_custom_editor = false;
+                self.viewed_fan_mode = PowerMode::Custom;
+                self.tab = Tab::Fans;
+            }
+            if let Some(v) = toggle_fs {
+                match self.hw.set_fan_full_speed(v) {
+                    Ok(actual) => {
+                        self.snap.gamezone_state.fan_full_speed = actual;
+                        if actual {
+                            self.snap.gamezone_state.power_mode = Some(PowerMode::Custom);
+                            self.viewed_fan_mode = PowerMode::Custom;
+                        } else {
+                            self.snap.gamezone_state.fan_cooling_boost = false;
+                        }
+                        self.notify(
+                            if actual {
+                                "Full Speed PORNIT"
+                            } else {
+                                "Full Speed oprit"
+                            },
+                            false,
+                        );
+                    }
+                    Err(e) => self.notify(format!("Eroare Full Speed: {e}"), true),
+                }
+            }
+            if apply_all {
+                let specs = self.snap.power_limits.clone();
+                let mut ok_count = 0usize;
+                let mut last_err = None;
+                for spec in specs {
+                    let val = self
+                        .draft_limits
+                        .get(&spec.id)
+                        .copied()
+                        .unwrap_or(spec.current_value);
+                    match self.hw.set_power_limit(&spec, val) {
+                        Ok(applied) => {
+                            ok_count += 1;
+                            if let Some(s) =
+                                self.snap.power_limits.iter_mut().find(|s| s.id == spec.id)
+                            {
+                                s.current_value = applied;
+                            }
+                        }
+                        Err(e) => last_err = Some(e.to_string()),
+                    }
+                }
+                self.snap.gamezone_state.power_mode = Some(PowerMode::Custom);
+                if let Some(err) = last_err {
+                    self.notify(format!("Aplicat {ok_count} limite; eroare: {err}"), true);
+                } else {
+                    self.notify(format!("Toate cele {ok_count} limite au fost aplicate."), false);
+                }
+            }
+            if reset_defaults {
+                let specs = self.snap.power_limits.clone();
+                for spec in specs {
+                    self.draft_limits.insert(spec.id, spec.default_value);
+                    let _ = self.hw.set_power_limit(&spec, spec.default_value);
+                }
+                self.refresh_hardware();
+                self.notify("Limitele au fost resetate la Default BIOS.", false);
+            }
+        }
+
+        // Floating Bottom-Right Status Toast Overlay (non-disruptive, zero layout shift)
+        if let Some((ref msg, is_err, ts)) = self.status_toast.clone() {
+            let elapsed = ts.elapsed();
+            let total = Duration::from_millis(4500);
+            if elapsed < total {
+                let remaining = total.saturating_sub(elapsed);
+                ctx.request_repaint_after(remaining.min(Duration::from_millis(200)));
+
+                let color = if is_err { ACCENT_PERFORMANCE } else { ACCENT_OK };
+                let icon = if is_err {
+                    IconKind::Warning
+                } else {
+                    IconKind::Check
+                };
+                let mut dismiss = false;
+
+                egui::Area::new(egui::Id::new("loq_bottom_right_toast"))
+                    .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
+                    .order(egui::Order::Foreground)
+                    .interactable(true)
+                    .show(ctx, |ui| {
+                        Frame::new()
+                            .fill(BG_CARD)
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 165),
+                            ))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(12, 9))
+                            .shadow(egui::Shadow {
+                                offset: [0, 6],
+                                blur: 18,
+                                spread: 0,
+                                color: Color32::from_black_alpha(130),
+                            })
+                            .show(ui, |ui| {
+                                ui.set_max_width(360.0);
+                                ui.horizontal(|ui| {
+                                    draw_icon(ui, icon, 15.0, color);
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(msg)
+                                            .size(12.5)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    ui.add_space(6.0);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("×").size(13.0).color(TEXT_MUTED),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        dismiss = true;
+                                    }
+                                });
+                            });
+                    });
+
+                if dismiss {
+                    self.status_toast = None;
+                }
+            } else {
+                self.status_toast = None;
+            }
         }
     }
 

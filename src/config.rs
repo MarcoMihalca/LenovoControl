@@ -30,6 +30,8 @@ pub struct AppConfig {
     pub custom_presets: Vec<CustomPreset>,
     #[serde(default)]
     pub active_preset: Option<String>,
+    #[serde(default)]
+    pub ai_engine_balanced: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -156,6 +158,7 @@ impl Default for AppConfig {
                 },
             ],
             active_preset: Some("Balanced Cool".to_string()),
+            ai_engine_balanced: false,
         }
     }
 }

@@ -16,6 +16,8 @@ use crate::ui::theme::{
 #[derive(Debug, Clone)]
 pub enum DashboardAction {
     SetPowerMode(PowerMode),
+    SetAiEngine(bool),
+    OpenCustomEditor,
     SetFullSpeed(bool),
     SetBatteryMode(BatteryChargeMode),
     SetRefreshRate(u32),
@@ -35,6 +37,7 @@ pub fn render_dashboard(
     ui: &mut Ui,
     hw: &FullHardwareSnapshot,
     telemetry: &TelemetryStore,
+    ai_engine_pref: bool,
     actions: &mut Vec<DashboardAction>,
 ) {
     page_header(
@@ -49,7 +52,11 @@ pub fn render_dashboard(
         telemetry.latest.battery.on_ac
     };
 
-    // 1. Directly Clickable 4-Tile Power Mode Strip (no redundant inner Activate buttons)
+    let ai_active = hw.gamezone_state.intelligent_submode > 0 || ai_engine_pref;
+
+    // 1. Directly Clickable 4-Tile Power Mode Strip
+    //    - Balanced (when active): inline AI Engine toggle button
+    //    - Custom (when active): inline Edit button to configure limits & curve
     ui.columns(4, |cols| {
         let modes = [
             (PowerMode::Quiet, "Silențios & autonomie", false),
@@ -60,8 +67,20 @@ pub fn render_dashboard(
         for (idx, (mode, desc, needs_ac)) in modes.into_iter().enumerate() {
             let active = hw.gamezone_state.power_mode == Some(mode);
             let blocked_by_battery = needs_ac && !on_ac;
-            if power_mode_tile(&mut cols[idx], mode, desc, active, blocked_by_battery) {
-                actions.push(DashboardAction::SetPowerMode(mode));
+            let outcome = power_mode_tile(
+                &mut cols[idx],
+                mode,
+                desc,
+                active,
+                blocked_by_battery,
+                hw.gamezone_caps.ai_mode_supported,
+                ai_active,
+            );
+            match outcome {
+                TileOutcome::SelectMode => actions.push(DashboardAction::SetPowerMode(mode)),
+                TileOutcome::ToggleAiEngine => actions.push(DashboardAction::SetAiEngine(!ai_active)),
+                TileOutcome::OpenCustomEditor => actions.push(DashboardAction::OpenCustomEditor),
+                TileOutcome::None => {}
             }
         }
     });
@@ -217,8 +236,12 @@ pub fn render_dashboard(
     ui.add_space(10.0);
 
     ui.columns(2, |cols| {
-        // Fans Card
-        let max_rpm = hw.gamezone_caps.fan_max_speed.max(5200);
+        // Fans Card (dynamically scales above 5200 RPM if hardware spins higher)
+        let peak_rpm = latest.fan1_rpm.max(latest.fan2_rpm);
+        let hist_peak = fan1_hist.iter().copied().fold(0.0_f32, f32::max) as u32;
+        let bios_table_max = hw.gamezone_caps.fan_max_speed.max(5200);
+        let scale_max = bios_table_max.max(peak_rpm).max(hist_peak);
+
         card_frame().show(&mut cols[0], |ui| {
             ui.horizontal(|ui| {
                 draw_icon(ui, IconKind::Fan, 14.0, ACCENT_QUIET);
@@ -229,10 +252,12 @@ pub fn render_dashboard(
                         .color(TEXT_PRIMARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if hw.gamezone_state.fan_full_speed {
+                    if hw.gamezone_state.fan_cooling_boost {
+                        status_badge(ui, "MAX BOOST", ACCENT_PERFORMANCE);
+                    } else if hw.gamezone_state.fan_full_speed {
                         status_badge(ui, "FULL SPEED", ACCENT_PERFORMANCE);
                     } else {
-                        status_badge(ui, &format!("Max {max_rpm} RPM"), TEXT_MUTED);
+                        status_badge(ui, &format!("Curbă {bios_table_max} RPM"), TEXT_MUTED);
                     }
                 });
             });
@@ -259,10 +284,17 @@ pub fn render_dashboard(
             });
 
             ui.add_space(6.0);
-            let peak_rpm = latest.fan1_rpm.max(latest.fan2_rpm) as f32;
-            meter_bar(ui, (peak_rpm / max_rpm as f32).clamp(0.0, 1.0), ACCENT_QUIET);
+            meter_bar(
+                ui,
+                (peak_rpm as f32 / scale_max as f32).clamp(0.0, 1.0),
+                if hw.gamezone_state.fan_full_speed || hw.gamezone_state.fan_cooling_boost {
+                    ACCENT_PERFORMANCE
+                } else {
+                    ACCENT_QUIET
+                },
+            );
             ui.add_space(6.0);
-            sparkline(ui, &fan1_hist, 0.0, max_rpm as f32, ACCENT_QUIET, 32.0);
+            sparkline(ui, &fan1_hist, 0.0, scale_max as f32, ACCENT_QUIET, 32.0);
         });
 
         // Battery Card
@@ -415,7 +447,7 @@ pub fn render_dashboard(
         ui.columns(4, |cols| {
             let fs = hw.gamezone_state.fan_full_speed;
             let fs_sub = if fs {
-                Some("Activ (100%)")
+                Some("Activ (EC Max)")
             } else if !on_ac {
                 Some("Necesită AC")
             } else {
@@ -481,13 +513,22 @@ pub fn render_dashboard(
     });
 }
 
+enum TileOutcome {
+    None,
+    SelectMode,
+    ToggleAiEngine,
+    OpenCustomEditor,
+}
+
 fn power_mode_tile(
     ui: &mut Ui,
     mode: PowerMode,
     desc: &str,
     active: bool,
     blocked: bool,
-) -> bool {
+    ai_supported: bool,
+    ai_active: bool,
+) -> TileOutcome {
     let accent = if blocked {
         TEXT_DISABLED
     } else {
@@ -517,13 +558,15 @@ fn power_mode_tile(
         Stroke::new(1.0_f32, BORDER_SUBTLE)
     };
 
+    let mut inner_outcome = TileOutcome::None;
+
     let frame_resp = Frame::new()
         .fill(fill)
         .stroke(border)
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
-            ui.set_min_height(66.0);
+            ui.set_min_height(98.0);
             ui.horizontal(|ui| {
                 let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
                 let dot_color = if blocked { TEXT_DISABLED } else { accent };
@@ -571,24 +614,52 @@ fn power_mode_tile(
                     .size(10.5)
                     .color(TEXT_DISABLED),
             );
+
+            // Contextual footer actions inside Balanced (AI Engine) and Custom (Edit) tiles
+            if active && mode == PowerMode::Balanced && ai_supported {
+                ui.add_space(6.0);
+                let label = if ai_active {
+                    "AI Engine: Pornit"
+                } else {
+                    "AI Engine: Oprit"
+                };
+                let btn_accent = if ai_active { Some(ACCENT_QUIET) } else { None };
+                if icon_button(ui, IconKind::Bolt, label, btn_accent, true).clicked() {
+                    inner_outcome = TileOutcome::ToggleAiEngine;
+                }
+            } else if active && mode == PowerMode::Custom {
+                ui.add_space(6.0);
+                if icon_button(ui, IconKind::Sliders, "Editează", Some(ACCENT_CUSTOM), true)
+                    .clicked()
+                {
+                    inner_outcome = TileOutcome::OpenCustomEditor;
+                }
+            } else if !active && mode == PowerMode::Balanced && ai_supported && ai_active {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("AI Engine: activat")
+                        .size(10.5)
+                        .color(ACCENT_QUIET),
+                );
+            }
         });
 
-    let interact = ui.interact(
-        frame_resp.response.rect,
-        id,
-        if clickable {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    ui.data_mut(|d| d.insert_temp(id, interact.hovered()));
-
-    if clickable && interact.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    // Only attach whole-tile click sensor when the tile is actually selectable
+    // so inner buttons on active Balanced / Custom cards get clean click focus.
+    if clickable {
+        let interact = ui.interact(frame_resp.response.rect, id, Sense::click());
+        ui.data_mut(|d| d.insert_temp(id, interact.hovered()));
+        if interact.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if interact.clicked() {
+            return TileOutcome::SelectMode;
+        }
+    } else {
+        ui.data_mut(|d| d.insert_temp(id, false));
     }
 
-    clickable && interact.clicked()
+    inner_outcome
 }
 
 fn temp_badge_color(temp: u32) -> Color32 {

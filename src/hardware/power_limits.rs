@@ -135,9 +135,14 @@ pub fn read_power_limits(wmi: &WmiClient) -> Result<Vec<PowerLimitSpec>, WmiErro
         }
         let step = r.get_u32("Step").unwrap_or(1).max(1);
         let default_value = r.get_u32("DefaultValue").unwrap_or(min).clamp(min, max);
+        let masked_id = id & 0xFFFF_00FF;
         let current_value = other_path
             .as_deref()
-            .and_then(|p| get_feature_value(wmi, p, id).ok())
+            .and_then(|p| {
+                get_feature_value(wmi, p, masked_id)
+                    .or_else(|_| get_feature_value(wmi, p, id))
+                    .ok()
+            })
             .filter(|&v| v >= min && v <= max)
             .unwrap_or(default_value);
 
@@ -242,7 +247,10 @@ pub fn set_power_limit(
 ) -> Result<u32, PowerLimitError> {
     let validated = spec.validate(value)?;
     let path = wmi.first_instance_path(CLASS_OTHER_METHOD)?;
-    set_feature_value(wmi, &path, spec.id, validated)?;
+    let masked_id = spec.id & 0xFFFF_00FF;
+    if set_feature_value(wmi, &path, masked_id, validated).is_err() {
+        set_feature_value(wmi, &path, spec.id, validated)?;
+    }
     Ok(validated)
 }
 
