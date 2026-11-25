@@ -3,6 +3,7 @@ pub mod custom_limits;
 pub mod dashboard;
 pub mod fans;
 pub mod hardware_tab;
+pub mod icons;
 pub mod theme;
 
 use std::collections::BTreeMap;
@@ -11,7 +12,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Receiver};
-use egui::{Color32, RichText, ViewportCommand};
+use egui::{
+    Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Pos2, Rect, RichText, Sense, Stroke,
+    Ui, Vec2, ViewportCommand,
+};
 use parking_lot::RwLock;
 
 use crate::automation::autostart;
@@ -27,9 +31,11 @@ use crate::ui::custom_limits::{render_custom_limits_tab, PowerLimitUiAction};
 use crate::ui::dashboard::{render_dashboard, DashboardAction};
 use crate::ui::fans::{render_fans_tab, FanUiAction};
 use crate::ui::hardware_tab::{render_hardware_tab, HardwareUiAction};
+use crate::ui::icons::{draw_icon, paint_icon, IconKind};
 use crate::ui::theme::{
-    apply_loq_theme, mode_color, pill, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN,
-    BG_SIDEBAR, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+    apply_loq_theme, icon_button, mode_color, status_badge, ACCENT_OK, ACCENT_PERFORMANCE,
+    ACCENT_QUIET, ACCENT_WARN, BG_ACTIVE, BG_CANVAS, BG_HOVER, BG_SIDEBAR, BG_WELL, BORDER_STRONG,
+    BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,10 +234,109 @@ impl LoqApp {
     }
 }
 
+fn sidebar_nav_item(ui: &mut Ui, icon: IconKind, label: &str, selected: bool) -> egui::Response {
+    let desired = Vec2::new(ui.available_width(), 34.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let fill = if selected {
+            BG_ACTIVE
+        } else if hovered {
+            BG_HOVER
+        } else {
+            Color32::TRANSPARENT
+        };
+        let border = if selected {
+            Stroke::new(1.0_f32, BORDER_STRONG)
+        } else {
+            Stroke::NONE
+        };
+
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(7), fill);
+        if border != Stroke::NONE {
+            painter.rect_stroke(rect, CornerRadius::same(7), border, egui::StrokeKind::Inside);
+        }
+
+        let icon_color = if selected {
+            ACCENT_QUIET
+        } else if hovered {
+            TEXT_PRIMARY
+        } else {
+            TEXT_MUTED
+        };
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 18.0, rect.center().y),
+            Vec2::splat(15.0),
+        );
+        paint_icon(painter, icon_rect, icon, icon_color);
+
+        let text_color = if selected || hovered {
+            TEXT_PRIMARY
+        } else {
+            TEXT_MUTED
+        };
+        let galley = painter.layout_no_wrap(
+            label.to_owned(),
+            FontId::new(13.0, FontFamily::Proportional),
+            text_color,
+        );
+        painter.galley(
+            Pos2::new(rect.left() + 34.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            text_color,
+        );
+    }
+
+    response
+}
+
+fn sidebar_action_row(ui: &mut Ui, icon: IconKind, label: &str) -> egui::Response {
+    let desired = Vec2::new(ui.available_width(), 30.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let painter = ui.painter();
+        if hovered {
+            painter.rect_filled(rect, CornerRadius::same(6), BG_HOVER);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let color = if hovered { TEXT_PRIMARY } else { TEXT_MUTED };
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 15.0, rect.center().y),
+            Vec2::splat(13.5),
+        );
+        paint_icon(painter, icon_rect, icon, color);
+
+        let galley = painter.layout_no_wrap(
+            label.to_owned(),
+            FontId::new(12.0, FontFamily::Proportional),
+            color,
+        );
+        painter.galley(
+            Pos2::new(rect.left() + 30.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            color,
+        );
+    }
+
+    response
+}
+
 impl eframe::App for LoqApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Intercept window close button (X) to minimize to tray
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.config.ui.close_to_tray {
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && self.config.ui.close_to_tray
+        {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.set_visible(ctx, false);
         }
@@ -245,568 +350,815 @@ impl eframe::App for LoqApp {
 
         ctx.request_repaint_after(Duration::from_millis(500));
 
-        // Left Sidebar Navigation
+        let tel_snapshot = self.telemetry.read().clone();
+        let live_on_ac = if tel_snapshot.history.is_empty() {
+            self.snap.on_ac
+        } else {
+            tel_snapshot.latest.battery.on_ac
+        };
+
+        // Left Navigation Rail
         egui::SidePanel::left("loq_sidebar")
             .resizable(false)
-            .exact_width(196.0)
+            .exact_width(214.0)
             .frame(
-                egui::Frame::new()
+                Frame::new()
                     .fill(BG_SIDEBAR)
-                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::same(14)),
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(Margin::symmetric(12, 16)),
             )
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("LOQControl")
-                        .size(21.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.label(
-                    RichText::new("Lenovo LOQ 15APH8 • Rust")
-                        .size(11.0)
-                        .color(TEXT_MUTED),
-                );
-                ui.add_space(6.0);
+                // Brand mark + hardware identity
+                let mode_accent = self
+                    .snap
+                    .gamezone_state
+                    .power_mode
+                    .map(mode_color)
+                    .unwrap_or(ACCENT_QUIET);
 
-                if let Some(mode) = self.snap.gamezone_state.power_mode {
-                    pill(ui, &format!("● {}", mode.label()), mode_color(mode));
-                }
+                ui.horizontal(|ui| {
+                    let (emblem_rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(
+                        emblem_rect,
+                        CornerRadius::same(8),
+                        Color32::from_rgba_unmultiplied(
+                            mode_accent.r(),
+                            mode_accent.g(),
+                            mode_accent.b(),
+                            24,
+                        ),
+                    );
+                    p.rect_stroke(
+                        emblem_rect,
+                        CornerRadius::same(8),
+                        Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(
+                                mode_accent.r(),
+                                mode_accent.g(),
+                                mode_accent.b(),
+                                120,
+                            ),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    paint_icon(p, emblem_rect.shrink(6.0), IconKind::Power, mode_accent);
 
-                ui.add_space(16.0);
+                    ui.add_space(2.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(
+                            RichText::new("LOQControl")
+                                .size(16.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.label(RichText::new("LOQ 15APH8").size(11.0).color(TEXT_MUTED));
+                    });
+                });
+
+                ui.add_space(12.0);
+
+                // Compact live mode + AC/DC status strip
+                Frame::new()
+                    .fill(BG_WELL)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter()
+                                .circle_filled(dot_rect.center(), 3.5, mode_accent);
+                            let mode_lbl = self
+                                .snap
+                                .gamezone_state
+                                .power_mode
+                                .map(PowerMode::label)
+                                .unwrap_or("Necunoscut");
+                            ui.label(RichText::new(mode_lbl).size(12.0).strong().color(TEXT_PRIMARY));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let (src_lbl, src_col) = if live_on_ac {
+                                    ("AC", ACCENT_OK)
+                                } else {
+                                    ("DC", ACCENT_WARN)
+                                };
+                                status_badge(ui, src_lbl, src_col);
+                            });
+                        });
+                    });
+
+                ui.add_space(14.0);
+                ui.label(RichText::new("NAVIGARE").size(10.0).color(TEXT_MUTED));
+                ui.add_space(4.0);
+
                 let nav_items = [
-                    (Tab::Dashboard, "📊  Dashboard"),
-                    (Tab::Fans, "🌀  Ventilatoare"),
-                    (Tab::PowerLimits, "⚡  Limite Putere"),
-                    (Tab::Hardware, "🔋  Hardware & Display"),
-                    (Tab::Automation, "⚙  Automatizări"),
+                    (Tab::Dashboard, IconKind::Dashboard, "Dashboard"),
+                    (Tab::Fans, IconKind::Fan, "Ventilatoare"),
+                    (Tab::PowerLimits, IconKind::Sliders, "Limite Putere"),
+                    (Tab::Hardware, IconKind::Hardware, "Hardware & Display"),
+                    (Tab::Automation, IconKind::Automation, "Automatizări"),
                 ];
-                for (tab, label) in nav_items {
-                    let selected = self.tab == tab;
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .size(13.5)
-                            .color(if selected { TEXT_PRIMARY } else { TEXT_MUTED }),
-                    )
-                    .fill(if selected {
-                        Color32::from_rgb(28, 39, 59)
-                    } else {
-                        Color32::TRANSPARENT
-                    })
-                    .stroke(if selected {
-                        egui::Stroke::new(1.0_f32, ACCENT_QUIET)
-                    } else {
-                        egui::Stroke::NONE
-                    })
-                    .min_size(egui::vec2(ui.available_width(), 34.0));
-                    if ui.add(btn).clicked() {
+                for (tab, icon, label) in nav_items {
+                    if sidebar_nav_item(ui, icon, label, self.tab == tab).clicked() {
                         self.tab = tab;
                     }
                     ui.add_space(2.0);
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    if ui
-                        .button("⬇ Minimizează în Tray")
-                        .clicked()
-                    {
+                    if sidebar_action_row(ui, IconKind::MinimizeTray, "Ascunde în Tray").clicked() {
                         self.set_visible(ctx, false);
                     }
-                    ui.add_space(4.0);
-                    if ui.button("↻ Reîmprospătează").clicked() {
+                    ui.add_space(2.0);
+                    if sidebar_action_row(ui, IconKind::Refresh, "Reîmprospătează").clicked() {
                         self.refresh_hardware();
                         self.notify("Stare hardware reîncărcată.", false);
                     }
+                    ui.add_space(6.0);
+                    ui.separator();
                 });
             });
 
         // Main Central Panel
-        egui::CentralPanel::default().show(ctx, |ui| {
-            // Non-elevated UAC warning banner
-            if !self.snap.is_elevated {
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 28))
-                    .stroke(egui::Stroke::new(1.0_f32, ACCENT_WARN))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(
-                                    "⚠ Aplicația nu rulează ca Administrator — controalele Lenovo WMI & EnergyDrv cer UAC.",
-                                )
-                                .strong()
-                                .color(ACCENT_WARN),
-                            );
-                            if ui.button("Repornește ca Administrator").clicked() && relaunch_as_admin() {
-                                self.allow_close = true;
-                                self.stop_flag.store(true, Ordering::Relaxed);
-                                ctx.send_viewport_cmd(ViewportCommand::Close);
-                            }
-                        });
-                    });
-                ui.add_space(8.0);
-            }
-
-            // Transient Status Toast (6 seconds)
-            if let Some((ref msg, is_err, ts)) = self.status_toast.clone() {
-                if ts.elapsed() < Duration::from_secs(6) {
-                    let color = if is_err { ACCENT_PERFORMANCE } else { ACCENT_OK };
-                    egui::Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 25))
-                        .stroke(egui::Stroke::new(1.0_f32, color))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(10, 6))
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(BG_CANVAS)
+                    .inner_margin(Margin::symmetric(20, 16)),
+            )
+            .show(ctx, |ui| {
+                // Non-elevated UAC warning banner
+                if !self.snap.is_elevated {
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 22))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(245, 158, 11, 130),
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(msg).color(color));
-                        });
-                    ui.add_space(8.0);
-                } else {
-                    self.status_toast = None;
-                }
-            }
-
-            let tel_snapshot = self.telemetry.read().clone();
-
-            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                Tab::Dashboard => {
-                    let mut actions = Vec::new();
-                    render_dashboard(ui, &self.snap, &tel_snapshot, &mut actions);
-                    for act in actions {
-                        match act {
-                            DashboardAction::SetPowerMode(m) => match self.hw.set_power_mode(m) {
-                                Ok(actual) => {
-                                    self.snap.gamezone_state.power_mode = Some(actual);
-                                    if actual != m {
-                                        self.notify(
-                                            format!(
-                                                "BIOS-ul a păstrat modul {} (modul {} indisponibil acum)",
-                                                actual.label(),
-                                                m.label()
-                                            ),
+                            ui.horizontal_wrapped(|ui| {
+                                draw_icon(ui, IconKind::Warning, 15.0, ACCENT_WARN);
+                                ui.label(
+                                    RichText::new(
+                                        "Aplicația nu rulează ca Administrator — controalele Lenovo WMI & EnergyDrv cer UAC.",
+                                    )
+                                    .size(12.5)
+                                    .color(ACCENT_WARN),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if icon_button(
+                                            ui,
+                                            IconKind::Lock,
+                                            "Repornește ca Admin",
+                                            Some(ACCENT_WARN),
                                             true,
-                                        );
-                                    } else {
-                                        self.notify(format!("Power Mode -> {}", actual.label()), false);
-                                    }
-                                }
-                                Err(e) => self.notify(format!("Eroare Power Mode: {e}"), true),
-                            },
-                            DashboardAction::SetFullSpeed(v) => match self.hw.set_fan_full_speed(v) {
-                                Ok(actual) => {
-                                    self.snap.gamezone_state.fan_full_speed = actual;
-                                    if actual {
-                                        self.snap.gamezone_state.power_mode = Some(PowerMode::Custom);
-                                    }
-                                    self.notify(
-                                        if actual {
-                                            "Full Speed PORNIT"
-                                        } else {
-                                            "Full Speed oprit"
-                                        },
-                                        false,
-                                    );
-                                }
-                                Err(e) => self.notify(format!("Eroare Full Speed: {e}"), true),
-                            },
-                            DashboardAction::SetBatteryMode(m) => {
-                                match self.hw.set_battery_charge_mode(m) {
-                                    Ok(()) => {
-                                        self.snap.energy_state.battery_mode = Some(m);
-                                        self.notify(format!("Baterie -> {}", m.label()), false);
-                                    }
-                                    Err(e) => self.notify(format!("Eroare Baterie: {e}"), true),
-                                }
-                            }
-                            DashboardAction::SetRefreshRate(hz) => {
-                                match self.hw.set_refresh_rate(hz) {
-                                    Ok(()) => {
-                                        self.snap.display.current_hz = hz;
-                                        self.notify(format!("Refresh Rate -> {hz} Hz"), false);
-                                    }
-                                    Err(e) => self.notify(format!("Eroare Refresh Rate: {e}"), true),
-                                }
-                            }
-                            DashboardAction::SetWinKeyLock(v) => match self.hw.set_win_key_lock(v) {
-                                Ok(()) => {
-                                    self.snap.gamezone_state.win_key_locked = v;
-                                    self.notify(
-                                        if v { "Win Key BLOCAT" } else { "Win Key activ" },
-                                        false,
-                                    );
-                                }
-                                Err(e) => self.notify(format!("Eroare Win Key: {e}"), true),
-                            },
-                            DashboardAction::SetKeyboardBacklight(state) => {
-                                match self.hw.set_keyboard_backlight(state) {
-                                    Ok(actual) => {
-                                        self.snap.keyboard_backlight.state = Some(actual);
-                                        self.notify(
-                                            format!("Lumină tastatură -> {}", actual.label()),
-                                            false,
-                                        );
-                                    }
-                                    Err(e) => self.notify(format!("Eroare Tastatură: {e}"), true),
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Tab::Fans => {
-                    let mut actions = Vec::new();
-                    render_fans_tab(
-                        ui,
-                        &self.snap,
-                        &tel_snapshot,
-                        &mut self.fan_curve,
-                        &self.config,
-                        &mut self.new_preset_name,
-                        &mut actions,
-                    );
-                    for act in actions {
-                        match act {
-                            FanUiAction::SetFullSpeed(v) => match self.hw.set_fan_full_speed(v) {
-                                Ok(actual) => {
-                                    self.snap.gamezone_state.fan_full_speed = actual;
-                                    if actual {
-                                        self.snap.gamezone_state.power_mode = Some(PowerMode::Custom);
-                                    }
-                                    self.notify(
-                                        if actual {
-                                            "Full Speed PORNIT"
-                                        } else {
-                                            "Full Speed oprit"
-                                        },
-                                        false,
-                                    );
-                                }
-                                Err(e) => self.notify(format!("Eroare Full Speed: {e}"), true),
-                            },
-                            FanUiAction::ApplyCurve(curve) => {
-                                match self.hw.apply_custom_fan_curve(&curve) {
-                                    Ok(()) => {
-                                        self.snap.gamezone_state.power_mode = Some(PowerMode::Custom);
-                                        self.snap.active_fan_curve = curve;
-                                        self.notify(
-                                            "Curba de ventilatoare a fost aplicată în Custom Mode!",
-                                            false,
-                                        );
-                                    }
-                                    Err(e) => self.notify(format!("Eroare aplicare curbă: {e}"), true),
-                                }
-                            }
-                            FanUiAction::SavePreset { name, rpm } => {
-                                if let Some(existing) =
-                                    self.config.custom_presets.iter_mut().find(|p| p.name == name)
-                                {
-                                    existing.fan_rpm = rpm;
-                                } else {
-                                    self.config.custom_presets.push(CustomPreset {
-                                        name: name.clone(),
-                                        fan_rpm: rpm,
-                                        power_limits: BTreeMap::new(),
-                                    });
-                                }
-                                match self.config.save() {
-                                    Ok(_) => self.notify(format!("Preset '{name}' salvat."), false),
-                                    Err(e) => self.notify(format!("Eroare salvare config: {e}"), true),
-                                }
-                            }
-                            FanUiAction::ResetToBiosDefault => {
-                                self.fan_curve = self.snap.bios_default_curve.clone();
-                                match self.hw.apply_custom_fan_curve(&self.fan_curve) {
-                                    Ok(()) => self.notify(
-                                        "Curba a fost resetată la valorile implicite BIOS.",
-                                        false,
-                                    ),
-                                    Err(e) => self.notify(format!("Reset UI OK (WMI: {e})"), true),
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Tab::PowerLimits => {
-                    let on_ac = if tel_snapshot.history.is_empty() {
-                        self.snap.on_ac
-                    } else {
-                        tel_snapshot.latest.battery.on_ac
-                    };
-                    let mut actions = Vec::new();
-                    render_custom_limits_tab(
-                        ui,
-                        &self.snap,
-                        on_ac,
-                        &mut self.draft_limits,
-                        &mut actions,
-                    );
-                    for act in actions {
-                        match act {
-                            PowerLimitUiAction::ActivateCustomMode => {
-                                match self.hw.set_power_mode(PowerMode::Custom) {
-                                    Ok(actual) => {
-                                        self.snap.gamezone_state.power_mode = Some(actual);
-                                        self.notify(
-                                            format!("Power Mode -> {}", actual.label()),
-                                            false,
-                                        );
-                                    }
-                                    Err(e) => self.notify(format!("Eroare Custom Mode: {e}"), true),
-                                }
-                            }
-                            PowerLimitUiAction::ApplyLimit { spec, value } => {
-                                match self.hw.set_power_limit(&spec, value) {
-                                    Ok(applied) => {
-                                        self.snap.gamezone_state.power_mode = Some(PowerMode::Custom);
-                                        if let Some(s) =
-                                            self.snap.power_limits.iter_mut().find(|s| s.id == spec.id)
+                                        )
+                                        .clicked()
+                                            && relaunch_as_admin()
                                         {
-                                            s.current_value = applied;
+                                            self.allow_close = true;
+                                            self.stop_flag.store(true, Ordering::Relaxed);
+                                            ctx.send_viewport_cmd(ViewportCommand::Close);
                                         }
-                                        self.notify(
-                                            format!("{} -> {}{}", spec.name, applied, spec.unit),
-                                            false,
-                                        );
-                                    }
-                                    Err(e) => self.notify(format!("Eroare limită: {e}"), true),
-                                }
-                            }
-                            PowerLimitUiAction::ApplyAll(batch) => {
-                                let mut ok_count = 0usize;
-                                let mut last_err = None;
-                                for (spec, val) in batch {
-                                    match self.hw.set_power_limit(&spec, val) {
-                                        Ok(applied) => {
-                                            ok_count += 1;
-                                            if let Some(s) = self
-                                                .snap
-                                                .power_limits
-                                                .iter_mut()
-                                                .find(|s| s.id == spec.id)
-                                            {
-                                                s.current_value = applied;
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
+
+                // Transient Status Toast (6 seconds)
+                if let Some((ref msg, is_err, ts)) = self.status_toast.clone() {
+                    if ts.elapsed() < Duration::from_secs(6) {
+                        let color = if is_err { ACCENT_PERFORMANCE } else { ACCENT_OK };
+                        let icon = if is_err {
+                            IconKind::Warning
+                        } else {
+                            IconKind::Check
+                        };
+                        Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 20))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 120),
+                            ))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    draw_icon(ui, icon, 14.0, color);
+                                    ui.label(RichText::new(msg).size(12.5).color(color));
+                                });
+                            });
+                        ui.add_space(10.0);
+                    } else {
+                        self.status_toast = None;
+                    }
+                }
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.tab {
+                        Tab::Dashboard => {
+                            let mut actions = Vec::new();
+                            render_dashboard(ui, &self.snap, &tel_snapshot, &mut actions);
+                            for act in actions {
+                                match act {
+                                    DashboardAction::SetPowerMode(m) => {
+                                        match self.hw.set_power_mode(m) {
+                                            Ok(actual) => {
+                                                self.snap.gamezone_state.power_mode = Some(actual);
+                                                if actual != m {
+                                                    self.notify(
+                                                        format!(
+                                                            "BIOS-ul a păstrat modul {} (modul {} indisponibil acum)",
+                                                            actual.label(),
+                                                            m.label()
+                                                        ),
+                                                        true,
+                                                    );
+                                                } else {
+                                                    self.notify(
+                                                        format!("Power Mode -> {}", actual.label()),
+                                                        false,
+                                                    );
+                                                }
+                                            }
+                                            Err(e) => {
+                                                self.notify(format!("Eroare Power Mode: {e}"), true)
                                             }
                                         }
-                                        Err(e) => last_err = Some(e.to_string()),
                                     }
-                                }
-                                self.snap.gamezone_state.power_mode = Some(PowerMode::Custom);
-                                if let Some(err) = last_err {
-                                    self.notify(
-                                        format!("Aplicat {ok_count} limite; eroare: {err}"),
-                                        true,
-                                    );
-                                } else {
-                                    self.notify(
-                                        format!("Toate cele {ok_count} limite au fost aplicate!"),
-                                        false,
-                                    );
-                                }
-                            }
-                            PowerLimitUiAction::ResetDefaults => {
-                                let specs = self.snap.power_limits.clone();
-                                for spec in specs {
-                                    let _ = self.hw.set_power_limit(&spec, spec.default_value);
-                                }
-                                self.refresh_hardware();
-                                self.notify("Limitele au fost resetate la Default BIOS.", false);
-                            }
-                        }
-                    }
-                }
-
-                Tab::Hardware => {
-                    let mut actions = Vec::new();
-                    render_hardware_tab(ui, &self.snap, &tel_snapshot, &mut actions);
-                    for act in actions {
-                        match act {
-                            HardwareUiAction::SetBatteryMode(m) => {
-                                match self.hw.set_battery_charge_mode(m) {
-                                    Ok(()) => {
-                                        self.snap.energy_state.battery_mode = Some(m);
-                                        self.notify(format!("Baterie -> {}", m.label()), false);
-                                    }
-                                    Err(e) => self.notify(format!("Eroare Baterie: {e}"), true),
-                                }
-                            }
-                            HardwareUiAction::SetFnLock(v) => match self.hw.set_fn_lock(v) {
-                                Ok(()) => {
-                                    self.snap.energy_state.fn_lock = Some(v);
-                                    self.notify(
-                                        if v { "Fn Lock PORNIT" } else { "Fn Lock oprit" },
-                                        false,
-                                    );
-                                }
-                                Err(e) => self.notify(format!("Eroare Fn Lock: {e}"), true),
-                            },
-                            HardwareUiAction::SetAlwaysOnUsb(m) => {
-                                match self.hw.set_always_on_usb(m) {
-                                    Ok(()) => {
-                                        self.snap.energy_state.always_on_usb = Some(m);
-                                        self.notify(format!("Always-On USB -> {}", m.label()), false);
-                                    }
-                                    Err(e) => self.notify(format!("Eroare Always-On USB: {e}"), true),
-                                }
-                            }
-                            HardwareUiAction::SetWinKeyLock(v) => match self.hw.set_win_key_lock(v) {
-                                Ok(()) => {
-                                    self.snap.gamezone_state.win_key_locked = v;
-                                    self.notify(
-                                        if v { "Win Key BLOCAT" } else { "Win Key activ" },
-                                        false,
-                                    );
-                                }
-                                Err(e) => self.notify(format!("Eroare Win Key: {e}"), true),
-                            },
-                            HardwareUiAction::SetTouchpadLock(v) => {
-                                match self.hw.set_touchpad_lock(v) {
-                                    Ok(()) => {
-                                        self.snap.gamezone_state.touchpad_locked = v;
-                                        self.notify(
-                                            if v { "Touchpad BLOCAT" } else { "Touchpad activ" },
-                                            false,
-                                        );
-                                    }
-                                    Err(e) => self.notify(format!("Eroare Touchpad: {e}"), true),
-                                }
-                            }
-                            HardwareUiAction::SetKeyboardBacklight(state) => {
-                                match self.hw.set_keyboard_backlight(state) {
-                                    Ok(actual) => {
-                                        self.snap.keyboard_backlight.state = Some(actual);
-                                        self.notify(
-                                            format!("Iluminare tastatură -> {}", actual.label()),
-                                            false,
-                                        );
-                                    }
-                                    Err(e) => self.notify(format!("Eroare Iluminare: {e}"), true),
-                                }
-                            }
-                            HardwareUiAction::SetRefreshRate(hz) => {
-                                match self.hw.set_refresh_rate(hz) {
-                                    Ok(()) => {
-                                        self.snap.display.current_hz = hz;
-                                        self.notify(format!("Refresh Rate -> {hz} Hz"), false);
-                                    }
-                                    Err(e) => self.notify(format!("Eroare Refresh Rate: {e}"), true),
-                                }
-                            }
-                            HardwareUiAction::SetOverdrive(v) => match self.hw.set_overdrive(v) {
-                                Ok(()) => {
-                                    self.snap.gamezone_state.overdrive = v;
-                                    self.notify(
-                                        if v { "Overdrive PORNIT" } else { "Overdrive oprit" },
-                                        false,
-                                    );
-                                }
-                                Err(e) => self.notify(format!("Eroare Overdrive: {e}"), true),
-                            },
-                            HardwareUiAction::RequestGpuMode(target) => {
-                                let cur = self.snap.gamezone_state.gpu_mode.unwrap_or(GpuWorkingMode::Hybrid);
-                                if target.requires_reboot_from(cur) {
-                                    self.pending_gpu_reboot_mode = Some(target);
-                                } else {
-                                    match self.hw.set_gpu_mode(target) {
-                                        Ok(()) => {
-                                            self.snap.gamezone_state.gpu_mode = Some(target);
-                                            self.notify(format!("Mod GPU -> {}", target.label()), false);
+                                    DashboardAction::SetFullSpeed(v) => {
+                                        match self.hw.set_fan_full_speed(v) {
+                                            Ok(actual) => {
+                                                self.snap.gamezone_state.fan_full_speed = actual;
+                                                if actual {
+                                                    self.snap.gamezone_state.power_mode =
+                                                        Some(PowerMode::Custom);
+                                                }
+                                                self.notify(
+                                                    if actual {
+                                                        "Full Speed PORNIT"
+                                                    } else {
+                                                        "Full Speed oprit"
+                                                    },
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.notify(format!("Eroare Full Speed: {e}"), true)
+                                            }
                                         }
-                                        Err(e) => self.notify(format!("Eroare Mod GPU: {e}"), true),
+                                    }
+                                    DashboardAction::SetBatteryMode(m) => {
+                                        match self.hw.set_battery_charge_mode(m) {
+                                            Ok(()) => {
+                                                self.snap.energy_state.battery_mode = Some(m);
+                                                self.notify(
+                                                    format!("Baterie -> {}", m.label()),
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.notify(format!("Eroare Baterie: {e}"), true)
+                                            }
+                                        }
+                                    }
+                                    DashboardAction::SetRefreshRate(hz) => {
+                                        match self.hw.set_refresh_rate(hz) {
+                                            Ok(()) => {
+                                                self.snap.display.current_hz = hz;
+                                                self.notify(
+                                                    format!("Refresh Rate -> {hz} Hz"),
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => self.notify(
+                                                format!("Eroare Refresh Rate: {e}"),
+                                                true,
+                                            ),
+                                        }
+                                    }
+                                    DashboardAction::SetWinKeyLock(v) => {
+                                        match self.hw.set_win_key_lock(v) {
+                                            Ok(()) => {
+                                                self.snap.gamezone_state.win_key_locked = v;
+                                                self.notify(
+                                                    if v {
+                                                        "Win Key BLOCAT"
+                                                    } else {
+                                                        "Win Key activ"
+                                                    },
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.notify(format!("Eroare Win Key: {e}"), true)
+                                            }
+                                        }
+                                    }
+                                    DashboardAction::SetKeyboardBacklight(state) => {
+                                        match self.hw.set_keyboard_backlight(state) {
+                                            Ok(actual) => {
+                                                self.snap.keyboard_backlight.state = Some(actual);
+                                                self.notify(
+                                                    format!(
+                                                        "Lumină tastatură -> {}",
+                                                        actual.label()
+                                                    ),
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.notify(format!("Eroare Tastatură: {e}"), true)
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                }
 
-                Tab::Automation => {
-                    let mut actions = Vec::new();
-                    render_automation_tab(
-                        ui,
-                        &mut self.config,
-                        self.autostart_enabled,
-                        &self.snap,
-                        &self.diagnostic_text,
-                        &mut actions,
-                    );
-                    for act in actions {
-                        match act {
-                            AutomationUiAction::SaveConfig => match self.config.save() {
-                                Ok(_) => self.notify("Configurație salvată.", false),
-                                Err(e) => self.notify(format!("Eroare salvare: {e}"), true),
-                            },
-                            AutomationUiAction::SetAutostart(enable) => {
-                                match autostart::set_autostart(enable) {
-                                    Ok(()) => {
-                                        self.autostart_enabled = enable;
-                                        self.notify(
-                                            if enable {
-                                                "Autostart elevat activat (Task Scheduler)."
-                                            } else {
-                                                "Autostart dezactivat."
-                                            },
-                                            false,
-                                        );
+                        Tab::Fans => {
+                            let mut actions = Vec::new();
+                            render_fans_tab(
+                                ui,
+                                &self.snap,
+                                &tel_snapshot,
+                                &mut self.fan_curve,
+                                &self.config,
+                                &mut self.new_preset_name,
+                                &mut actions,
+                            );
+                            for act in actions {
+                                match act {
+                                    FanUiAction::SetFullSpeed(v) => {
+                                        match self.hw.set_fan_full_speed(v) {
+                                            Ok(actual) => {
+                                                self.snap.gamezone_state.fan_full_speed = actual;
+                                                if actual {
+                                                    self.snap.gamezone_state.power_mode =
+                                                        Some(PowerMode::Custom);
+                                                }
+                                                self.notify(
+                                                    if actual {
+                                                        "Full Speed PORNIT"
+                                                    } else {
+                                                        "Full Speed oprit"
+                                                    },
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.notify(format!("Eroare Full Speed: {e}"), true)
+                                            }
+                                        }
                                     }
-                                    Err(e) => self.notify(format!("Eroare Autostart: {e}"), true),
-                                }
-                            }
-                            AutomationUiAction::TestRule { on_ac } => {
-                                if let Some(summary) = crate::automation::apply_power_source_rule(
-                                    &self.config.automation,
-                                    &self.hw,
-                                    on_ac,
-                                ) {
-                                    self.refresh_hardware();
-                                    if summary.errors.is_empty() {
-                                        self.notify(
-                                            format!(
-                                                "Test [{}]: {}",
-                                                summary.trigger,
-                                                summary.actions.join(", ")
+                                    FanUiAction::ApplyCurve(curve) => {
+                                        match self.hw.apply_custom_fan_curve(&curve) {
+                                            Ok(()) => {
+                                                self.snap.gamezone_state.power_mode =
+                                                    Some(PowerMode::Custom);
+                                                self.snap.active_fan_curve = curve;
+                                                self.notify(
+                                                    "Curba de ventilatoare a fost aplicată în Custom Mode.",
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => self.notify(
+                                                format!("Eroare aplicare curbă: {e}"),
+                                                true,
                                             ),
-                                            false,
-                                        );
-                                    } else {
-                                        self.notify(
-                                            format!(
-                                                "Test [{}] erori: {}",
-                                                summary.trigger,
-                                                summary.errors.join("; ")
-                                            ),
-                                            true,
-                                        );
+                                        }
                                     }
-                                } else {
-                                    self.notify("Regula selectată este dezactivată.", true);
+                                    FanUiAction::SavePreset { name, rpm } => {
+                                        if let Some(existing) = self
+                                            .config
+                                            .custom_presets
+                                            .iter_mut()
+                                            .find(|p| p.name == name)
+                                        {
+                                            existing.fan_rpm = rpm;
+                                        } else {
+                                            self.config.custom_presets.push(CustomPreset {
+                                                name: name.clone(),
+                                                fan_rpm: rpm,
+                                                power_limits: BTreeMap::new(),
+                                            });
+                                        }
+                                        match self.config.save() {
+                                            Ok(_) => {
+                                                self.notify(format!("Preset '{name}' salvat."), false)
+                                            }
+                                            Err(e) => self.notify(
+                                                format!("Eroare salvare config: {e}"),
+                                                true,
+                                            ),
+                                        }
+                                    }
+                                    FanUiAction::ResetToBiosDefault => {
+                                        self.fan_curve = self.snap.bios_default_curve.clone();
+                                        match self.hw.apply_custom_fan_curve(&self.fan_curve) {
+                                            Ok(()) => self.notify(
+                                                "Curba a fost resetată la valorile implicite BIOS.",
+                                                false,
+                                            ),
+                                            Err(e) => {
+                                                self.notify(format!("Reset UI OK (WMI: {e})"), true)
+                                            }
+                                        }
+                                    }
                                 }
-                            }
-                            AutomationUiAction::RefreshDiagnostic => {
-                                self.refresh_hardware();
-                                self.diagnostic_text = self.hw.build_probe_report();
-                                self.notify("Raport diagnostic actualizat.", false);
                             }
                         }
-                    }
-                }
+
+                        Tab::PowerLimits => {
+                            let mut actions = Vec::new();
+                            render_custom_limits_tab(
+                                ui,
+                                &self.snap,
+                                live_on_ac,
+                                &mut self.draft_limits,
+                                &mut actions,
+                            );
+                            for act in actions {
+                                match act {
+                                    PowerLimitUiAction::ActivateCustomMode => {
+                                        match self.hw.set_power_mode(PowerMode::Custom) {
+                                            Ok(actual) => {
+                                                self.snap.gamezone_state.power_mode = Some(actual);
+                                                self.notify(
+                                                    format!("Power Mode -> {}", actual.label()),
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.notify(format!("Eroare Custom Mode: {e}"), true)
+                                            }
+                                        }
+                                    }
+                                    PowerLimitUiAction::ApplyLimit { spec, value } => {
+                                        match self.hw.set_power_limit(&spec, value) {
+                                            Ok(applied) => {
+                                                self.snap.gamezone_state.power_mode =
+                                                    Some(PowerMode::Custom);
+                                                if let Some(s) = self
+                                                    .snap
+                                                    .power_limits
+                                                    .iter_mut()
+                                                    .find(|s| s.id == spec.id)
+                                                {
+                                                    s.current_value = applied;
+                                                }
+                                                self.notify(
+                                                    format!(
+                                                        "{} -> {}{}",
+                                                        spec.name, applied, spec.unit
+                                                    ),
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.notify(format!("Eroare limită: {e}"), true)
+                                            }
+                                        }
+                                    }
+                                    PowerLimitUiAction::ApplyAll(batch) => {
+                                        let mut ok_count = 0usize;
+                                        let mut last_err = None;
+                                        for (spec, val) in batch {
+                                            match self.hw.set_power_limit(&spec, val) {
+                                                Ok(applied) => {
+                                                    ok_count += 1;
+                                                    if let Some(s) = self
+                                                        .snap
+                                                        .power_limits
+                                                        .iter_mut()
+                                                        .find(|s| s.id == spec.id)
+                                                    {
+                                                        s.current_value = applied;
+                                                    }
+                                                }
+                                                Err(e) => last_err = Some(e.to_string()),
+                                            }
+                                        }
+                                        self.snap.gamezone_state.power_mode =
+                                            Some(PowerMode::Custom);
+                                        if let Some(err) = last_err {
+                                            self.notify(
+                                                format!("Aplicat {ok_count} limite; eroare: {err}"),
+                                                true,
+                                            );
+                                        } else {
+                                            self.notify(
+                                                format!(
+                                                    "Toate cele {ok_count} limite au fost aplicate."
+                                                ),
+                                                false,
+                                            );
+                                        }
+                                    }
+                                    PowerLimitUiAction::ResetDefaults => {
+                                        let specs = self.snap.power_limits.clone();
+                                        for spec in specs {
+                                            let _ =
+                                                self.hw.set_power_limit(&spec, spec.default_value);
+                                        }
+                                        self.refresh_hardware();
+                                        self.notify(
+                                            "Limitele au fost resetate la Default BIOS.",
+                                            false,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        Tab::Hardware => {
+                            let mut actions = Vec::new();
+                            render_hardware_tab(ui, &self.snap, &tel_snapshot, &mut actions);
+                            for act in actions {
+                                match act {
+                                    HardwareUiAction::SetBatteryMode(m) => {
+                                        match self.hw.set_battery_charge_mode(m) {
+                                            Ok(()) => {
+                                                self.snap.energy_state.battery_mode = Some(m);
+                                                self.notify(
+                                                    format!("Baterie -> {}", m.label()),
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.notify(format!("Eroare Baterie: {e}"), true)
+                                            }
+                                        }
+                                    }
+                                    HardwareUiAction::SetFnLock(v) => {
+                                        match self.hw.set_fn_lock(v) {
+                                            Ok(()) => {
+                                                self.snap.energy_state.fn_lock = Some(v);
+                                                self.notify(
+                                                    if v {
+                                                        "Fn Lock PORNIT"
+                                                    } else {
+                                                        "Fn Lock oprit"
+                                                    },
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.notify(format!("Eroare Fn Lock: {e}"), true)
+                                            }
+                                        }
+                                    }
+                                    HardwareUiAction::SetAlwaysOnUsb(m) => {
+                                        match self.hw.set_always_on_usb(m) {
+                                            Ok(()) => {
+                                                self.snap.energy_state.always_on_usb = Some(m);
+                                                self.notify(
+                                                    format!("Always-On USB -> {}", m.label()),
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => self.notify(
+                                                format!("Eroare Always-On USB: {e}"),
+                                                true,
+                                            ),
+                                        }
+                                    }
+                                    HardwareUiAction::SetWinKeyLock(v) => {
+                                        match self.hw.set_win_key_lock(v) {
+                                            Ok(()) => {
+                                                self.snap.gamezone_state.win_key_locked = v;
+                                                self.notify(
+                                                    if v {
+                                                        "Win Key BLOCAT"
+                                                    } else {
+                                                        "Win Key activ"
+                                                    },
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.notify(format!("Eroare Win Key: {e}"), true)
+                                            }
+                                        }
+                                    }
+                                    HardwareUiAction::SetTouchpadLock(v) => {
+                                        match self.hw.set_touchpad_lock(v) {
+                                            Ok(()) => {
+                                                self.snap.gamezone_state.touchpad_locked = v;
+                                                self.notify(
+                                                    if v {
+                                                        "Touchpad BLOCAT"
+                                                    } else {
+                                                        "Touchpad activ"
+                                                    },
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.notify(format!("Eroare Touchpad: {e}"), true)
+                                            }
+                                        }
+                                    }
+                                    HardwareUiAction::SetKeyboardBacklight(state) => {
+                                        match self.hw.set_keyboard_backlight(state) {
+                                            Ok(actual) => {
+                                                self.snap.keyboard_backlight.state = Some(actual);
+                                                self.notify(
+                                                    format!(
+                                                        "Iluminare tastatură -> {}",
+                                                        actual.label()
+                                                    ),
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.notify(format!("Eroare Iluminare: {e}"), true)
+                                            }
+                                        }
+                                    }
+                                    HardwareUiAction::SetRefreshRate(hz) => {
+                                        match self.hw.set_refresh_rate(hz) {
+                                            Ok(()) => {
+                                                self.snap.display.current_hz = hz;
+                                                self.notify(
+                                                    format!("Refresh Rate -> {hz} Hz"),
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => self.notify(
+                                                format!("Eroare Refresh Rate: {e}"),
+                                                true,
+                                            ),
+                                        }
+                                    }
+                                    HardwareUiAction::SetOverdrive(v) => {
+                                        match self.hw.set_overdrive(v) {
+                                            Ok(()) => {
+                                                self.snap.gamezone_state.overdrive = v;
+                                                self.notify(
+                                                    if v {
+                                                        "Overdrive PORNIT"
+                                                    } else {
+                                                        "Overdrive oprit"
+                                                    },
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.notify(format!("Eroare Overdrive: {e}"), true)
+                                            }
+                                        }
+                                    }
+                                    HardwareUiAction::RequestGpuMode(target) => {
+                                        let cur = self
+                                            .snap
+                                            .gamezone_state
+                                            .gpu_mode
+                                            .unwrap_or(GpuWorkingMode::Hybrid);
+                                        if target.requires_reboot_from(cur) {
+                                            self.pending_gpu_reboot_mode = Some(target);
+                                        } else {
+                                            match self.hw.set_gpu_mode(target) {
+                                                Ok(()) => {
+                                                    self.snap.gamezone_state.gpu_mode = Some(target);
+                                                    self.notify(
+                                                        format!("Mod GPU -> {}", target.label()),
+                                                        false,
+                                                    );
+                                                }
+                                                Err(e) => self
+                                                    .notify(format!("Eroare Mod GPU: {e}"), true),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Tab::Automation => {
+                            let mut actions = Vec::new();
+                            render_automation_tab(
+                                ui,
+                                &mut self.config,
+                                self.autostart_enabled,
+                                &self.snap,
+                                &self.diagnostic_text,
+                                &mut actions,
+                            );
+                            for act in actions {
+                                match act {
+                                    AutomationUiAction::SaveConfig => match self.config.save() {
+                                        Ok(_) => self.notify("Configurație salvată.", false),
+                                        Err(e) => {
+                                            self.notify(format!("Eroare salvare: {e}"), true)
+                                        }
+                                    },
+                                    AutomationUiAction::SetAutostart(enable) => {
+                                        match autostart::set_autostart(enable) {
+                                            Ok(()) => {
+                                                self.autostart_enabled = enable;
+                                                self.notify(
+                                                    if enable {
+                                                        "Autostart elevat activat (Task Scheduler)."
+                                                    } else {
+                                                        "Autostart dezactivat."
+                                                    },
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.notify(format!("Eroare Autostart: {e}"), true)
+                                            }
+                                        }
+                                    }
+                                    AutomationUiAction::TestRule { on_ac } => {
+                                        if let Some(summary) =
+                                            crate::automation::apply_power_source_rule(
+                                                &self.config.automation,
+                                                &self.hw,
+                                                on_ac,
+                                            )
+                                        {
+                                            self.refresh_hardware();
+                                            if summary.errors.is_empty() {
+                                                self.notify(
+                                                    format!(
+                                                        "Test [{}]: {}",
+                                                        summary.trigger,
+                                                        summary.actions.join(", ")
+                                                    ),
+                                                    false,
+                                                );
+                                            } else {
+                                                self.notify(
+                                                    format!(
+                                                        "Test [{}] erori: {}",
+                                                        summary.trigger,
+                                                        summary.errors.join("; ")
+                                                    ),
+                                                    true,
+                                                );
+                                            }
+                                        } else {
+                                            self.notify("Regula selectată este dezactivată.", true);
+                                        }
+                                    }
+                                    AutomationUiAction::RefreshDiagnostic => {
+                                        self.refresh_hardware();
+                                        self.diagnostic_text = self.hw.build_probe_report();
+                                        self.notify("Raport diagnostic actualizat.", false);
+                                    }
+                                }
+                            }
+                        }
+                    });
             });
-        });
 
         // Confirmation dialog for GPU MUX mode changes requiring reboot
         if let Some(target_mode) = self.pending_gpu_reboot_mode {
             egui::Window::new("Confirmare Schimbare Mod GPU (MUX)")
                 .collapsible(false)
                 .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .max_width(420.0)
                 .show(ctx, |ui| {
-                    ui.label(format!(
-                        "Trecerea în '{}' modifică configurația MUX din BIOS și necesită repornirea Windows pentru a intra în efect.",
-                        target_mode.label()
-                    ));
-                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Aplică (voi reporni ulterior)").clicked() {
+                        draw_icon(ui, IconKind::Warning, 18.0, ACCENT_WARN);
+                        ui.label(
+                            RichText::new("Modificare hardware MUX (necesită restart)")
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Trecerea în '{}' modifică configurația MUX din BIOS și necesită repornirea Windows pentru a intra în efect.",
+                            target_mode.label()
+                        ))
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if icon_button(
+                            ui,
+                            IconKind::Check,
+                            "Aplică (repornesc ulterior)",
+                            Some(ACCENT_PERFORMANCE),
+                            true,
+                        )
+                        .clicked()
+                        {
                             match self.hw.set_gpu_mode(target_mode) {
                                 Ok(()) => {
                                     self.snap.gamezone_state.gpu_mode = Some(target_mode);

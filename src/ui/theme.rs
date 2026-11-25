@@ -1,15 +1,28 @@
-use egui::{Color32, CornerRadius, Frame, Margin, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use std::sync::Arc;
+
+use egui::{
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin, Pos2,
+    Rect, Response, RichText, Sense, Stroke, TextStyle, Ui, Vec2,
+};
 
 use crate::hardware::gamezone::PowerMode;
+use crate::ui::icons::{paint_icon, IconKind};
 
-pub const BG_CANVAS: Color32 = Color32::from_rgb(11, 15, 23);
-pub const BG_SIDEBAR: Color32 = Color32::from_rgb(15, 20, 31);
-pub const BG_CARD: Color32 = Color32::from_rgb(20, 27, 41);
-pub const BG_CARD_ALT: Color32 = Color32::from_rgb(26, 35, 52);
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(38, 49, 71);
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 241, 248);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(142, 156, 179);
+// Restrained Slate Surface System (DESIGN.md)
+pub const BG_CANVAS: Color32 = Color32::from_rgb(12, 15, 20);
+pub const BG_SIDEBAR: Color32 = Color32::from_rgb(16, 20, 28);
+pub const BG_CARD: Color32 = Color32::from_rgb(20, 25, 35);
+pub const BG_WELL: Color32 = Color32::from_rgb(14, 18, 25);
+pub const BG_HOVER: Color32 = Color32::from_rgb(28, 35, 49);
+pub const BG_ACTIVE: Color32 = Color32::from_rgb(35, 44, 61);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(34, 42, 56);
+pub const BORDER_STRONG: Color32 = Color32::from_rgb(50, 62, 82);
 
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(237, 242, 247);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(150, 163, 184);
+pub const TEXT_DISABLED: Color32 = Color32::from_rgb(91, 103, 123);
+
+// Semantic & Hardware Accents
 pub const ACCENT_QUIET: Color32 = Color32::from_rgb(56, 189, 248);
 pub const ACCENT_BALANCED: Color32 = Color32::from_rgb(226, 232, 240);
 pub const ACCENT_PERFORMANCE: Color32 = Color32::from_rgb(244, 63, 94);
@@ -27,96 +40,258 @@ pub fn mode_color(mode: PowerMode) -> Color32 {
 }
 
 pub fn apply_loq_theme(ctx: &egui::Context) {
+    install_native_windows_fonts(ctx);
+
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG_CANVAS;
     visuals.window_fill = BG_CARD;
-    visuals.faint_bg_color = BG_CARD_ALT;
-    visuals.extreme_bg_color = Color32::from_rgb(8, 11, 17);
+    visuals.faint_bg_color = BG_WELL;
+    visuals.extreme_bg_color = Color32::from_rgb(9, 12, 17);
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.window_corner_radius = CornerRadius::same(10);
+    visuals.window_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
+    visuals.window_shadow = egui::Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_black_alpha(110),
+    };
+    visuals.popup_shadow = egui::Shadow {
+        offset: [0, 4],
+        blur: 14,
+        spread: 0,
+        color: Color32::from_black_alpha(95),
+    };
+
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.inactive.bg_fill = BG_CARD_ALT;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+
+    visuals.widgets.inactive.bg_fill = BG_WELL;
+    visuals.widgets.inactive.weak_bg_fill = BG_WELL;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(7);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(35, 48, 72);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_QUIET);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(7);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(44, 60, 88);
-    visuals.widgets.active.corner_radius = CornerRadius::same(7);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 55);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+
+    visuals.widgets.hovered.bg_fill = BG_HOVER;
+    visuals.widgets.hovered.weak_bg_fill = BG_HOVER;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+
+    visuals.widgets.active.bg_fill = BG_ACTIVE;
+    visuals.widgets.active.weak_bg_fill = BG_ACTIVE;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_QUIET);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 38);
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_QUIET);
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(10.0, 10.0);
-    style.spacing.button_padding = Vec2::new(12.0, 7.0);
-    style.spacing.slider_width = 220.0;
+    // Fixed, restrained Operate typographic scale (1.15-1.2 ratio)
+    style.text_styles = [
+        (TextStyle::Heading, FontId::new(19.0, FontFamily::Proportional)),
+        (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
+        (TextStyle::Button, FontId::new(12.5, FontFamily::Proportional)),
+        (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
+        (TextStyle::Monospace, FontId::new(12.5, FontFamily::Monospace)),
+    ]
+    .into();
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(11.0, 6.0);
+    style.spacing.slider_width = 230.0;
+    style.spacing.scroll = egui::style::ScrollStyle {
+        floating: true,
+        bar_width: 6.0,
+        handle_min_length: 28.0,
+        bar_inner_margin: 3.0,
+        bar_outer_margin: 2.0,
+        ..egui::style::ScrollStyle::solid()
+    };
     ctx.set_style(style);
+}
+
+/// Loads native Windows 11 fonts (`Segoe UI` + `Consolas`) directly from `C:\Windows\Fonts`
+/// for crisp diacritics and tabular numeric stability without bloating the executable.
+fn install_native_windows_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+        fonts
+            .font_data
+            .insert("segoe_ui".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "segoe_ui".to_owned());
+    }
+
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
+        fonts
+            .font_data
+            .insert("consolas".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, "consolas".to_owned());
+    }
+
+    ctx.set_fonts(fonts);
 }
 
 pub fn card_frame() -> Frame {
     Frame::new()
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(14))
 }
 
-pub fn accent_card_frame(accent: Color32, active: bool) -> Frame {
-    let stroke = if active {
-        Stroke::new(1.8_f32, accent)
-    } else {
-        Stroke::new(1.0_f32, BORDER_SUBTLE)
-    };
-    let fill = if active {
-        Color32::from_rgb(24, 33, 51)
-    } else {
-        BG_CARD
-    };
+pub fn well_frame() -> Frame {
     Frame::new()
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(12))
+        .fill(BG_WELL)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::same(4))
 }
 
-pub fn section_title(ui: &mut Ui, title: &str, subtitle: &str) {
-    ui.label(
-        egui::RichText::new(title)
-            .size(18.0)
-            .strong()
-            .color(TEXT_PRIMARY),
-    );
+pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str) {
+    ui.label(RichText::new(title).size(19.0).strong().color(TEXT_PRIMARY));
     if !subtitle.is_empty() {
-        ui.label(egui::RichText::new(subtitle).size(12.0).color(TEXT_MUTED));
+        ui.add_space(1.0);
+        ui.label(RichText::new(subtitle).size(12.0).color(TEXT_MUTED));
     }
-    ui.add_space(6.0);
+    ui.add_space(10.0);
 }
 
-pub fn pill(ui: &mut Ui, text: &str, color: Color32) {
-    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 30);
+pub fn section_heading(ui: &mut Ui, title: &str) {
+    ui.add_space(4.0);
+    ui.label(RichText::new(title).size(13.5).strong().color(TEXT_PRIMARY));
+    ui.add_space(2.0);
+}
+
+pub fn status_badge(ui: &mut Ui, text: &str, color: Color32) {
+    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 24);
+    let border = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 120);
     Frame::new()
         .fill(fill)
-        .stroke(Stroke::new(1.0_f32, color))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(8, 3))
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(11.5).strong().color(color));
+            ui.label(RichText::new(text).size(11.0).strong().color(color));
         });
 }
 
-/// Compact custom-painted sparkline for live telemetry cards.
+/// Unified Windows-11-style toggle switch (34x18px) for consistent binary controls.
+pub fn toggle_switch(ui: &mut Ui, on: bool, enabled: bool) -> Response {
+    let desired = Vec2::new(34.0, 18.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(desired, sense);
+
+    if ui.is_rect_visible(rect) {
+        let how_on = ui.ctx().animate_bool_responsive(response.id, on);
+        let radius = rect.height() * 0.5;
+        let bg = if !enabled {
+            Color32::from_rgb(24, 30, 42)
+        } else if on {
+            if response.hovered() {
+                Color32::from_rgb(76, 200, 252)
+            } else {
+                ACCENT_QUIET
+            }
+        } else if response.hovered() {
+            BG_HOVER
+        } else {
+            BG_WELL
+        };
+        let border = if !enabled {
+            BORDER_SUBTLE
+        } else if on {
+            bg
+        } else if response.hovered() {
+            BORDER_STRONG
+        } else {
+            BORDER_SUBTLE
+        };
+
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(radius as u8), bg);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(radius as u8),
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+
+        let knob_r = radius - 3.0;
+        let min_x = rect.left() + radius;
+        let max_x = rect.right() - radius;
+        let kx = egui::lerp(min_x..=max_x, how_on);
+        let knob_color = if !enabled {
+            TEXT_DISABLED
+        } else if on {
+            Color32::from_rgb(10, 14, 20)
+        } else {
+            TEXT_PRIMARY
+        };
+        painter.circle_filled(Pos2::new(kx, rect.center().y), knob_r, knob_color);
+    }
+
+    response
+}
+
+/// Uniform segmented option button intended to sit inside `well_frame()`.
+pub fn segmented_button(ui: &mut Ui, label: &str, selected: bool, accent: Color32) -> Response {
+    let fill = if selected {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 30)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if selected {
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150))
+    } else {
+        Stroke::NONE
+    };
+    let text_color = if selected { TEXT_PRIMARY } else { TEXT_MUTED };
+
+    ui.add(
+        egui::Button::new(RichText::new(label).size(12.0).color(text_color))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(5))
+            .min_size(Vec2::new(0.0, 26.0)),
+    )
+}
+
+/// Subtle horizontal telemetry bar (4px tall) with tabular proportion.
+pub fn meter_bar(ui: &mut Ui, fraction: f32, color: Color32) {
+    let desired = Vec2::new(ui.available_width().max(40.0), 4.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(2), BG_WELL);
+    let w = (rect.width() * fraction.clamp(0.0, 1.0)).max(0.0);
+    if w > 0.5 {
+        let fill_rect = Rect::from_min_size(rect.min, Vec2::new(w, rect.height()));
+        painter.rect_filled(fill_rect, CornerRadius::same(2), color);
+    }
+}
+
+/// Restrained sparkline used strictly when live time-series history carries diagnostic value.
 pub fn sparkline(ui: &mut Ui, values: &[f32], min_v: f32, max_v: f32, color: Color32, height: f32) {
     let desired = Vec2::new(ui.available_width().max(80.0), height);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
 
-    painter.rect_filled(rect, CornerRadius::same(6), Color32::from_rgb(13, 18, 28));
+    painter.rect_filled(rect, CornerRadius::same(5), BG_WELL);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(6),
-        Stroke::new(1.0_f32, Color32::from_rgb(28, 37, 54)),
+        CornerRadius::same(5),
+        Stroke::new(1.0_f32, Color32::from_rgb(24, 31, 44)),
         egui::StrokeKind::Inside,
     );
 
@@ -124,7 +299,7 @@ pub fn sparkline(ui: &mut Ui, values: &[f32], min_v: f32, max_v: f32, color: Col
         return;
     }
 
-    let pad = 4.0;
+    let pad = 3.0;
     let inner = Rect::from_min_max(
         Pos2::new(rect.left() + pad, rect.top() + pad),
         Pos2::new(rect.right() - pad, rect.bottom() - pad),
@@ -140,8 +315,7 @@ pub fn sparkline(ui: &mut Ui, values: &[f32], min_v: f32, max_v: f32, color: Col
         pts.push(Pos2::new(x, y));
     }
 
-    // Subtle shaded area under curve
-    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28);
+    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 22);
     for w in pts.windows(2) {
         let quad = vec![
             w[0],
@@ -152,5 +326,141 @@ pub fn sparkline(ui: &mut Ui, values: &[f32], min_v: f32, max_v: f32, color: Col
         painter.add(egui::Shape::convex_polygon(quad, fill, Stroke::NONE));
     }
 
-    painter.add(egui::Shape::line(pts, Stroke::new(1.8_f32, color)));
+    painter.add(egui::Shape::line(pts, Stroke::new(1.5_f32, color)));
+}
+
+/// Crisp button with leading vector icon and optional semantic accent tint.
+pub fn icon_button(
+    ui: &mut Ui,
+    icon: IconKind,
+    label: &str,
+    accent: Option<Color32>,
+    enabled: bool,
+) -> Response {
+    let text_color = if !enabled {
+        TEXT_DISABLED
+    } else if let Some(c) = accent {
+        c
+    } else {
+        TEXT_PRIMARY
+    };
+
+    let font = FontId::new(12.5, FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, text_color);
+
+    let icon_sz = 14.0;
+    let gap = 7.0;
+    let pad_x = 11.0;
+    let height = 28.0;
+    let width = pad_x * 2.0 + icon_sz + gap + galley.size().x;
+
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && response.hovered();
+        let active = enabled && response.is_pointer_button_down_on();
+
+        let (fill, border_color) = if !enabled {
+            (BG_WELL, BORDER_SUBTLE)
+        } else if let Some(c) = accent {
+            let alpha = if active {
+                52
+            } else if hovered {
+                40
+            } else {
+                26
+            };
+            let b_alpha = if hovered { 210 } else { 140 };
+            (
+                Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha),
+                Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), b_alpha),
+            )
+        } else if active {
+            (BG_ACTIVE, BORDER_STRONG)
+        } else if hovered {
+            (BG_HOVER, BORDER_STRONG)
+        } else {
+            (BG_WELL, BORDER_SUBTLE)
+        };
+
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(6), fill);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0_f32, border_color),
+            egui::StrokeKind::Inside,
+        );
+
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + pad_x + icon_sz * 0.5, rect.center().y),
+            Vec2::splat(icon_sz),
+        );
+        paint_icon(painter, icon_rect, icon, text_color);
+
+        let text_pos = Pos2::new(
+            rect.left() + pad_x + icon_sz + gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, text_color);
+    }
+
+    response
+}
+
+/// Compact inline switch item with vector icon, title, optional subtext, and toggle pill.
+/// Returns `true` when toggled by the user.
+pub fn labeled_toggle(
+    ui: &mut Ui,
+    icon: IconKind,
+    label: &str,
+    sublabel: Option<&str>,
+    on: bool,
+    enabled: bool,
+) -> bool {
+    let mut toggled = false;
+    let frame = Frame::new()
+        .fill(BG_WELL)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(10, 7));
+
+    frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let icon_color = if !enabled {
+                TEXT_DISABLED
+            } else if on {
+                ACCENT_QUIET
+            } else {
+                TEXT_MUTED
+            };
+            let (irec, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+            paint_icon(ui.painter(), irec, icon, icon_color);
+            ui.add_space(2.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(
+                    RichText::new(label)
+                        .size(12.5)
+                        .color(if enabled { TEXT_PRIMARY } else { TEXT_DISABLED }),
+                );
+                if let Some(sub) = sublabel {
+                    ui.label(
+                        RichText::new(sub)
+                            .size(10.5)
+                            .color(if enabled { TEXT_MUTED } else { TEXT_DISABLED }),
+                    );
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if toggle_switch(ui, on, enabled).clicked() && enabled {
+                    toggled = true;
+                }
+            });
+        });
+    });
+    toggled
 }
