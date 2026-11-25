@@ -1,0 +1,297 @@
+use serde::{Deserialize, Serialize};
+
+use crate::hardware::wmi_client::{WmiClient, WmiError, WmiValue};
+
+pub const CLASS_GAMEZONE: &str = "LENOVO_GAMEZONE_DATA";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PowerMode {
+    Quiet,
+    Balanced,
+    Performance,
+    Custom,
+}
+
+impl PowerMode {
+    pub fn from_wmi(val: u32) -> Option<Self> {
+        match val {
+            1 => Some(Self::Quiet),
+            2 => Some(Self::Balanced),
+            3 => Some(Self::Performance),
+            224 | 255 => Some(Self::Custom),
+            _ => None,
+        }
+    }
+
+    pub fn to_wmi(self, custom_code: u32) -> u32 {
+        match self {
+            Self::Quiet => 1,
+            Self::Balanced => 2,
+            Self::Performance => 3,
+            Self::Custom => custom_code,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Quiet => "Quiet",
+            Self::Balanced => "Balanced",
+            Self::Performance => "Performance",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn led_hint(self) -> &'static str {
+        match self {
+            Self::Quiet => "LED Albastru",
+            Self::Balanced => "LED Alb",
+            Self::Performance => "LED Roșu",
+            Self::Custom => "LED Violet",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GpuWorkingMode {
+    Hybrid,
+    HybridIGpuOnly,
+    HybridAuto,
+    DGpuOnly,
+}
+
+impl GpuWorkingMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hybrid => "Hybrid Mode",
+            Self::HybridIGpuOnly => "Hybrid-iGPU Only",
+            Self::HybridAuto => "Hybrid-Auto",
+            Self::DGpuOnly => "dGPU Only (MUX)",
+        }
+    }
+
+    pub fn requires_reboot_from(self, current: Self) -> bool {
+        (self == Self::DGpuOnly) != (current == Self::DGpuOnly)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GameZoneCapabilities {
+    pub version: u32,
+    pub smart_fan_supported: bool,
+    pub smart_fan_support_list: u32,
+    pub custom_mode_code: u32,
+    pub fan_cooling_supported: bool,
+    pub fan_count: u32,
+    pub fan_max_speed: u32,
+    pub gsync_supported: bool,
+    pub igpu_mode_supported: bool,
+    pub overdrive_supported: bool,
+    pub win_key_supported: bool,
+    pub touchpad_supported: bool,
+    pub gpu_oc_supported: bool,
+    pub cpu_oc_supported: bool,
+    pub bios_oc_supported: bool,
+    pub keyboard_feature_list: u32,
+    pub dgpu_hw_id: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GameZoneState {
+    pub power_mode: Option<PowerMode>,
+    pub raw_smart_fan_mode: u32,
+    pub fan_full_speed: bool,
+    pub fan1_rpm: u32,
+    pub fan2_rpm: u32,
+    pub cpu_temp_c: u32,
+    pub gpu_temp_c: u32,
+    pub gpu_mode: Option<GpuWorkingMode>,
+    pub overdrive: bool,
+    pub win_key_locked: bool,
+    pub touchpad_locked: bool,
+    pub intelligent_submode: u32,
+}
+
+pub struct GameZone<'a> {
+    wmi: &'a WmiClient,
+    path: String,
+}
+
+impl<'a> GameZone<'a> {
+    pub fn open(wmi: &'a WmiClient) -> Result<Self, WmiError> {
+        let path = wmi.first_instance_path(CLASS_GAMEZONE)?;
+        Ok(Self { wmi, path })
+    }
+
+    fn call_get_u32(&self, method: &str) -> Result<u32, WmiError> {
+        let out = self
+            .wmi
+            .exec_method(CLASS_GAMEZONE, &self.path, method, &[])?;
+        out.get_u32("Data")
+    }
+
+    fn call_set_u32(&self, method: &str, data: u32) -> Result<(), WmiError> {
+        self.wmi.exec_method(
+            CLASS_GAMEZONE,
+            &self.path,
+            method,
+            &[("Data", WmiValue::U32(data))],
+        )?;
+        Ok(())
+    }
+
+    pub fn probe_capabilities(&self) -> GameZoneCapabilities {
+        let mut caps = GameZoneCapabilities {
+            custom_mode_code: 255,
+            ..Default::default()
+        };
+
+        caps.version = self.call_get_u32("GetVersion").unwrap_or(0);
+        caps.smart_fan_supported = self.call_get_u32("IsSupportSmartFan").unwrap_or(0) > 0;
+        caps.smart_fan_support_list = self.call_get_u32("GetSmartFanSupportList").unwrap_or(0);
+        caps.fan_cooling_supported = self.call_get_u32("IsSupportFanCooling").unwrap_or(0) > 0;
+        caps.fan_count = self.call_get_u32("GetFanCount").unwrap_or(2);
+        caps.fan_max_speed = self.call_get_u32("GetFanMaxSpeed").unwrap_or(5200);
+        caps.gsync_supported = self.call_get_u32("IsSupportGSync").unwrap_or(0) > 0;
+        caps.igpu_mode_supported = self.call_get_u32("IsSupportIGPUMode").unwrap_or(0) > 0;
+        caps.overdrive_supported = self.call_get_u32("IsSupportOD").unwrap_or(0) > 0;
+        caps.win_key_supported = self.call_get_u32("IsSupportDisableWinKey").unwrap_or(0) > 0;
+        caps.touchpad_supported = self.call_get_u32("IsSupportDisableTP").unwrap_or(0) > 0;
+        caps.gpu_oc_supported = self.call_get_u32("IsSupportGpuOC").unwrap_or(0) > 0;
+        caps.cpu_oc_supported = self.call_get_u32("IsSupportCpuOC").unwrap_or(0) > 0;
+        caps.bios_oc_supported = self.call_get_u32("IsBIOSSupportOC").unwrap_or(0) > 0;
+        caps.keyboard_feature_list = self.call_get_u32("GetKeyboardfeaturelist").unwrap_or(0);
+
+        if let Ok(out) = self
+            .wmi
+            .exec_method(CLASS_GAMEZONE, &self.path, "GetDGPUHWId", &[])
+        {
+            if let Ok(s) = out.get_string("Data") {
+                caps.dgpu_hw_id = s;
+            }
+        }
+
+        caps
+    }
+
+    pub fn read_state(&self) -> GameZoneState {
+        let raw_mode = self.call_get_u32("GetSmartFanMode").unwrap_or(0);
+        let gsync = self.call_get_u32("GetGSyncStatus").ok();
+        let igpu = self.call_get_u32("GetIGPUModeStatus").ok();
+
+        // In Lenovo GameZone: GetGSyncStatus == 0 means dGPU Only (G-Sync enabled),
+        // GetGSyncStatus == 1 means Hybrid mode (then GetIGPUModeStatus differentiates Hybrid / iGPU / Auto).
+        let gpu_mode = match (gsync, igpu) {
+            (Some(0), _) => Some(GpuWorkingMode::DGpuOnly),
+            (_, Some(1)) => Some(GpuWorkingMode::HybridIGpuOnly),
+            (_, Some(2)) => Some(GpuWorkingMode::HybridAuto),
+            (Some(_), _) | (_, Some(0)) => Some(GpuWorkingMode::Hybrid),
+            _ => None,
+        };
+
+        GameZoneState {
+            power_mode: PowerMode::from_wmi(raw_mode),
+            raw_smart_fan_mode: raw_mode,
+            fan_full_speed: self.call_get_u32("GetFanCoolingStatus").unwrap_or(0) > 0,
+            fan1_rpm: self.call_get_u32("GetFan1Speed").unwrap_or(0),
+            fan2_rpm: self.call_get_u32("GetFan2Speed").unwrap_or(0),
+            cpu_temp_c: self.call_get_u32("GetCPUTemp").unwrap_or(0),
+            gpu_temp_c: self.call_get_u32("GetGPUTemp").unwrap_or(0),
+            gpu_mode,
+            overdrive: self.call_get_u32("GetODStatus").unwrap_or(0) > 0,
+            win_key_locked: self.call_get_u32("GetWinKeyStatus").unwrap_or(0) > 0,
+            touchpad_locked: self.call_get_u32("GetTPStatus").unwrap_or(0) > 0,
+            intelligent_submode: self.call_get_u32("GetIntelligentSubMode").unwrap_or(0),
+        }
+    }
+
+    pub fn get_power_mode(&self) -> Result<(u32, Option<PowerMode>), WmiError> {
+        let raw = self.call_get_u32("GetSmartFanMode")?;
+        Ok((raw, PowerMode::from_wmi(raw)))
+    }
+
+    pub fn set_power_mode(&self, mode: PowerMode, custom_code: u32) -> Result<(), WmiError> {
+        self.call_set_u32("SetSmartFanMode", mode.to_wmi(custom_code))
+    }
+
+    pub fn set_fan_full_speed(&self, enabled: bool) -> Result<(), WmiError> {
+        self.call_set_u32("SetFanCooling", u32::from(enabled))
+    }
+
+    pub fn get_telemetry_fast(&self) -> (u32, u32, u32, u32) {
+        let cpu_temp = self.call_get_u32("GetCPUTemp").unwrap_or(0);
+        let gpu_temp = self.call_get_u32("GetGPUTemp").unwrap_or(0);
+        let fan1 = self.call_get_u32("GetFan1Speed").unwrap_or(0);
+        let fan2 = self.call_get_u32("GetFan2Speed").unwrap_or(0);
+        (cpu_temp, gpu_temp, fan1, fan2)
+    }
+
+    pub fn set_overdrive(&self, enabled: bool) -> Result<(), WmiError> {
+        self.call_set_u32("SetODStatus", u32::from(enabled))
+    }
+
+    pub fn set_win_key_lock(&self, locked: bool) -> Result<(), WmiError> {
+        self.call_set_u32("SetWinKeyStatus", u32::from(locked))
+    }
+
+    pub fn set_touchpad_lock(&self, locked: bool) -> Result<(), WmiError> {
+        self.call_set_u32("SetTPStatus", u32::from(locked))
+    }
+
+    pub fn set_gpu_mode(&self, mode: GpuWorkingMode) -> Result<(), WmiError> {
+        match mode {
+            GpuWorkingMode::DGpuOnly => {
+                self.call_set_u32("SetGSyncStatus", 0)?;
+            }
+            GpuWorkingMode::Hybrid => {
+                let _ = self.call_set_u32("SetGSyncStatus", 1);
+                self.wmi.exec_method(
+                    CLASS_GAMEZONE,
+                    &self.path,
+                    "SetIGPUModeStatus",
+                    &[("mode", WmiValue::U32(0))],
+                )?;
+            }
+            GpuWorkingMode::HybridIGpuOnly => {
+                let _ = self.call_set_u32("SetGSyncStatus", 1);
+                self.wmi.exec_method(
+                    CLASS_GAMEZONE,
+                    &self.path,
+                    "SetIGPUModeStatus",
+                    &[("mode", WmiValue::U32(1))],
+                )?;
+            }
+            GpuWorkingMode::HybridAuto => {
+                let _ = self.call_set_u32("SetGSyncStatus", 1);
+                self.wmi.exec_method(
+                    CLASS_GAMEZONE,
+                    &self.path,
+                    "SetIGPUModeStatus",
+                    &[("mode", WmiValue::U32(2))],
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_mode_mapping() {
+        assert_eq!(PowerMode::from_wmi(1), Some(PowerMode::Quiet));
+        assert_eq!(PowerMode::from_wmi(2), Some(PowerMode::Balanced));
+        assert_eq!(PowerMode::from_wmi(3), Some(PowerMode::Performance));
+        assert_eq!(PowerMode::from_wmi(255), Some(PowerMode::Custom));
+        assert_eq!(PowerMode::from_wmi(224), Some(PowerMode::Custom));
+        assert_eq!(PowerMode::from_wmi(99), None);
+    }
+
+    #[test]
+    fn gpu_mode_reboot_detection() {
+        assert!(GpuWorkingMode::DGpuOnly.requires_reboot_from(GpuWorkingMode::Hybrid));
+        assert!(GpuWorkingMode::Hybrid.requires_reboot_from(GpuWorkingMode::DGpuOnly));
+        assert!(!GpuWorkingMode::HybridIGpuOnly.requires_reboot_from(GpuWorkingMode::Hybrid));
+    }
+}
