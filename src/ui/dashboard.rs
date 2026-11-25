@@ -2,6 +2,7 @@ use egui::{Color32, RichText, Ui};
 
 use crate::hardware::energy_drv::BatteryChargeMode;
 use crate::hardware::gamezone::PowerMode;
+use crate::hardware::lighting::WhiteKeyboardBacklight;
 use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::FullHardwareSnapshot;
 use crate::ui::theme::{
@@ -16,7 +17,15 @@ pub enum DashboardAction {
     SetBatteryMode(BatteryChargeMode),
     SetRefreshRate(u32),
     SetWinKeyLock(bool),
-    SetKeyboardBrightness(u8),
+    SetKeyboardBacklight(WhiteKeyboardBacklight),
+}
+
+pub fn preferred_low_refresh_rate(rates: &[u32]) -> u32 {
+    if rates.contains(&60) {
+        60
+    } else {
+        rates.first().copied().unwrap_or(60)
+    }
 }
 
 pub fn render_dashboard(
@@ -31,17 +40,28 @@ pub fn render_dashboard(
         "Control rapid moduri de putere, telemetrie live și comutatoare hardware",
     );
 
+    let on_ac = if telemetry.history.is_empty() {
+        hw.on_ac
+    } else {
+        telemetry.latest.battery.on_ac
+    };
+
     // 1. Power Mode Selector Cards (4 columns)
     ui.columns(4, |cols| {
         let modes = [
-            (PowerMode::Quiet, "Silențios & autonomie"),
-            (PowerMode::Balanced, "Echilibrat zilnic"),
-            (PowerMode::Performance, "Putere maximă jocuri"),
-            (PowerMode::Custom, "Curbe & limite proprii"),
+            (PowerMode::Quiet, "Silențios & autonomie", false),
+            (PowerMode::Balanced, "Echilibrat zilnic", false),
+            (PowerMode::Performance, "Putere maximă jocuri", true),
+            (PowerMode::Custom, "Curbe & limite proprii", true),
         ];
-        for (idx, (mode, desc)) in modes.into_iter().enumerate() {
+        for (idx, (mode, desc, needs_ac)) in modes.into_iter().enumerate() {
             let active = hw.gamezone_state.power_mode == Some(mode);
-            let accent = mode_color(mode);
+            let blocked_by_battery = needs_ac && !on_ac;
+            let accent = if blocked_by_battery {
+                TEXT_MUTED
+            } else {
+                mode_color(mode)
+            };
             accent_card_frame(accent, active).show(&mut cols[idx], |ui| {
                 ui.set_min_height(92.0);
                 ui.horizontal(|ui| {
@@ -49,16 +69,25 @@ pub fn render_dashboard(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if active {
                             pill(ui, "ACTIV", accent);
+                        } else if blocked_by_battery {
+                            pill(ui, "Necesită AC", ACCENT_WARN);
                         }
                     });
                 });
                 ui.label(RichText::new(desc).size(11.5).color(TEXT_MUTED));
                 ui.label(RichText::new(mode.led_hint()).size(10.5).color(TEXT_MUTED));
                 ui.add_space(6.0);
+                let btn_label = if active {
+                    "Selectat"
+                } else if blocked_by_battery {
+                    "Conectează AC"
+                } else {
+                    "Activează"
+                };
                 if ui
                     .add_enabled(
-                        !active,
-                        egui::Button::new(if active { "Selectat" } else { "Activează" })
+                        !active && !blocked_by_battery,
+                        egui::Button::new(btn_label)
                             .min_size(egui::vec2(ui.available_width(), 26.0)),
                     )
                     .clicked()
@@ -285,10 +314,20 @@ pub fn render_dashboard(
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             let fs = hw.gamezone_state.fan_full_speed;
-            if ui
-                .selectable_label(fs, if fs { "🌀 Full Speed: PORNIT" } else { "🌀 Full Speed: Oprit" })
-                .clicked()
-            {
+            let fs_resp = ui.add_enabled(
+                on_ac || fs,
+                egui::SelectableLabel::new(
+                    fs,
+                    if fs {
+                        "🌀 Full Speed: PORNIT"
+                    } else if !on_ac {
+                        "🌀 Full Speed (Necesită AC)"
+                    } else {
+                        "🌀 Full Speed: Oprit"
+                    },
+                ),
+            );
+            if fs_resp.clicked() {
                 actions.push(DashboardAction::SetFullSpeed(!fs));
             }
 
@@ -347,34 +386,30 @@ pub fn render_dashboard(
                 actions.push(DashboardAction::SetWinKeyLock(!win_locked));
             }
 
-            // Quick Refresh Rate toggle (60 Hz <-> Max Hz)
+            // Quick Refresh Rate toggle (prefer 60 Hz <-> Max Hz)
             if let Some(&max_hz) = hw.display.supported_rates.last() {
-                if hw.display.supported_rates.len() >= 2 {
+                let low_hz = preferred_low_refresh_rate(&hw.display.supported_rates);
+                if low_hz != max_hz {
                     let cur = hw.display.current_hz;
-                    let target = if cur == max_hz {
-                        hw.display.supported_rates[0]
-                    } else {
-                        max_hz
-                    };
-                    if ui
-                        .button(format!("🖥 {cur} Hz -> {target} Hz"))
-                        .clicked()
-                    {
+                    let target = if cur == max_hz { low_hz } else { max_hz };
+                    if ui.button(format!("🖥 {cur} Hz -> {target} Hz")).clicked() {
                         actions.push(DashboardAction::SetRefreshRate(target));
                     }
                 }
             }
 
-            // Quick Keyboard Backlight cycle
-            if let Some(kbd) = hw.lighting_zones.iter().find(|z| z.id == 0) {
-                let max_b = kbd.max_brightness.max(2);
-                let cur_b = kbd.current_brightness;
-                let next_b = if cur_b >= max_b { 0 } else { cur_b + 1 };
+            // Quick Keyboard Backlight cycle (Off -> Low -> High -> Off)
+            if hw.keyboard_backlight.supported {
+                let cur = hw
+                    .keyboard_backlight
+                    .state
+                    .unwrap_or(WhiteKeyboardBacklight::Off);
+                let next = cur.next_cycle();
                 if ui
-                    .button(format!("⌨ Tastatură: {cur_b}/{max_b}"))
+                    .button(format!("⌨ Tastatură: {}", cur.label()))
                     .clicked()
                 {
-                    actions.push(DashboardAction::SetKeyboardBrightness(next_b));
+                    actions.push(DashboardAction::SetKeyboardBacklight(next));
                 }
             }
         });

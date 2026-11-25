@@ -10,19 +10,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{unbounded, Receiver};
 use egui::{Color32, RichText, ViewportCommand};
 use parking_lot::RwLock;
 
 use crate::automation::autostart;
 use crate::config::{AppConfig, CustomPreset};
-use crate::hardware::energy_drv::BatteryChargeMode;
 use crate::hardware::events::HardwareEvent;
 use crate::hardware::fan::FanCurve;
 use crate::hardware::gamezone::{GpuWorkingMode, PowerMode};
 use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::{relaunch_as_admin, FullHardwareSnapshot, HardwareController};
-use crate::tray::{TrayAction, TrayController};
+use crate::tray::{spawn_tray_thread, TraySpawnConfig, TrayUiNotification};
 use crate::ui::automation_tab::{render_automation_tab, AutomationUiAction};
 use crate::ui::custom_limits::{render_custom_limits_tab, PowerLimitUiAction};
 use crate::ui::dashboard::{render_dashboard, DashboardAction};
@@ -49,11 +48,12 @@ pub struct LoqApp {
     telemetry: Arc<RwLock<TelemetryStore>>,
     telemetry_interval_ms: Arc<AtomicU64>,
     event_rx: Receiver<HardwareEvent>,
+    tray_rx: Receiver<TrayUiNotification>,
+    shared_power_mode: Arc<RwLock<Option<PowerMode>>>,
     stop_flag: Arc<AtomicBool>,
-    tray: Option<TrayController>,
     config: AppConfig,
     autostart_enabled: bool,
-    window_visible: bool,
+    window_visible: Arc<AtomicBool>,
     allow_close: bool,
     fan_curve: FanCurve,
     new_preset_name: String,
@@ -61,7 +61,6 @@ pub struct LoqApp {
     diagnostic_text: String,
     pending_gpu_reboot_mode: Option<GpuWorkingMode>,
     status_toast: Option<(String, bool, Instant)>,
-    last_tray_update: Instant,
 }
 
 impl LoqApp {
@@ -78,10 +77,20 @@ impl LoqApp {
 
         let config = AppConfig::load_or_default();
         let snap = hw.refresh_all();
-        let max_hz = snap.display.supported_rates.last().copied().unwrap_or(144);
-        let tray = TrayController::new(max_hz)
-            .map_err(|e| tracing::warn!("Tray init failed: {e}"))
-            .ok();
+        let shared_power_mode = Arc::new(RwLock::new(snap.gamezone_state.power_mode));
+        let window_visible = Arc::new(AtomicBool::new(!start_minimized));
+        let (tray_tx, tray_rx) = unbounded();
+
+        let _tray_thread = spawn_tray_thread(TraySpawnConfig {
+            ctx: cc.egui_ctx.clone(),
+            hw: Arc::clone(&hw),
+            telemetry: Arc::clone(&telemetry),
+            current_mode: Arc::clone(&shared_power_mode),
+            supported_rates: snap.display.supported_rates.clone(),
+            window_visible: Arc::clone(&window_visible),
+            stop_flag: Arc::clone(&stop_flag),
+            ui_tx: tray_tx,
+        });
 
         let mut draft_limits = BTreeMap::new();
         for spec in &snap.power_limits {
@@ -104,11 +113,12 @@ impl LoqApp {
             telemetry,
             telemetry_interval_ms,
             event_rx,
+            tray_rx,
+            shared_power_mode,
             stop_flag,
-            tray,
             config,
             autostart_enabled,
-            window_visible: !start_minimized,
+            window_visible,
             allow_close: false,
             fan_curve,
             new_preset_name: String::new(),
@@ -116,7 +126,6 @@ impl LoqApp {
             diagnostic_text,
             pending_gpu_reboot_mode: None,
             status_toast: None,
-            last_tray_update: Instant::now() - Duration::from_secs(10),
         }
     }
 
@@ -132,6 +141,7 @@ impl LoqApp {
 
     fn refresh_hardware(&mut self) {
         self.snap = self.hw.refresh_all();
+        *self.shared_power_mode.write() = self.snap.gamezone_state.power_mode;
         for spec in &self.snap.power_limits {
             self.draft_limits
                 .entry(spec.id)
@@ -141,7 +151,7 @@ impl LoqApp {
     }
 
     fn set_visible(&mut self, ctx: &egui::Context, visible: bool) {
-        self.window_visible = visible;
+        self.window_visible.store(visible, Ordering::Relaxed);
         ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
         if visible {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -155,15 +165,17 @@ impl LoqApp {
         }
     }
 
-    fn process_background_events(&mut self, ctx: &egui::Context) {
+    fn process_background_events(&mut self) {
         // 1. Hardware events (Fn+Q & AC/DC transition)
         while let Ok(evt) = self.event_rx.try_recv() {
             match evt {
                 HardwareEvent::PowerModeChanged(mode) => {
                     self.snap.gamezone_state.power_mode = Some(mode);
+                    *self.shared_power_mode.write() = Some(mode);
                     self.notify(format!("Fn+Q detectat -> {}", mode.label()), false);
                 }
                 HardwareEvent::PowerSourceChanged { on_ac } => {
+                    self.snap.on_ac = on_ac;
                     if let Some(summary) = crate::automation::apply_power_source_rule(
                         &self.config.automation,
                         &self.hw,
@@ -194,96 +206,25 @@ impl LoqApp {
             }
         }
 
-        // 2. System Tray events
-        let tray_actions = self
-            .tray
-            .as_ref()
-            .map(TrayController::poll_actions)
-            .unwrap_or_default();
-        for action in tray_actions {
-            match action {
-                TrayAction::ToggleWindow => {
-                    let next = !self.window_visible;
-                    self.set_visible(ctx, next);
-                }
-                TrayAction::SetPowerMode(mode) => match self.hw.set_power_mode(mode) {
-                    Ok(()) => {
-                        self.snap.gamezone_state.power_mode = Some(mode);
-                        self.notify(format!("Power Mode -> {}", mode.label()), false);
-                    }
-                    Err(e) => self.notify(format!("Eroare Power Mode: {e}"), true),
-                },
-                TrayAction::ToggleFullSpeed => {
-                    let next = !self.snap.gamezone_state.fan_full_speed;
-                    match self.hw.set_fan_full_speed(next) {
-                        Ok(()) => {
-                            self.snap.gamezone_state.fan_full_speed = next;
-                            self.notify(
-                                if next {
-                                    "Full Speed PORNIT"
-                                } else {
-                                    "Full Speed oprit"
-                                },
-                                false,
-                            );
-                        }
-                        Err(e) => self.notify(format!("Eroare Full Speed: {e}"), true),
-                    }
-                }
-                TrayAction::ToggleConservation => {
-                    let cur = self.snap.energy_state.battery_mode;
-                    let next = if cur == Some(BatteryChargeMode::Conservation) {
-                        BatteryChargeMode::Normal
+        // 2. Notifications from the dedicated System Tray thread
+        while let Ok(notif) = self.tray_rx.try_recv() {
+            match notif {
+                TrayUiNotification::RefreshHardware => self.refresh_hardware(),
+                TrayUiNotification::Toast { message, is_err } => self.notify(message, is_err),
+                TrayUiNotification::VisibilityChanged(visible) => {
+                    if visible {
+                        self.telemetry_interval_ms
+                            .store(self.config.ui.telemetry_interval_ms, Ordering::Relaxed);
+                        self.refresh_hardware();
                     } else {
-                        BatteryChargeMode::Conservation
-                    };
-                    match self.hw.set_battery_charge_mode(next) {
-                        Ok(()) => {
-                            self.snap.energy_state.battery_mode = Some(next);
-                            self.notify(format!("Baterie -> {}", next.label()), false);
-                        }
-                        Err(e) => self.notify(format!("Eroare Baterie: {e}"), true),
+                        self.telemetry_interval_ms
+                            .store(self.config.ui.tray_telemetry_interval_ms, Ordering::Relaxed);
                     }
-                }
-                TrayAction::SetRefresh60 => {
-                    let min_hz = self.snap.display.supported_rates.first().copied().unwrap_or(60);
-                    if let Err(e) = self.hw.set_refresh_rate(min_hz) {
-                        self.notify(format!("Eroare Refresh Rate: {e}"), true);
-                    } else {
-                        self.snap.display.current_hz = min_hz;
-                        self.notify(format!("Refresh Rate -> {min_hz} Hz"), false);
-                    }
-                }
-                TrayAction::SetRefreshMax => {
-                    let max_hz = self.snap.display.supported_rates.last().copied().unwrap_or(144);
-                    if let Err(e) = self.hw.set_refresh_rate(max_hz) {
-                        self.notify(format!("Eroare Refresh Rate: {e}"), true);
-                    } else {
-                        self.snap.display.current_hz = max_hz;
-                        self.notify(format!("Refresh Rate -> {max_hz} Hz"), false);
-                    }
-                }
-                TrayAction::Quit => {
-                    self.allow_close = true;
-                    self.stop_flag.store(true, Ordering::Relaxed);
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
         }
 
-        // 3. Periodic tray tooltip & color-coded icon refresh
-        if self.last_tray_update.elapsed() >= Duration::from_secs(2) {
-            self.last_tray_update = Instant::now();
-            let tel = self.telemetry.read().latest.clone();
-            if let Some(ref mut tray) = self.tray {
-                tray.update_status(
-                    self.snap.gamezone_state.power_mode,
-                    tel.cpu_temp_c,
-                    tel.fan1_rpm,
-                    tel.fan2_rpm,
-                );
-            }
-        }
+        *self.shared_power_mode.write() = self.snap.gamezone_state.power_mode;
     }
 }
 
@@ -295,11 +236,10 @@ impl eframe::App for LoqApp {
             self.set_visible(ctx, false);
         }
 
-        self.process_background_events(ctx);
+        self.process_background_events();
 
-        // Low-overhead polling when hidden in tray (zero UI layout/GPU work)
-        if !self.window_visible {
-            ctx.request_repaint_after(Duration::from_millis(300));
+        // Low-overhead polling when hidden in tray (tray thread handles clicks/Quit/tooltips)
+        if !self.window_visible.load(Ordering::Relaxed) {
             return;
         }
 
@@ -435,17 +375,35 @@ impl eframe::App for LoqApp {
                     for act in actions {
                         match act {
                             DashboardAction::SetPowerMode(m) => match self.hw.set_power_mode(m) {
-                                Ok(()) => {
-                                    self.snap.gamezone_state.power_mode = Some(m);
-                                    self.notify(format!("Power Mode -> {}", m.label()), false);
+                                Ok(actual) => {
+                                    self.snap.gamezone_state.power_mode = Some(actual);
+                                    if actual != m {
+                                        self.notify(
+                                            format!(
+                                                "BIOS-ul a păstrat modul {} (modul {} indisponibil acum)",
+                                                actual.label(),
+                                                m.label()
+                                            ),
+                                            true,
+                                        );
+                                    } else {
+                                        self.notify(format!("Power Mode -> {}", actual.label()), false);
+                                    }
                                 }
                                 Err(e) => self.notify(format!("Eroare Power Mode: {e}"), true),
                             },
                             DashboardAction::SetFullSpeed(v) => match self.hw.set_fan_full_speed(v) {
-                                Ok(()) => {
-                                    self.snap.gamezone_state.fan_full_speed = v;
+                                Ok(actual) => {
+                                    self.snap.gamezone_state.fan_full_speed = actual;
+                                    if actual {
+                                        self.snap.gamezone_state.power_mode = Some(PowerMode::Custom);
+                                    }
                                     self.notify(
-                                        if v { "Full Speed PORNIT" } else { "Full Speed oprit" },
+                                        if actual {
+                                            "Full Speed PORNIT"
+                                        } else {
+                                            "Full Speed oprit"
+                                        },
                                         false,
                                     );
                                 }
@@ -479,17 +437,14 @@ impl eframe::App for LoqApp {
                                 }
                                 Err(e) => self.notify(format!("Eroare Win Key: {e}"), true),
                             },
-                            DashboardAction::SetKeyboardBrightness(lvl) => {
-                                let state = u8::from(lvl > 0);
-                                match self.hw.set_lighting(0, lvl, state) {
-                                    Ok(()) => {
-                                        if let Some(z) =
-                                            self.snap.lighting_zones.iter_mut().find(|z| z.id == 0)
-                                        {
-                                            z.current_brightness = lvl;
-                                            z.current_state = state;
-                                        }
-                                        self.notify(format!("Lumină tastatură -> nivel {lvl}"), false);
+                            DashboardAction::SetKeyboardBacklight(state) => {
+                                match self.hw.set_keyboard_backlight(state) {
+                                    Ok(actual) => {
+                                        self.snap.keyboard_backlight.state = Some(actual);
+                                        self.notify(
+                                            format!("Lumină tastatură -> {}", actual.label()),
+                                            false,
+                                        );
                                     }
                                     Err(e) => self.notify(format!("Eroare Tastatură: {e}"), true),
                                 }
@@ -512,10 +467,17 @@ impl eframe::App for LoqApp {
                     for act in actions {
                         match act {
                             FanUiAction::SetFullSpeed(v) => match self.hw.set_fan_full_speed(v) {
-                                Ok(()) => {
-                                    self.snap.gamezone_state.fan_full_speed = v;
+                                Ok(actual) => {
+                                    self.snap.gamezone_state.fan_full_speed = actual;
+                                    if actual {
+                                        self.snap.gamezone_state.power_mode = Some(PowerMode::Custom);
+                                    }
                                     self.notify(
-                                        if v { "Full Speed PORNIT" } else { "Full Speed oprit" },
+                                        if actual {
+                                            "Full Speed PORNIT"
+                                        } else {
+                                            "Full Speed oprit"
+                                        },
                                         false,
                                     );
                                 }
@@ -566,15 +528,29 @@ impl eframe::App for LoqApp {
                 }
 
                 Tab::PowerLimits => {
+                    let on_ac = if tel_snapshot.history.is_empty() {
+                        self.snap.on_ac
+                    } else {
+                        tel_snapshot.latest.battery.on_ac
+                    };
                     let mut actions = Vec::new();
-                    render_custom_limits_tab(ui, &self.snap, &mut self.draft_limits, &mut actions);
+                    render_custom_limits_tab(
+                        ui,
+                        &self.snap,
+                        on_ac,
+                        &mut self.draft_limits,
+                        &mut actions,
+                    );
                     for act in actions {
                         match act {
                             PowerLimitUiAction::ActivateCustomMode => {
                                 match self.hw.set_power_mode(PowerMode::Custom) {
-                                    Ok(()) => {
-                                        self.snap.gamezone_state.power_mode = Some(PowerMode::Custom);
-                                        self.notify("Custom Mode activat.", false);
+                                    Ok(actual) => {
+                                        self.snap.gamezone_state.power_mode = Some(actual);
+                                        self.notify(
+                                            format!("Power Mode -> {}", actual.label()),
+                                            false,
+                                        );
                                     }
                                     Err(e) => self.notify(format!("Eroare Custom Mode: {e}"), true),
                                 }
@@ -695,25 +671,18 @@ impl eframe::App for LoqApp {
                                     Err(e) => self.notify(format!("Eroare Touchpad: {e}"), true),
                                 }
                             }
-                            HardwareUiAction::SetLighting {
-                                id,
-                                brightness,
-                                state,
-                            } => match self.hw.set_lighting(id, brightness, state) {
-                                Ok(()) => {
-                                    if let Some(z) =
-                                        self.snap.lighting_zones.iter_mut().find(|z| z.id == id)
-                                    {
-                                        z.current_brightness = brightness;
-                                        z.current_state = state;
+                            HardwareUiAction::SetKeyboardBacklight(state) => {
+                                match self.hw.set_keyboard_backlight(state) {
+                                    Ok(actual) => {
+                                        self.snap.keyboard_backlight.state = Some(actual);
+                                        self.notify(
+                                            format!("Iluminare tastatură -> {}", actual.label()),
+                                            false,
+                                        );
                                     }
-                                    self.notify(
-                                        format!("Iluminare zona {id} actualizată."),
-                                        false,
-                                    );
+                                    Err(e) => self.notify(format!("Eroare Iluminare: {e}"), true),
                                 }
-                                Err(e) => self.notify(format!("Eroare Iluminare: {e}"), true),
-                            },
+                            }
                             HardwareUiAction::SetRefreshRate(hz) => {
                                 match self.hw.set_refresh_rate(hz) {
                                     Ok(()) => {

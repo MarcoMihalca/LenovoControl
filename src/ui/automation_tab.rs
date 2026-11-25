@@ -260,18 +260,19 @@ fn edit_power_rule(
         ui.horizontal(|ui| {
             ui.label(RichText::new("Lumină Tastatură:").color(TEXT_MUTED));
             let kb_label = match rule.keyboard_brightness {
-                None => "Neschimbat".into(),
-                Some(0) => "Oprit".into(),
-                Some(n) => format!("Nivel {n}"),
+                None => "Neschimbat",
+                Some(0) => "Off",
+                Some(1) => "Low",
+                Some(_) => "High",
             };
             egui::ComboBox::from_id_salt((id_salt, "kb"))
                 .selected_text(kb_label)
                 .show_ui(ui, |ui| {
                     for (val, lbl) in [
                         (None, "Neschimbat"),
-                        (Some(0), "Oprit"),
-                        (Some(1), "Nivel 1"),
-                        (Some(2), "Nivel 2"),
+                        (Some(0), "Off"),
+                        (Some(1), "Low"),
+                        (Some(2), "High"),
                     ] {
                         if ui
                             .selectable_value(&mut rule.keyboard_brightness, val, lbl)

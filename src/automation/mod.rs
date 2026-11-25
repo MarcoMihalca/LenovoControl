@@ -41,14 +41,14 @@ pub fn apply_power_source_rule(
 
     if rule.disable_full_speed {
         match hw.set_fan_full_speed(false) {
-            Ok(()) => actions.push("Full Speed -> Oprit".into()),
+            Ok(_) => actions.push("Full Speed -> Oprit".into()),
             Err(e) => errors.push(format!("Full Speed: {e}")),
         }
     }
 
     if let Some(mode) = rule.power_mode {
         match hw.set_power_mode(mode) {
-            Ok(()) => actions.push(format!("Power Mode -> {}", mode.label())),
+            Ok(actual) => actions.push(format!("Power Mode -> {}", actual.label())),
             Err(e) => errors.push(format!("Power Mode: {e}")),
         }
     }
@@ -68,9 +68,9 @@ pub fn apply_power_source_rule(
     }
 
     if let Some(level) = rule.keyboard_brightness {
-        let state = u8::from(level > 0);
-        match hw.set_lighting(0, level, state) {
-            Ok(()) => actions.push(format!("Lumină tastatură -> nivel {level}")),
+        let target = crate::hardware::lighting::WhiteKeyboardBacklight::from_level_index(level);
+        match hw.set_keyboard_backlight(target) {
+            Ok(actual) => actions.push(format!("Lumină tastatură -> {}", actual.label())),
             Err(e) => errors.push(format!("Tastatură: {e}")),
         }
     }

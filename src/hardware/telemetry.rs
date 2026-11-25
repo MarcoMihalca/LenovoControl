@@ -14,7 +14,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
     SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
 };
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, FILETIME};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -25,8 +25,10 @@ use windows::Win32::System::Power::{
     BATTERY_STATUS, BATTERY_WAIT_STATUS, IOCTL_BATTERY_QUERY_INFORMATION,
     IOCTL_BATTERY_QUERY_STATUS, IOCTL_BATTERY_QUERY_TAG, SYSTEM_POWER_STATUS,
 };
+use windows::Win32::System::Threading::GetSystemTimes;
 
 use crate::hardware::gamezone::GameZone;
+use crate::hardware::power_limits;
 use crate::hardware::wmi_client::WmiClient;
 
 const MAX_HISTORY: usize = 180;
@@ -286,6 +288,36 @@ pub fn probe_nvml_once() -> GpuTelemetry {
     tel
 }
 
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+fn read_system_times() -> Option<(u64, u64, u64)> {
+    let mut idle = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    unsafe {
+        GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).ok()?;
+    }
+    Some((
+        filetime_to_u64(idle),
+        filetime_to_u64(kernel),
+        filetime_to_u64(user),
+    ))
+}
+
+fn compute_cpu_usage_pct(prev: (u64, u64, u64), curr: (u64, u64, u64)) -> f32 {
+    let d_idle = curr.0.saturating_sub(prev.0);
+    let d_kernel = curr.1.saturating_sub(prev.1); // kernel time includes idle time on Win32
+    let d_user = curr.2.saturating_sub(prev.2);
+    let total = d_kernel.saturating_add(d_user);
+    if total == 0 {
+        return 0.0;
+    }
+    let busy = total.saturating_sub(d_idle);
+    ((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
+}
+
 pub fn spawn_telemetry_thread(
     store: Arc<RwLock<TelemetryStore>>,
     interval_ms: Arc<AtomicU64>,
@@ -296,20 +328,29 @@ pub fn spawn_telemetry_thread(
         .spawn(move || {
             let mut sys = System::new_with_specifics(
                 RefreshKind::nothing()
-                    .with_cpu(CpuRefreshKind::everything())
+                    .with_cpu(CpuRefreshKind::nothing().with_frequency())
                     .with_memory(MemoryRefreshKind::everything()),
             );
+            let mut prev_times = read_system_times();
             let wmi = WmiClient::connect_root_wmi().ok();
             let nvml = Nvml::init().ok();
             let mut last_nvml_check = Instant::now() - Duration::from_secs(60);
             let mut cached_nvml = GpuTelemetry::default();
 
             while !stop.load(Ordering::Relaxed) {
-                sys.refresh_cpu_usage();
                 sys.refresh_cpu_frequency();
                 sys.refresh_memory();
 
-                let cpu_usage = sys.global_cpu_usage();
+                // Accurate Windows Task Manager-compatible CPU % via Win32 GetSystemTimes delta
+                let curr_times = read_system_times();
+                let cpu_usage = match (prev_times, curr_times) {
+                    (Some(prev), Some(curr)) => compute_cpu_usage_pct(prev, curr),
+                    _ => 0.0,
+                };
+                if curr_times.is_some() {
+                    prev_times = curr_times;
+                }
+
                 let cpu_freq = sys
                     .cpus()
                     .iter()
@@ -319,11 +360,23 @@ pub fn spawn_telemetry_thread(
                 let ram_used_gb = sys.used_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
                 let ram_total_gb = sys.total_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
 
-                let (cpu_temp, mut gpu_temp, fan1, fan2) = wmi
+                // Prefer Gen 8 LENOVO_OTHER_METHOD (SensorsControllerV3) for live RPM & temps,
+                // falling back to LENOVO_GAMEZONE_DATA where needed.
+                let (gz_cpu_t, gz_gpu_t, gz_fan1, gz_fan2) = wmi
                     .as_ref()
                     .and_then(|c| GameZone::open(c).ok())
                     .map(|gz| gz.get_telemetry_fast())
                     .unwrap_or((0, 0, 0, 0));
+
+                let gen8 = wmi
+                    .as_ref()
+                    .and_then(|c| power_limits::read_gen8_sensors(c).ok())
+                    .unwrap_or_default();
+
+                let cpu_temp = gen8.cpu_temp_c.unwrap_or(gz_cpu_t);
+                let mut gpu_temp = gen8.gpu_temp_c.unwrap_or(gz_gpu_t);
+                let fan1 = gen8.fan1_rpm.filter(|&v| v > 0).unwrap_or(gz_fan1);
+                let fan2 = gen8.fan2_rpm.filter(|&v| v > 0).unwrap_or(gz_fan2);
 
                 // Only poll NVML when GameZone reports non-zero GPU temp (dGPU awake) or every 15s
                 let should_poll_nvml = gpu_temp > 0 || last_nvml_check.elapsed() >= Duration::from_secs(15);
@@ -385,4 +438,16 @@ pub fn spawn_telemetry_thread(
             }
         })
         .expect("spawn telemetry thread")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_usage_from_system_times_delta() {
+        // kernel includes idle: delta_idle=750, delta_kernel=850 (100 busy kernel), delta_user=150 => total=1000, busy=250 => 25%
+        let pct = compute_cpu_usage_pct((1000, 2000, 500), (1750, 2850, 650));
+        assert!((pct - 25.0).abs() < 0.01, "expected ~25%, got {pct}");
+    }
 }

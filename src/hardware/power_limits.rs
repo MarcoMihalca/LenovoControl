@@ -6,6 +6,13 @@ pub const CLASS_CAPABILITY_00: &str = "LENOVO_CAPABILITY_DATA_00";
 pub const CLASS_CAPABILITY_01: &str = "LENOVO_CAPABILITY_DATA_01";
 pub const CLASS_OTHER_METHOD: &str = "LENOVO_OTHER_METHOD";
 
+// Lenovo Gen 8 (LOQ 15APH8 / SensorsControllerV3) WMI OtherMethod CapabilityIDs
+pub const CAP_FAN_FULL_SPEED: u32 = 0x0402_0000;
+pub const CAP_CPU_CURRENT_FAN_SPEED: u32 = 0x0403_0001;
+pub const CAP_GPU_CURRENT_FAN_SPEED: u32 = 0x0403_0002;
+pub const CAP_CPU_CURRENT_TEMP: u32 = 0x0504_0000;
+pub const CAP_GPU_CURRENT_TEMP: u32 = 0x0505_0000;
+
 #[derive(Debug, Error)]
 pub enum PowerLimitError {
     #[error("WMI error: {0}")]
@@ -79,9 +86,11 @@ pub fn describe_capability_id(id: u32) -> (String, &'static str) {
         0x0202 => ("GPU Configurable TGP (cTGP)".into(), "W"),
         0x0203 => ("GPU Temperature Limit".into(), "°C"),
         0x0204 => ("GPU Total Processing Power Target (AC)".into(), "W"),
-        0x0205 => ("GPU to CPU Dynamic Boost".into(), "W"),
+        0x020B => ("GPU to CPU Dynamic Boost".into(), "W"),
         0x0402 => ("Fan Full Speed".into(), ""),
-        0x0403 => ("Fan Curve Mode".into(), ""),
+        0x0403 => ("Fan Current Speed".into(), "RPM"),
+        0x0504 => ("CPU Current Temperature".into(), "°C"),
+        0x0505 => ("GPU Current Temperature".into(), "°C"),
         _ => (format!("BIOS Feature 0x{id:08X}"), ""),
     }
 }
@@ -159,6 +168,73 @@ pub fn get_feature_value(wmi: &WmiClient, instance_path: &str, id: u32) -> Resul
     out.get_u32("value")
 }
 
+pub fn set_feature_value(
+    wmi: &WmiClient,
+    instance_path: &str,
+    id: u32,
+    value: u32,
+) -> Result<(), WmiError> {
+    wmi.exec_method(
+        CLASS_OTHER_METHOD,
+        instance_path,
+        "SetFeatureValue",
+        &[
+            ("IDs", WmiValue::U32(id)),
+            ("value", WmiValue::U32(value)),
+        ],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Gen8Sensors {
+    pub cpu_temp_c: Option<u32>,
+    pub gpu_temp_c: Option<u32>,
+    pub fan1_rpm: Option<u32>,
+    pub fan2_rpm: Option<u32>,
+}
+
+/// Reads Gen 8 live sensors (CPU temp, GPU temp, Fan 1 RPM, Fan 2 RPM) from `LENOVO_OTHER_METHOD`.
+pub fn read_gen8_sensors(wmi: &WmiClient) -> Result<Gen8Sensors, WmiError> {
+    let path = wmi.first_instance_path(CLASS_OTHER_METHOD)?;
+    let norm_rpm = |raw: u32| -> u32 {
+        // Some BIOS revisions return RPM directly (e.g. 2200), others return RPM/100 (e.g. 22)
+        if raw > 0 && raw < 100 {
+            raw * 100
+        } else {
+            raw
+        }
+    };
+    let cpu_temp_c = get_feature_value(wmi, &path, CAP_CPU_CURRENT_TEMP)
+        .ok()
+        .filter(|&v| v > 0 && v < 150);
+    let gpu_temp_c = get_feature_value(wmi, &path, CAP_GPU_CURRENT_TEMP)
+        .ok()
+        .filter(|&v| v > 0 && v < 150);
+    let fan1_rpm = get_feature_value(wmi, &path, CAP_CPU_CURRENT_FAN_SPEED)
+        .ok()
+        .map(norm_rpm);
+    let fan2_rpm = get_feature_value(wmi, &path, CAP_GPU_CURRENT_FAN_SPEED)
+        .ok()
+        .map(norm_rpm);
+    Ok(Gen8Sensors {
+        cpu_temp_c,
+        gpu_temp_c,
+        fan1_rpm,
+        fan2_rpm,
+    })
+}
+
+pub fn get_fan_full_speed_other(wmi: &WmiClient) -> Result<bool, WmiError> {
+    let path = wmi.first_instance_path(CLASS_OTHER_METHOD)?;
+    Ok(get_feature_value(wmi, &path, CAP_FAN_FULL_SPEED)? > 0)
+}
+
+pub fn set_fan_full_speed_other(wmi: &WmiClient, enabled: bool) -> Result<(), WmiError> {
+    let path = wmi.first_instance_path(CLASS_OTHER_METHOD)?;
+    set_feature_value(wmi, &path, CAP_FAN_FULL_SPEED, u32::from(enabled))
+}
+
 pub fn set_power_limit(
     wmi: &WmiClient,
     spec: &PowerLimitSpec,
@@ -166,15 +242,7 @@ pub fn set_power_limit(
 ) -> Result<u32, PowerLimitError> {
     let validated = spec.validate(value)?;
     let path = wmi.first_instance_path(CLASS_OTHER_METHOD)?;
-    wmi.exec_method(
-        CLASS_OTHER_METHOD,
-        &path,
-        "SetFeatureValue",
-        &[
-            ("IDs", WmiValue::U32(spec.id)),
-            ("value", WmiValue::U32(validated)),
-        ],
-    )?;
+    set_feature_value(wmi, &path, spec.id, validated)?;
     Ok(validated)
 }
 

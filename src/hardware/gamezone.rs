@@ -178,13 +178,15 @@ impl<'a> GameZone<'a> {
         let gsync = self.call_get_u32("GetGSyncStatus").ok();
         let igpu = self.call_get_u32("GetIGPUModeStatus").ok();
 
-        // In Lenovo GameZone: GetGSyncStatus == 0 means dGPU Only (G-Sync enabled),
-        // GetGSyncStatus == 1 means Hybrid mode (then GetIGPUModeStatus differentiates Hybrid / iGPU / Auto).
+        // Lenovo GameZone convention (verified from LenovoLegionToolkit HybridModeFeature):
+        // - GetGSyncStatus == 1 => GSyncState.On => dGPU Only (MUX)
+        // - GetGSyncStatus == 0 => GSyncState.Off => Hybrid mode, refined by GetIGPUModeStatus:
+        //     0 = Hybrid (Default), 1 = Hybrid-iGPU Only, 2 = Hybrid-Auto
         let gpu_mode = match (gsync, igpu) {
-            (Some(0), _) => Some(GpuWorkingMode::DGpuOnly),
+            (Some(1), _) => Some(GpuWorkingMode::DGpuOnly),
             (_, Some(1)) => Some(GpuWorkingMode::HybridIGpuOnly),
             (_, Some(2)) => Some(GpuWorkingMode::HybridAuto),
-            (Some(_), _) | (_, Some(0)) => Some(GpuWorkingMode::Hybrid),
+            (Some(0), _) | (_, Some(0)) => Some(GpuWorkingMode::Hybrid),
             _ => None,
         };
 
@@ -240,10 +242,11 @@ impl<'a> GameZone<'a> {
     pub fn set_gpu_mode(&self, mode: GpuWorkingMode) -> Result<(), WmiError> {
         match mode {
             GpuWorkingMode::DGpuOnly => {
-                self.call_set_u32("SetGSyncStatus", 0)?;
+                // GSyncState.On = 1 => dGPU Only (MUX, requires reboot)
+                self.call_set_u32("SetGSyncStatus", 1)?;
             }
             GpuWorkingMode::Hybrid => {
-                let _ = self.call_set_u32("SetGSyncStatus", 1);
+                let _ = self.call_set_u32("SetGSyncStatus", 0);
                 self.wmi.exec_method(
                     CLASS_GAMEZONE,
                     &self.path,
@@ -252,7 +255,7 @@ impl<'a> GameZone<'a> {
                 )?;
             }
             GpuWorkingMode::HybridIGpuOnly => {
-                let _ = self.call_set_u32("SetGSyncStatus", 1);
+                let _ = self.call_set_u32("SetGSyncStatus", 0);
                 self.wmi.exec_method(
                     CLASS_GAMEZONE,
                     &self.path,
@@ -261,7 +264,7 @@ impl<'a> GameZone<'a> {
                 )?;
             }
             GpuWorkingMode::HybridAuto => {
-                let _ = self.call_set_u32("SetGSyncStatus", 1);
+                let _ = self.call_set_u32("SetGSyncStatus", 0);
                 self.wmi.exec_method(
                     CLASS_GAMEZONE,
                     &self.path,

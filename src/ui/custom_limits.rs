@@ -20,6 +20,7 @@ pub enum PowerLimitUiAction {
 pub fn render_custom_limits_tab(
     ui: &mut Ui,
     hw: &FullHardwareSnapshot,
+    on_ac: bool,
     draft_limits: &mut BTreeMap<u32, u32>,
     actions: &mut Vec<PowerLimitUiAction>,
 ) {
@@ -33,7 +34,10 @@ pub fn render_custom_limits_tab(
     let is_custom = hw.gamezone_state.power_mode == Some(PowerMode::Custom);
     card_frame().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            if is_custom {
+            if !on_ac {
+                pill(ui, "Necesită Încărcător (AC)", ACCENT_WARN);
+                ui.label("Modul Custom și limitele de putere sunt disponibile doar când laptopul este conectat la priză.");
+            } else if is_custom {
                 pill(ui, "Custom Mode ACTIV", ACCENT_CUSTOM);
                 ui.label("Modificările aplicate prin LENOVO_OTHER_METHOD intră în efect imediat.");
             } else {
@@ -107,7 +111,7 @@ pub fn render_custom_limits_tab(
                         .color(TEXT_MUTED),
                 );
 
-                if ui.button("Aplică").clicked() {
+                if ui.add_enabled(on_ac, egui::Button::new("Aplică")).clicked() {
                     actions.push(PowerLimitUiAction::ApplyLimit {
                         spec: spec.clone(),
                         value: *entry,
@@ -121,7 +125,8 @@ pub fn render_custom_limits_tab(
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if ui
-                .add(
+                .add_enabled(
+                    on_ac,
                     egui::Button::new(RichText::new("✔ Aplică Toate Limitele").strong())
                         .fill(Color32::from_rgba_unmultiplied(168, 85, 247, 70)),
                 )
@@ -138,7 +143,7 @@ pub fn render_custom_limits_tab(
                 actions.push(PowerLimitUiAction::ApplyAll(batch));
             }
 
-            if ui.button("↺ Reset la Default BIOS").clicked() {
+            if ui.add_enabled(on_ac, egui::Button::new("↺ Reset la Default BIOS")).clicked() {
                 for s in &hw.power_limits {
                     draft_limits.insert(s.id, s.default_value);
                 }
