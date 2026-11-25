@@ -115,7 +115,8 @@ fn main() -> eframe::Result<()> {
     };
 
     let cfg = AppConfig::load_or_default();
-    let start_min = start_minimized || cfg.ui.start_minimized;
+    // Only start minimized when launched with `--minimized` (e.g. from Task Scheduler Startup Mode)
+    let start_min = start_minimized;
 
     let hw = Arc::new(HardwareController::new());
     let telemetry = Arc::new(RwLock::new(TelemetryStore::default()));

@@ -1,5 +1,6 @@
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 
+use crate::automation::autostart::AutostartMode;
 use crate::config::{AppConfig, PowerAutomationRule};
 use crate::hardware::gamezone::PowerMode;
 use crate::hardware::FullHardwareSnapshot;
@@ -13,7 +14,7 @@ use crate::ui::theme::{
 #[derive(Debug, Clone)]
 pub enum AutomationUiAction {
     SaveConfig,
-    SetAutostart(bool),
+    SetAutostartMode(AutostartMode),
     TestRule { on_ac: bool },
     RefreshDiagnostic,
 }
@@ -21,7 +22,7 @@ pub enum AutomationUiAction {
 pub fn render_automation_tab(
     ui: &mut Ui,
     config: &mut AppConfig,
-    autostart_enabled: bool,
+    autostart_mode: AutostartMode,
     hw: &FullHardwareSnapshot,
     diagnostic_text: &str,
     actions: &mut Vec<AutomationUiAction>,
@@ -34,21 +35,114 @@ pub fn render_automation_tab(
 
     let mut changed = false;
 
-    // 1. App Behavior & Autostart
+    // 1. App Behavior & Startup Mode
     card_frame().show(ui, |ui| {
         section_heading(ui, "Pornire & Comportament Aplicație");
-        ui.add_space(4.0);
+        ui.add_space(6.0);
 
-        if setting_toggle_row(
-            ui,
-            "Pornire automată cu Windows (Task Scheduler, fără UAC pop-up)",
-            "Pornește silențios minimizat în System Tray la logare",
-            autostart_enabled,
-        ) {
-            actions.push(AutomationUiAction::SetAutostart(!autostart_enabled));
-        }
+        // Unified Startup Mode (Disabled | Normal Window | Minimized to Tray) via Task Scheduler (no UAC popup)
+        ui.horizontal_wrapped(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(
+                    RichText::new("Startup Mode (pornire automată cu Windows)")
+                        .size(12.5)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new("Task Scheduler elevat (fără UAC pop-up) — poți alege Dezactivat, Fereastră Normală sau Minimizat în Tray")
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                well_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        for mode in [
+                            AutostartMode::Disabled,
+                            AutostartMode::Normal,
+                            AutostartMode::Minimized,
+                        ] {
+                            let selected = autostart_mode == mode;
+                            let accent = if mode == AutostartMode::Disabled {
+                                ACCENT_WARN
+                            } else {
+                                ACCENT_QUIET
+                            };
+                            if segmented_button(ui, mode.label(), selected, accent).clicked()
+                                && !selected
+                            {
+                                config.ui.start_minimized = mode == AutostartMode::Minimized;
+                                changed = true;
+                                actions.push(AutomationUiAction::SetAutostartMode(mode));
+                            }
+                        }
+                    });
+                });
+            });
+        });
 
-        ui.add_space(4.0);
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(
+                    RichText::new("Power Mode la pornirea aplicației")
+                        .size(12.5)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new("Aplică automat un profil de putere la pornire, sau lasă Dezactivat pentru a păstra modul BIOS curent")
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let startup_pm_lbl = config
+                    .ui
+                    .startup_power_mode
+                    .map(PowerMode::label)
+                    .unwrap_or("Dezactivat (păstrează BIOS)");
+                egui::ComboBox::from_id_salt("startup_power_mode_combo")
+                    .width(195.0)
+                    .selected_text(startup_pm_lbl)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_value(
+                                &mut config.ui.startup_power_mode,
+                                None,
+                                "Dezactivat (păstrează BIOS)",
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        for mode in [
+                            PowerMode::Quiet,
+                            PowerMode::Balanced,
+                            PowerMode::Performance,
+                            PowerMode::Custom,
+                        ] {
+                            if ui
+                                .selectable_value(
+                                    &mut config.ui.startup_power_mode,
+                                    Some(mode),
+                                    mode.label(),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+        });
+
+        ui.add_space(6.0);
         ui.separator();
         ui.add_space(4.0);
 
@@ -75,89 +169,6 @@ pub fn render_automation_tab(
             config.automation.enabled = !config.automation.enabled;
             changed = true;
         }
-
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(8.0);
-
-        // Startup Window Mode + Startup Power Mode
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("Mod la pornire (Startup Mode):")
-                    .size(12.5)
-                    .color(TEXT_PRIMARY),
-            );
-            ui.add_space(4.0);
-            well_frame().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    if segmented_button(
-                        ui,
-                        "Fereastră Normală",
-                        !config.ui.start_minimized,
-                        ACCENT_QUIET,
-                    )
-                    .clicked()
-                        && config.ui.start_minimized
-                    {
-                        config.ui.start_minimized = false;
-                        changed = true;
-                    }
-                    if segmented_button(
-                        ui,
-                        "Minimizat în Tray",
-                        config.ui.start_minimized,
-                        ACCENT_QUIET,
-                    )
-                    .clicked()
-                        && !config.ui.start_minimized
-                    {
-                        config.ui.start_minimized = true;
-                        changed = true;
-                    }
-                });
-            });
-
-            ui.add_space(14.0);
-            ui.label(
-                RichText::new("Power Mode la pornire:")
-                    .size(12.5)
-                    .color(TEXT_PRIMARY),
-            );
-            let startup_pm_lbl = config
-                .ui
-                .startup_power_mode
-                .map(PowerMode::label)
-                .unwrap_or("Neschimbat (BIOS)");
-            egui::ComboBox::from_id_salt("startup_power_mode_combo")
-                .width(155.0)
-                .selected_text(startup_pm_lbl)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_value(&mut config.ui.startup_power_mode, None, "Neschimbat (BIOS)")
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    for mode in [
-                        PowerMode::Quiet,
-                        PowerMode::Balanced,
-                        PowerMode::Performance,
-                        PowerMode::Custom,
-                    ] {
-                        if ui
-                            .selectable_value(
-                                &mut config.ui.startup_power_mode,
-                                Some(mode),
-                                mode.label(),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                    }
-                });
-        });
     });
 
     ui.add_space(10.0);

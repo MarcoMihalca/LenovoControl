@@ -43,6 +43,7 @@ pub struct TraySpawnConfig {
     pub window_visible: Arc<AtomicBool>,
     pub stop_flag: Arc<AtomicBool>,
     pub ui_tx: Sender<TrayUiNotification>,
+    pub ai_wake: Sender<()>,
 }
 
 /// Starts Cool Shutdown: enables Fan Full Speed (best-effort) and sets a 3-minute shutdown timer.
@@ -214,6 +215,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
 
             let tray = match TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
+                .with_menu_on_left_click(false)
                 .with_tooltip("LOQControl")
                 .with_icon(icon)
                 .build()
@@ -442,6 +444,7 @@ fn apply_tray_power_mode(cfg: &TraySpawnConfig, mode: PowerMode) {
     match cfg.hw.set_power_mode(mode) {
         Ok(actual) => {
             *cfg.current_mode.write() = Some(actual);
+            let _ = cfg.ai_wake.try_send(());
             notify_ui(cfg, &format!("Power Mode -> {}", actual.label()), false);
         }
         Err(e) => notify_ui(cfg, &format!("Power Mode: {e}"), true),

@@ -322,19 +322,37 @@ impl HardwareController {
         })
     }
 
-    /// Enables or disables Lenovo AI Engine (`LENOVO_GAMEZONE_DATA::SetIntelligentSubMode`) on Balanced mode.
-    pub fn set_ai_engine(&self, enabled: bool) -> Result<u32, HardwareError> {
-        let custom_code = *self.custom_mode_code.lock().unwrap();
+    /// Reads the live firmware Power Mode (`GetSmartFanMode`) directly from `LENOVO_GAMEZONE_DATA`.
+    pub fn get_power_mode_live(&self) -> Result<Option<PowerMode>, HardwareError> {
+        self.with_wmi(|wmi| {
+            let gz = GameZone::open(wmi)?;
+            let (_, mode) = gz.get_power_mode()?;
+            Ok(mode)
+        })
+    }
+
+    /// Reads the live Lenovo AI Engine runtime sub-mode (`GetIntelligentSubMode`: `0` = idle/off, `1..=4` = active).
+    pub fn get_intelligent_submode(&self) -> Result<u32, HardwareError> {
+        self.with_wmi(|wmi| {
+            let gz = GameZone::open(wmi)?;
+            Ok(gz.get_intelligent_submode()?)
+        })
+    }
+
+    /// Writes the Lenovo AI Engine runtime sub-mode (`SetIntelligentSubMode`) directly,
+    /// matching Lenovo Legion Toolkit's `AIController.cs` without forcing Power Mode transitions.
+    pub fn set_intelligent_submode(&self, submode: u32) -> Result<u32, HardwareError> {
         self.with_wmi(move |wmi| {
             let gz = GameZone::open(wmi)?;
-            if enabled && gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) != Some(PowerMode::Balanced) {
-                gz.set_power_mode(PowerMode::Balanced, custom_code)?;
-                std::thread::sleep(std::time::Duration::from_millis(120));
-            }
-            let target = if enabled { 1u32 } else { 0u32 };
-            gz.set_intelligent_submode(target)?;
-            Ok(gz.get_intelligent_submode().unwrap_or(target))
+            gz.set_intelligent_submode(submode)?;
+            Ok(gz.get_intelligent_submode().unwrap_or(submode))
         })
+    }
+
+    /// Reads the firmware game list (`LENOVO_INTELLIGENT_OP_LIST`) used by Lenovo AI Engine.
+    pub fn read_intelligent_op_list(&self) -> Vec<gamezone::IntelligentOpEntry> {
+        self.with_wmi(|wmi| Ok(gamezone::read_intelligent_op_list(wmi)))
+            .unwrap_or_default()
     }
 
     pub fn apply_custom_fan_curve(
@@ -481,6 +499,11 @@ impl HardwareController {
                 Ok(fs) => lines.push_str(&format!("  [diag] FullSpeed (0x04020000): {fs}\n")),
                 Err(e) => lines.push_str(&format!("  [diag] FullSpeed (0x04020000) error: {e}\n")),
             }
+            let op_list = gamezone::read_intelligent_op_list(wmi);
+            lines.push_str(&format!(
+                "  [diag] LENOVO_INTELLIGENT_OP_LIST: {} entries\n",
+                op_list.len()
+            ));
             let live_fan = match fan::get_current_fan_table(wmi, 1, 4) {
                 Ok((f, s)) => format!("  FanTable={f:?}\n  SensorTable={s:?}\n"),
                 Err(e) => format!("  Error: {e}\n"),
