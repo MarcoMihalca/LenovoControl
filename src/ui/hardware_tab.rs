@@ -15,6 +15,7 @@ use crate::ui::theme::{
 #[derive(Debug, Clone)]
 pub enum HardwareUiAction {
     SetBatteryMode(BatteryChargeMode),
+    SetNightCharge(bool),
     SetFnLock(bool),
     SetAlwaysOnUsb(AlwaysOnUsbMode),
     SetWinKeyLock(bool),
@@ -114,6 +115,31 @@ pub fn render_hardware_tab(
                     .unwrap_or_else(|| "—".into()),
             );
         });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
+        let night_supported = hw.energy_state.night_charge_enabled.is_some();
+        let night_on = hw.energy_state.night_charge_enabled.unwrap_or(false);
+        let night_sub = if !hw.energy_state.available {
+            "Necesită driver ACPIVPC (Administrator)"
+        } else if !night_supported {
+            "Raportat nesuportat de firmware-ul bateriei"
+        } else if night_on {
+            "Încărcare lentă și protecție pe timpul nopții (Pornit)"
+        } else {
+            "Reduce stresul bateriei când laptopul rămâne la priză peste noapte"
+        };
+        if labeled_toggle(
+            ui,
+            IconKind::Moon,
+            "Overnight Battery Charging (Încărcare de Noapte)",
+            Some(night_sub),
+            night_on,
+            hw.energy_state.available && night_supported,
+        ) {
+            actions.push(HardwareUiAction::SetNightCharge(!night_on));
+        }
     });
 
     ui.add_space(10.0);

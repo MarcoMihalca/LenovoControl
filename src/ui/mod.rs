@@ -23,9 +23,13 @@ use crate::config::{AppConfig, CustomPreset};
 use crate::hardware::events::HardwareEvent;
 use crate::hardware::fan::FanCurve;
 use crate::hardware::gamezone::{GpuWorkingMode, PowerMode};
+use crate::hardware::specs::SystemSpecs;
 use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::{relaunch_as_admin, FullHardwareSnapshot, HardwareController};
-use crate::tray::{spawn_tray_thread, TraySpawnConfig, TrayUiNotification};
+use crate::tray::{
+    cancel_cool_shutdown, spawn_tray_thread, start_cool_shutdown, TraySpawnConfig,
+    TrayUiNotification, COOL_SHUTDOWN_DURATION,
+};
 use crate::ui::automation_tab::{render_automation_tab, AutomationUiAction};
 use crate::ui::custom_limits::{render_custom_limits_tab, PowerLimitUiAction};
 use crate::ui::dashboard::{render_dashboard, DashboardAction};
@@ -33,9 +37,9 @@ use crate::ui::fans::{render_fans_tab, FanUiAction};
 use crate::ui::hardware_tab::{render_hardware_tab, HardwareUiAction};
 use crate::ui::icons::{draw_icon, paint_icon, IconKind};
 use crate::ui::theme::{
-    apply_loq_theme, icon_button, mode_color, status_badge, toggle_switch, ACCENT_CUSTOM,
-    ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN, BG_ACTIVE, BG_CANVAS, BG_CARD,
-    BG_HOVER, BG_SIDEBAR, BG_WELL, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+    apply_loq_theme, icon_button, meter_bar, mode_color, status_badge, toggle_switch,
+    ACCENT_CUSTOM, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN, BG_ACTIVE, BG_CANVAS,
+    BG_CARD, BG_HOVER, BG_SIDEBAR, BG_WELL, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +60,7 @@ pub struct LoqApp {
     event_rx: Receiver<HardwareEvent>,
     tray_rx: Receiver<TrayUiNotification>,
     shared_power_mode: Arc<RwLock<Option<PowerMode>>>,
+    cool_shutdown_deadline: Arc<RwLock<Option<Instant>>>,
     stop_flag: Arc<AtomicBool>,
     config: AppConfig,
     autostart_enabled: bool,
@@ -68,6 +73,9 @@ pub struct LoqApp {
     diagnostic_text: String,
     pending_gpu_reboot_mode: Option<GpuWorkingMode>,
     show_custom_editor: bool,
+    customize_dashboard: bool,
+    show_specs_modal: bool,
+    system_specs: Option<SystemSpecs>,
     status_toast: Option<(String, bool, Instant)>,
 }
 
@@ -83,9 +91,27 @@ impl LoqApp {
     ) -> Self {
         apply_loq_theme(&cc.egui_ctx);
 
-        let config = AppConfig::load_or_default();
-        let snap = hw.refresh_all();
+        let mut config = AppConfig::load_or_default();
+        config.ui.ensure_all_cards();
+        let mut snap = hw.refresh_all();
+
+        // Apply configured Startup Power Mode (if set and allowed on current AC/DC power state)
+        if let Some(startup_mode) = config.ui.startup_power_mode {
+            if let Ok(actual) = hw.set_power_mode(startup_mode) {
+                snap.gamezone_state.power_mode = Some(actual);
+            }
+        }
+        if snap.gamezone_state.power_mode == Some(PowerMode::Balanced)
+            && config.ai_engine_balanced
+            && snap.gamezone_caps.ai_mode_supported
+        {
+            if let Ok(sub) = hw.set_ai_engine(true) {
+                snap.gamezone_state.intelligent_submode = sub;
+            }
+        }
+
         let shared_power_mode = Arc::new(RwLock::new(snap.gamezone_state.power_mode));
+        let cool_shutdown_deadline = Arc::new(RwLock::new(None));
         let window_visible = Arc::new(AtomicBool::new(!start_minimized));
         let (tray_tx, tray_rx) = unbounded();
 
@@ -94,6 +120,7 @@ impl LoqApp {
             hw: Arc::clone(&hw),
             telemetry: Arc::clone(&telemetry),
             current_mode: Arc::clone(&shared_power_mode),
+            cool_shutdown_deadline: Arc::clone(&cool_shutdown_deadline),
             supported_rates: snap.display.supported_rates.clone(),
             window_visible: Arc::clone(&window_visible),
             stop_flag: Arc::clone(&stop_flag),
@@ -124,6 +151,7 @@ impl LoqApp {
             event_rx,
             tray_rx,
             shared_power_mode,
+            cool_shutdown_deadline,
             stop_flag,
             config,
             autostart_enabled,
@@ -136,6 +164,9 @@ impl LoqApp {
             diagnostic_text,
             pending_gpu_reboot_mode: None,
             show_custom_editor: false,
+            customize_dashboard: false,
+            show_specs_modal: false,
+            system_specs: None,
             status_toast: None,
         }
     }
@@ -380,7 +411,7 @@ impl eframe::App for LoqApp {
                     .inner_margin(Margin::symmetric(12, 16)),
             )
             .show(ctx, |ui| {
-                // Brand mark + hardware identity
+                // Clickable top-left device header (opens full Hardware Specs popup)
                 let mode_accent = self
                     .snap
                     .gamezone_state
@@ -388,47 +419,89 @@ impl eframe::App for LoqApp {
                     .map(mode_color)
                     .unwrap_or(ACCENT_QUIET);
 
-                ui.horizontal(|ui| {
-                    let (emblem_rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
-                    let p = ui.painter();
-                    p.rect_filled(
-                        emblem_rect,
-                        CornerRadius::same(8),
-                        Color32::from_rgba_unmultiplied(
-                            mode_accent.r(),
-                            mode_accent.g(),
-                            mode_accent.b(),
-                            24,
-                        ),
-                    );
-                    p.rect_stroke(
-                        emblem_rect,
-                        CornerRadius::same(8),
-                        Stroke::new(
-                            1.0_f32,
-                            Color32::from_rgba_unmultiplied(
-                                mode_accent.r(),
-                                mode_accent.g(),
-                                mode_accent.b(),
-                                120,
-                            ),
-                        ),
-                        egui::StrokeKind::Inside,
-                    );
-                    paint_icon(p, emblem_rect.shrink(6.0), IconKind::Power, mode_accent);
+                let header_id = ui.id().with("device_specs_header");
+                let header_hov = ui.data(|d| d.get_temp::<bool>(header_id).unwrap_or(false));
+                let header_frame = Frame::new()
+                    .fill(if header_hov { BG_HOVER } else { Color32::TRANSPARENT })
+                    .stroke(if header_hov {
+                        Stroke::new(1.0_f32, BORDER_STRONG)
+                    } else {
+                        Stroke::NONE
+                    })
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(6, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (emblem_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+                            let p = ui.painter();
+                            p.rect_filled(
+                                emblem_rect,
+                                CornerRadius::same(8),
+                                Color32::from_rgba_unmultiplied(
+                                    mode_accent.r(),
+                                    mode_accent.g(),
+                                    mode_accent.b(),
+                                    24,
+                                ),
+                            );
+                            p.rect_stroke(
+                                emblem_rect,
+                                CornerRadius::same(8),
+                                Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_unmultiplied(
+                                        mode_accent.r(),
+                                        mode_accent.g(),
+                                        mode_accent.b(),
+                                        120,
+                                    ),
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            paint_icon(p, emblem_rect.shrink(6.0), IconKind::Power, mode_accent);
 
-                    ui.add_space(2.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(
-                            RichText::new("LOQControl")
-                                .size(16.0)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.label(RichText::new("LOQ 15APH8").size(11.0).color(TEXT_MUTED));
+                            ui.add_space(2.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.label(
+                                    RichText::new("LOQControl")
+                                        .size(15.5)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.label(
+                                    RichText::new("LOQ 15APH8 · Specificații")
+                                        .size(10.5)
+                                        .color(if header_hov { ACCENT_QUIET } else { TEXT_MUTED }),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    draw_icon(
+                                        ui,
+                                        IconKind::Info,
+                                        13.0,
+                                        if header_hov { ACCENT_QUIET } else { TEXT_MUTED },
+                                    );
+                                },
+                            );
+                        });
                     });
-                });
+                let header_click = ui
+                    .interact(header_frame.response.rect, header_id, Sense::click())
+                    .on_hover_text("Vezi specificațiile complete (CPU, GPU, RAM, SSD, BIOS)");
+                ui.data_mut(|d| d.insert_temp(header_id, header_click.hovered()));
+                if header_click.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if header_click.clicked() {
+                    if self.system_specs.is_none() {
+                        self.system_specs = Some(self.hw.read_system_specs());
+                    }
+                    self.show_specs_modal = true;
+                }
 
                 ui.add_space(12.0);
 
@@ -480,6 +553,11 @@ impl eframe::App for LoqApp {
                     ui.add_space(2.0);
                 }
 
+                let cool_remaining = self
+                    .cool_shutdown_deadline
+                    .read()
+                    .map(|dl| dl.saturating_duration_since(Instant::now()));
+
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     if sidebar_action_row(ui, IconKind::MinimizeTray, "Ascunde în Tray").clicked() {
                         self.set_visible(ctx, false);
@@ -488,6 +566,35 @@ impl eframe::App for LoqApp {
                     if sidebar_action_row(ui, IconKind::Refresh, "Reîmprospătează").clicked() {
                         self.refresh_hardware();
                         self.notify("Stare hardware reîncărcată.", false);
+                    }
+                    ui.add_space(2.0);
+                    let cool_label = if let Some(rem) = cool_remaining {
+                        let s = rem.as_secs();
+                        format!("Anulează ({:02}:{:02})", s / 60, s % 60)
+                    } else {
+                        "Cool Shutdown (3m)".into()
+                    };
+                    if sidebar_action_row(ui, IconKind::Snowflake, &cool_label)
+                        .on_hover_text("Pornește Full Speed și oprește Windows automat după 3 minute")
+                        .clicked()
+                    {
+                        if cool_remaining.is_some() {
+                            let msg = cancel_cool_shutdown(&self.hw, &self.cool_shutdown_deadline);
+                            self.snap.gamezone_state.fan_full_speed = false;
+                            self.notify(msg, false);
+                        } else {
+                            let (msg, is_err) = start_cool_shutdown(
+                                &self.hw,
+                                &self.shared_power_mode,
+                                &self.cool_shutdown_deadline,
+                            );
+                            if !is_err {
+                                self.snap.gamezone_state.fan_full_speed = true;
+                                self.snap.gamezone_state.power_mode = Some(PowerMode::Custom);
+                                self.viewed_fan_mode = PowerMode::Custom;
+                            }
+                            self.notify(msg, is_err);
+                        }
                     }
                     ui.add_space(6.0);
                     ui.separator();
@@ -546,6 +653,64 @@ impl eframe::App for LoqApp {
                     ui.add_space(10.0);
                 }
 
+                // Active Cool Shutdown countdown banner with instant Cancel button
+                let active_cool = self
+                    .cool_shutdown_deadline
+                    .read()
+                    .map(|dl| dl.saturating_duration_since(Instant::now()));
+                if let Some(rem) = active_cool {
+                    let secs = rem.as_secs();
+                    let frac = (secs as f32 / COOL_SHUTDOWN_DURATION.as_secs() as f32).clamp(0.0, 1.0);
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(244, 63, 94, 24))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(244, 63, 94, 150),
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                draw_icon(ui, IconKind::Snowflake, 15.0, ACCENT_PERFORMANCE);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Cool Shutdown activ — ventilatoare la maxim · Oprire Windows în {:02}:{:02}",
+                                        secs / 60,
+                                        secs % 60
+                                    ))
+                                    .monospace()
+                                    .size(12.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if icon_button(
+                                            ui,
+                                            IconKind::Reset,
+                                            "Anulează oprirea",
+                                            Some(ACCENT_PERFORMANCE),
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            let msg = cancel_cool_shutdown(
+                                                &self.hw,
+                                                &self.cool_shutdown_deadline,
+                                            );
+                                            self.snap.gamezone_state.fan_full_speed = false;
+                                            self.notify(msg, false);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(5.0);
+                            meter_bar(ui, 1.0 - frac, ACCENT_PERFORMANCE);
+                        });
+                    ui.add_space(10.0);
+                }
+
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.tab {
@@ -556,6 +721,8 @@ impl eframe::App for LoqApp {
                                 &self.snap,
                                 &tel_snapshot,
                                 self.config.ai_engine_balanced,
+                                &mut self.customize_dashboard,
+                                &mut self.config.ui.dashboard_cards,
                                 &mut actions,
                             );
                             for act in actions {
@@ -656,6 +823,34 @@ impl eframe::App for LoqApp {
                                             }
                                         }
                                     }
+                                    DashboardAction::SetNightCharge(v) => {
+                                        match self.hw.set_battery_night_charge(v) {
+                                            Ok(()) => {
+                                                self.snap.energy_state.night_charge_enabled =
+                                                    Some(v);
+                                                self.notify(
+                                                    if v {
+                                                        "Overnight Battery Charging PORNIT"
+                                                    } else {
+                                                        "Overnight Battery Charging oprit"
+                                                    },
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => self.notify(
+                                                format!("Eroare Overnight Charging: {e}"),
+                                                true,
+                                            ),
+                                        }
+                                    }
+                                    DashboardAction::SaveDashboardLayout => {
+                                        if let Err(e) = self.config.save() {
+                                            self.notify(
+                                                format!("Eroare salvare layout Dashboard: {e}"),
+                                                true,
+                                            );
+                                        }
+                                    }
                                     DashboardAction::SetRefreshRate(hz) => {
                                         match self.hw.set_refresh_rate(hz) {
                                             Ok(()) => {
@@ -712,6 +907,7 @@ impl eframe::App for LoqApp {
 
                         Tab::Fans => {
                             let mut actions = Vec::new();
+                            let cool_active = self.cool_shutdown_deadline.read().is_some();
                             render_fans_tab(
                                 ui,
                                 &self.snap,
@@ -720,10 +916,34 @@ impl eframe::App for LoqApp {
                                 &mut self.fan_curve,
                                 &self.config,
                                 &mut self.new_preset_name,
+                                cool_active,
                                 &mut actions,
                             );
                             for act in actions {
                                 match act {
+                                    FanUiAction::ToggleCoolShutdown => {
+                                        if self.cool_shutdown_deadline.read().is_some() {
+                                            let msg = cancel_cool_shutdown(
+                                                &self.hw,
+                                                &self.cool_shutdown_deadline,
+                                            );
+                                            self.snap.gamezone_state.fan_full_speed = false;
+                                            self.notify(msg, false);
+                                        } else {
+                                            let (msg, is_err) = start_cool_shutdown(
+                                                &self.hw,
+                                                &self.shared_power_mode,
+                                                &self.cool_shutdown_deadline,
+                                            );
+                                            if !is_err {
+                                                self.snap.gamezone_state.fan_full_speed = true;
+                                                self.snap.gamezone_state.power_mode =
+                                                    Some(PowerMode::Custom);
+                                                self.viewed_fan_mode = PowerMode::Custom;
+                                            }
+                                            self.notify(msg, is_err);
+                                        }
+                                    }
                                     FanUiAction::SetFullSpeed(v) => {
                                         match self.hw.set_fan_full_speed(v) {
                                             Ok(actual) => {
@@ -952,6 +1172,26 @@ impl eframe::App for LoqApp {
                                             Err(e) => {
                                                 self.notify(format!("Eroare Baterie: {e}"), true)
                                             }
+                                        }
+                                    }
+                                    HardwareUiAction::SetNightCharge(v) => {
+                                        match self.hw.set_battery_night_charge(v) {
+                                            Ok(()) => {
+                                                self.snap.energy_state.night_charge_enabled =
+                                                    Some(v);
+                                                self.notify(
+                                                    if v {
+                                                        "Overnight Battery Charging PORNIT"
+                                                    } else {
+                                                        "Overnight Battery Charging oprit"
+                                                    },
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => self.notify(
+                                                format!("Eroare Overnight Charging: {e}"),
+                                                true,
+                                            ),
                                         }
                                     }
                                     HardwareUiAction::SetFnLock(v) => {
@@ -1454,6 +1694,201 @@ impl eframe::App for LoqApp {
             }
         }
 
+        // Full Device Specifications Popup Window (opened by clicking top-left device header)
+        if self.show_specs_modal {
+            let mut open = self.show_specs_modal;
+            let mut reload_specs = false;
+
+            egui::Window::new("Specificații Sistem — Lenovo LOQ 15APH8")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(580.0, 480.0))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_icon(ui, IconKind::Hardware, 15.0, ACCENT_QUIET);
+                        ui.label(
+                            RichText::new("Informații hardware citite nativ din Windows CIM / NVML")
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(ui, IconKind::Refresh, "Reîncarcă", None, true).clicked()
+                            {
+                                reload_specs = true;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    if let Some(ref specs) = self.system_specs {
+                        egui::ScrollArea::vertical()
+                            .id_salt("specs_modal_scroll")
+                            .max_height(415.0)
+                            .show(ui, |ui| {
+                                specs_section(ui, IconKind::Info, "Dispozitiv & BIOS", |ui| {
+                                    spec_row(
+                                        ui,
+                                        "Model",
+                                        &format!(
+                                            "{} {} ({})",
+                                            specs.vendor, specs.model_name, specs.product_code
+                                        ),
+                                    );
+                                    if !specs.serial_number.is_empty() {
+                                        spec_row(ui, "Serial", &specs.serial_number);
+                                    }
+                                    let bios_str = if specs.bios_date.is_empty() {
+                                        specs.bios_version.clone()
+                                    } else {
+                                        format!("{} ({})", specs.bios_version, specs.bios_date)
+                                    };
+                                    spec_row(ui, "BIOS", &bios_str);
+                                    spec_row(
+                                        ui,
+                                        "Sistem OS",
+                                        &format!("{} (Build {})", specs.os_caption, specs.os_build),
+                                    );
+                                });
+
+                                ui.add_space(8.0);
+                                specs_section(ui, IconKind::Hardware, "Procesor (CPU)", |ui| {
+                                    spec_row(ui, "Model", &specs.cpu_name);
+                                    spec_row(
+                                        ui,
+                                        "Configurație",
+                                        &format!(
+                                            "{} nuclee / {} fire  ·  Base {} MHz",
+                                            specs.cpu_cores, specs.cpu_threads, specs.cpu_max_mhz
+                                        ),
+                                    );
+                                });
+
+                                ui.add_space(8.0);
+                                specs_section(ui, IconKind::Monitor, "Plăci Video (GPU) & Ecran", |ui| {
+                                    for (idx, gpu) in specs.gpus.iter().enumerate() {
+                                        let mut detail = gpu.name.clone();
+                                        if gpu.name.contains("NVIDIA") {
+                                            if let Some(total_mb) = tel_snapshot.latest.dgpu.vram_total_mb {
+                                                detail.push_str(&format!(
+                                                    " ({:.0} GB VRAM)",
+                                                    total_mb as f32 / 1024.0
+                                                ));
+                                            }
+                                        } else if let Some(vram) = gpu.vram_gb {
+                                            detail.push_str(&format!(" ({vram:.1} GB)"));
+                                        }
+                                        if !gpu.driver_version.is_empty() {
+                                            detail.push_str(&format!(" · drv {}", gpu.driver_version));
+                                        }
+                                        spec_row(ui, &format!("GPU #{}", idx + 1), &detail);
+                                    }
+                                    let rates: Vec<String> = self
+                                        .snap
+                                        .display
+                                        .supported_rates
+                                        .iter()
+                                        .map(|r| format!("{r}"))
+                                        .collect();
+                                    spec_row(
+                                        ui,
+                                        "Display",
+                                        &format!(
+                                            "{}x{} @ {} Hz (suportat: {} Hz)",
+                                            self.snap.display.width,
+                                            self.snap.display.height,
+                                            self.snap.display.current_hz,
+                                            rates.join("/")
+                                        ),
+                                    );
+                                });
+
+                                ui.add_space(8.0);
+                                specs_section(ui, IconKind::Memory, "Memorie (RAM)", |ui| {
+                                    let total = if specs.ram_total_gb > 0.0 {
+                                        specs.ram_total_gb
+                                    } else {
+                                        tel_snapshot.latest.ram_total_gb
+                                    };
+                                    spec_row(
+                                        ui,
+                                        "Total instalat",
+                                        &format!(
+                                            "{total:.0} GB ({} module) · utilizat {:.1} GB",
+                                            specs.ram_modules.len(),
+                                            tel_snapshot.latest.ram_used_gb
+                                        ),
+                                    );
+                                    for (idx, m) in specs.ram_modules.iter().enumerate() {
+                                        spec_row(
+                                            ui,
+                                            &format!("Slot #{}", idx + 1),
+                                            &format!(
+                                                "{:.0} GB {} @ {} MHz ({})",
+                                                m.capacity_gb,
+                                                m.manufacturer,
+                                                m.speed_mhz,
+                                                m.part_number
+                                            ),
+                                        );
+                                    }
+                                });
+
+                                ui.add_space(8.0);
+                                specs_section(ui, IconKind::Disk, "Stocare (SSD / Partiții)", |ui| {
+                                    for (idx, d) in specs.disks.iter().enumerate() {
+                                        let temp_s = tel_snapshot
+                                            .latest
+                                            .disk
+                                            .temp_c
+                                            .or(specs.disk_temp_c)
+                                            .map(|t| format!(" · {t} °C"))
+                                            .unwrap_or_default();
+                                        spec_row(
+                                            ui,
+                                            &format!("Disk #{}", idx + 1),
+                                            &format!(
+                                                "{} ({:.0} GB, {}){temp_s}",
+                                                d.model, d.size_gb, d.interface
+                                            ),
+                                        );
+                                    }
+                                    for p in &specs.partitions {
+                                        spec_row(ui, "Partiție", p);
+                                    }
+                                });
+
+                                ui.add_space(8.0);
+                                specs_section(ui, IconKind::Battery, "Baterie & Rețea", |ui| {
+                                    let bat = &tel_snapshot.latest.battery;
+                                    let bat_cap = match (
+                                        bat.full_charge_capacity_mwh,
+                                        bat.design_capacity_mwh,
+                                        bat.health_percent,
+                                    ) {
+                                        (Some(f), Some(d), Some(h)) => {
+                                            format!("{f} / {d} mWh (Health {h:.1}%)")
+                                        }
+                                        _ => format!("{}%", bat.percent),
+                                    };
+                                    spec_row(ui, "Baterie", &bat_cap);
+                                    for (idx, nic) in specs.network_adapters.iter().enumerate() {
+                                        spec_row(ui, &format!("Rețea #{}", idx + 1), nic);
+                                    }
+                                });
+                            });
+                    }
+                });
+
+            self.show_specs_modal = open;
+            if reload_specs {
+                self.system_specs = Some(self.hw.read_system_specs());
+            }
+        }
+
         // Floating Bottom-Right Status Toast Overlay (non-disruptive, zero layout shift)
         if let Some((ref msg, is_err, ts)) = self.status_toast.clone() {
             let elapsed = ts.elapsed();
@@ -1527,4 +1962,40 @@ impl eframe::App for LoqApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.stop_flag.store(true, Ordering::Relaxed);
     }
+}
+
+fn specs_section(ui: &mut Ui, icon: IconKind, title: &str, body: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(BG_WELL)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                draw_icon(ui, icon, 14.0, ACCENT_QUIET);
+                ui.label(
+                    RichText::new(title)
+                        .size(12.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+            });
+            ui.add_space(5.0);
+            body(ui);
+        });
+}
+
+fn spec_row(ui: &mut Ui, key: &str, val: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.add_sized(
+            Vec2::new(98.0, 16.0),
+            egui::Label::new(RichText::new(key).size(11.5).color(TEXT_MUTED)),
+        );
+        ui.label(
+            RichText::new(val)
+                .monospace()
+                .size(11.5)
+                .color(TEXT_PRIMARY),
+        );
+    });
 }

@@ -5,8 +5,9 @@ use crate::hardware::gamezone::PowerMode;
 use crate::hardware::FullHardwareSnapshot;
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    card_frame, icon_button, page_header, section_heading, status_badge, toggle_switch, ACCENT_OK,
-    ACCENT_QUIET, ACCENT_WARN, BG_WELL, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+    card_frame, icon_button, page_header, section_heading, segmented_button, status_badge,
+    toggle_switch, well_frame, ACCENT_OK, ACCENT_QUIET, ACCENT_WARN, BG_WELL, BORDER_SUBTLE,
+    TEXT_MUTED, TEXT_PRIMARY,
 };
 
 #[derive(Debug, Clone)]
@@ -74,6 +75,89 @@ pub fn render_automation_tab(
             config.automation.enabled = !config.automation.enabled;
             changed = true;
         }
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        // Startup Window Mode + Startup Power Mode
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Mod la pornire (Startup Mode):")
+                    .size(12.5)
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(4.0);
+            well_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    if segmented_button(
+                        ui,
+                        "Fereastră Normală",
+                        !config.ui.start_minimized,
+                        ACCENT_QUIET,
+                    )
+                    .clicked()
+                        && config.ui.start_minimized
+                    {
+                        config.ui.start_minimized = false;
+                        changed = true;
+                    }
+                    if segmented_button(
+                        ui,
+                        "Minimizat în Tray",
+                        config.ui.start_minimized,
+                        ACCENT_QUIET,
+                    )
+                    .clicked()
+                        && !config.ui.start_minimized
+                    {
+                        config.ui.start_minimized = true;
+                        changed = true;
+                    }
+                });
+            });
+
+            ui.add_space(14.0);
+            ui.label(
+                RichText::new("Power Mode la pornire:")
+                    .size(12.5)
+                    .color(TEXT_PRIMARY),
+            );
+            let startup_pm_lbl = config
+                .ui
+                .startup_power_mode
+                .map(PowerMode::label)
+                .unwrap_or("Neschimbat (BIOS)");
+            egui::ComboBox::from_id_salt("startup_power_mode_combo")
+                .width(155.0)
+                .selected_text(startup_pm_lbl)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_value(&mut config.ui.startup_power_mode, None, "Neschimbat (BIOS)")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    for mode in [
+                        PowerMode::Quiet,
+                        PowerMode::Balanced,
+                        PowerMode::Performance,
+                        PowerMode::Custom,
+                    ] {
+                        if ui
+                            .selectable_value(
+                                &mut config.ui.startup_power_mode,
+                                Some(mode),
+                                mode.label(),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+        });
     });
 
     ui.add_space(10.0);

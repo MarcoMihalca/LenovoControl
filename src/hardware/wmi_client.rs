@@ -53,6 +53,19 @@ pub enum WmiValue {
 }
 
 impl WmiValue {
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            WmiValue::U8(v) => Some(*v as u64),
+            WmiValue::U16(v) => Some(*v as u64),
+            WmiValue::U32(v) => Some(*v as u64),
+            WmiValue::I32(v) => u64::try_from(*v).ok(),
+            WmiValue::U64(v) => Some(*v),
+            // WMI CIM uint64 fields (Capacity, Size, etc.) arrive as VT_BSTR decimal strings
+            WmiValue::String(s) => s.trim().parse::<u64>().ok(),
+            _ => None,
+        }
+    }
+
     pub fn as_u32(&self) -> Option<u32> {
         match *self {
             WmiValue::U8(v) => Some(v as u32),
@@ -106,6 +119,14 @@ pub struct WmiRow {
 }
 
 impl WmiRow {
+    pub fn get_u64(&self, name: &str) -> Result<u64, WmiError> {
+        self.fields
+            .get(name)
+            .ok_or_else(|| WmiError::MissingField(name.to_string()))?
+            .as_u64()
+            .ok_or_else(|| WmiError::TypeMismatch(name.to_string()))
+    }
+
     pub fn get_u32(&self, name: &str) -> Result<u32, WmiError> {
         self.fields
             .get(name)

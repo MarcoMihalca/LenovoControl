@@ -34,16 +34,78 @@ pub struct AppConfig {
     pub ai_engine_balanced: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DashboardCardId {
+    Cpu,
+    Gpu,
+    Fans,
+    Battery,
+    Ram,
+    Disk,
+}
+
+impl DashboardCardId {
+    pub const ALL: [Self; 6] = [
+        Self::Cpu,
+        Self::Gpu,
+        Self::Fans,
+        Self::Battery,
+        Self::Ram,
+        Self::Disk,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => "Procesor (CPU)",
+            Self::Gpu => "Placă Video (GPU)",
+            Self::Fans => "Ventilatoare",
+            Self::Battery => "Baterie & Alimentare",
+            Self::Ram => "Memorie RAM",
+            Self::Disk => "Disk & Stocare",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardCardSlot {
+    pub id: DashboardCardId,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+}
+
+pub fn default_dashboard_cards() -> Vec<DashboardCardSlot> {
+    DashboardCardId::ALL
+        .into_iter()
+        .map(|id| DashboardCardSlot { id, visible: true })
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UiSettings {
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
     #[serde(default)]
     pub start_minimized: bool,
+    #[serde(default)]
+    pub startup_power_mode: Option<PowerMode>,
+    #[serde(default = "default_dashboard_cards")]
+    pub dashboard_cards: Vec<DashboardCardSlot>,
     #[serde(default = "default_active_interval_ms")]
     pub telemetry_interval_ms: u64,
     #[serde(default = "default_tray_interval_ms")]
     pub tray_telemetry_interval_ms: u64,
+}
+
+impl UiSettings {
+    /// Ensures every known `DashboardCardId` is present in `dashboard_cards` (backwards-compat with older config.toml).
+    pub fn ensure_all_cards(&mut self) {
+        for id in DashboardCardId::ALL {
+            if !self.dashboard_cards.iter().any(|c| c.id == id) {
+                self.dashboard_cards
+                    .push(DashboardCardSlot { id, visible: true });
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -119,6 +181,8 @@ impl Default for UiSettings {
         Self {
             close_to_tray: true,
             start_minimized: false,
+            startup_power_mode: None,
+            dashboard_cards: default_dashboard_cards(),
             telemetry_interval_ms: default_active_interval_ms(),
             tray_telemetry_interval_ms: default_tray_interval_ms(),
         }
@@ -172,7 +236,10 @@ impl AppConfig {
 
     pub fn load_or_default() -> Self {
         match Self::load() {
-            Ok(cfg) => cfg,
+            Ok(mut cfg) => {
+                cfg.ui.ensure_all_cards();
+                cfg
+            }
             Err(err) => {
                 tracing::debug!("Using default config ({err})");
                 Self::default()
