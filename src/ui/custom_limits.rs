@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 
 use crate::hardware::gamezone::PowerMode;
 use crate::hardware::power_limits::PowerLimitSpec;
 use crate::hardware::FullHardwareSnapshot;
+use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    card_frame, pill, section_title, ACCENT_CUSTOM, ACCENT_OK, ACCENT_WARN, TEXT_MUTED,
+    card_frame, icon_button, page_header, status_badge, ACCENT_CUSTOM, ACCENT_OK, ACCENT_QUIET,
+    ACCENT_WARN, TEXT_MUTED, TEXT_PRIMARY,
 };
 
 #[derive(Debug, Clone)]
@@ -24,10 +26,10 @@ pub fn render_custom_limits_tab(
     draft_limits: &mut BTreeMap<u32, u32>,
     actions: &mut Vec<PowerLimitUiAction>,
 ) {
-    section_title(
+    page_header(
         ui,
-        "Limite Putere & Temperatură (Custom Mode)",
-        "Slidere generate dinamic din LENOVO_CAPABILITY_DATA_01, strict în limitele BIOS LYCN50WW",
+        "Limite Putere & Temperatură",
+        "Slidere generate dinamic din LENOVO_CAPABILITY_DATA_01, strict în limitele BIOS",
     );
 
     // Custom Mode gate banner
@@ -35,19 +37,48 @@ pub fn render_custom_limits_tab(
     card_frame().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             if !on_ac {
-                pill(ui, "Necesită Încărcător (AC)", ACCENT_WARN);
-                ui.label("Modul Custom și limitele de putere sunt disponibile doar când laptopul este conectat la priză.");
-            } else if is_custom {
-                pill(ui, "Custom Mode ACTIV", ACCENT_CUSTOM);
-                ui.label("Modificările aplicate prin LENOVO_OTHER_METHOD intră în efect imediat.");
-            } else {
-                pill(ui, "Custom Mode INACTIV", ACCENT_WARN);
+                draw_icon(ui, IconKind::Warning, 15.0, ACCENT_WARN);
+                status_badge(ui, "Necesită AC", ACCENT_WARN);
                 ui.label(
-                    "Firmware-ul Lenovo aplică limitele custom doar când profilul activ este Custom.",
+                    RichText::new(
+                        "Modul Custom și limitele de putere sunt disponibile doar când laptopul este conectat la priză.",
+                    )
+                    .size(12.5)
+                    .color(TEXT_MUTED),
                 );
-                if ui.button("Activează Custom Mode").clicked() {
-                    actions.push(PowerLimitUiAction::ActivateCustomMode);
-                }
+            } else if is_custom {
+                draw_icon(ui, IconKind::Sliders, 15.0, ACCENT_CUSTOM);
+                status_badge(ui, "Custom Mode ACTIV", ACCENT_CUSTOM);
+                ui.label(
+                    RichText::new(
+                        "Modificările aplicate prin LENOVO_OTHER_METHOD intră în efect imediat.",
+                    )
+                    .size(12.5)
+                    .color(TEXT_MUTED),
+                );
+            } else {
+                draw_icon(ui, IconKind::Sliders, 15.0, ACCENT_WARN);
+                status_badge(ui, "Custom Mode INACTIV", ACCENT_WARN);
+                ui.label(
+                    RichText::new(
+                        "Firmware-ul Lenovo aplică limitele custom doar când profilul activ este Custom.",
+                    )
+                    .size(12.5)
+                    .color(TEXT_MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(
+                        ui,
+                        IconKind::Power,
+                        "Activează Custom Mode",
+                        Some(ACCENT_CUSTOM),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.push(PowerLimitUiAction::ActivateCustomMode);
+                    }
+                });
             }
         });
     });
@@ -56,13 +87,17 @@ pub fn render_custom_limits_tab(
 
     if hw.power_limits.is_empty() {
         card_frame().show(ui, |ui| {
-            ui.label(
-                RichText::new(
-                    "Nu s-au detectat limite configurabile în LENOVO_CAPABILITY_DATA_01.",
-                )
-                .strong()
-                .color(ACCENT_WARN),
-            );
+            ui.horizontal(|ui| {
+                draw_icon(ui, IconKind::Warning, 15.0, ACCENT_WARN);
+                ui.label(
+                    RichText::new(
+                        "Nu s-au detectat limite configurabile în LENOVO_CAPABILITY_DATA_01.",
+                    )
+                    .strong()
+                    .color(ACCENT_WARN),
+                );
+            });
+            ui.add_space(4.0);
             ui.label(
                 RichText::new(
                     "Asigură-te că aplicația rulează cu drepturi de Administrator (UAC), apoi apasă Reîmprospătează.",
@@ -75,62 +110,93 @@ pub fn render_custom_limits_tab(
     }
 
     card_frame().show(ui, |ui| {
-        for spec in &hw.power_limits {
+        let count = hw.power_limits.len();
+        for (idx, spec) in hw.power_limits.iter().enumerate() {
             let entry = draft_limits
                 .entry(spec.id)
                 .or_insert(spec.current_value);
+            let dirty = *entry != spec.current_value;
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&spec.name).strong());
+                ui.label(
+                    RichText::new(&spec.name)
+                        .size(13.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                if dirty {
+                    status_badge(ui, "Modificat", ACCENT_QUIET);
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    pill(
-                        ui,
-                        &format!("Default BIOS: {}{}", spec.default_value, spec.unit),
-                        TEXT_MUTED,
+                    ui.label(
+                        RichText::new(format!("Default {}{}", spec.default_value, spec.unit))
+                            .monospace()
+                            .size(11.5)
+                            .color(TEXT_MUTED),
                     );
-                    pill(
+                    ui.add_space(8.0);
+                    status_badge(
                         ui,
-                        &format!("Curent: {}{}", spec.current_value, spec.unit),
+                        &format!("Curent {}{}", spec.current_value, spec.unit),
                         ACCENT_OK,
                     );
                 });
             });
 
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let mut val = *entry;
                 let slider = egui::Slider::new(&mut val, spec.min..=spec.max)
                     .step_by(spec.step.max(1) as f64)
                     .suffix(spec.unit);
-                if ui.add(slider).changed() {
+                if ui.add_enabled(on_ac, slider).changed() {
                     *entry = spec.snap_value(val);
                 }
 
                 ui.label(
                     RichText::new(format!("[{}..{} {}]", spec.min, spec.max, spec.unit))
+                        .monospace()
                         .size(11.0)
                         .color(TEXT_MUTED),
                 );
 
-                if ui.add_enabled(on_ac, egui::Button::new("Aplică")).clicked() {
-                    actions.push(PowerLimitUiAction::ApplyLimit {
-                        spec: spec.clone(),
-                        value: *entry,
-                    });
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(
+                        ui,
+                        IconKind::Check,
+                        "Aplică",
+                        if dirty { Some(ACCENT_QUIET) } else { None },
+                        on_ac,
+                    )
+                    .clicked()
+                    {
+                        actions.push(PowerLimitUiAction::ApplyLimit {
+                            spec: spec.clone(),
+                            value: *entry,
+                        });
+                    }
+                });
             });
 
-            ui.separator();
+            if idx + 1 < count {
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+            }
         }
 
-        ui.add_space(6.0);
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    on_ac,
-                    egui::Button::new(RichText::new("✔ Aplică Toate Limitele").strong())
-                        .fill(Color32::from_rgba_unmultiplied(168, 85, 247, 70)),
-                )
-                .clicked()
+            if icon_button(
+                ui,
+                IconKind::Check,
+                "Aplică Toate Limitele",
+                Some(ACCENT_CUSTOM),
+                on_ac,
+            )
+            .clicked()
             {
                 let batch = hw
                     .power_limits
@@ -143,7 +209,7 @@ pub fn render_custom_limits_tab(
                 actions.push(PowerLimitUiAction::ApplyAll(batch));
             }
 
-            if ui.add_enabled(on_ac, egui::Button::new("↺ Reset la Default BIOS")).clicked() {
+            if icon_button(ui, IconKind::Reset, "Reset Default BIOS", None, on_ac).clicked() {
                 for s in &hw.power_limits {
                     draft_limits.insert(s.id, s.default_value);
                 }
