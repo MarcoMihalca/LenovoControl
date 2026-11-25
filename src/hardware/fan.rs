@@ -1,5 +1,6 @@
 use thiserror::Error;
 
+use crate::hardware::gamezone::PowerMode;
 use crate::hardware::wmi_client::{WmiClient, WmiError, WmiValue};
 
 pub const CLASS_FAN_TABLE_DATA: &str = "LENOVO_FAN_TABLE_DATA";
@@ -57,6 +58,48 @@ impl Default for FanCurve {
 }
 
 impl FanCurve {
+    /// Returns the BIOS default curve for a given `PowerMode` (with LOQ 15APH8 fallbacks if WMI rows are absent).
+    pub fn default_for_mode(mode: PowerMode) -> Self {
+        match mode {
+            PowerMode::Quiet => Self {
+                rpm_points: [0, 1400, 1700, 1900, 2200, 2500, 2900, 3500, 4300, 5200],
+                cpu_temps: [70, 74, 78, 82, 86, 89, 92, 95, 99, 100],
+                gpu_temps: [48, 55, 58, 60, 78, 80, 83, 85, 87, 100],
+                ic_temps: [42, 63, 65, 68, 76, 77, 87, 97, 105, 120],
+                ..Self::default()
+            },
+            PowerMode::Balanced => Self {
+                rpm_points: [0, 1400, 1900, 2200, 2500, 2900, 3500, 4300, 5000, 5200],
+                cpu_temps: [70, 73, 77, 80, 84, 84, 92, 95, 99, 100],
+                gpu_temps: [48, 55, 60, 65, 77, 82, 87, 87, 87, 100],
+                ic_temps: [42, 63, 72, 78, 85, 91, 95, 100, 105, 120],
+                ..Self::default()
+            },
+            PowerMode::Performance => Self {
+                rpm_points: [1700, 1900, 2200, 2500, 2700, 2900, 3100, 3500, 4500, 5200],
+                cpu_temps: [60, 64, 68, 72, 76, 80, 84, 93, 99, 100],
+                gpu_temps: [56, 58, 60, 65, 70, 74, 77, 79, 89, 100],
+                ic_temps: [42, 63, 72, 74, 76, 78, 80, 90, 105, 120],
+                ..Self::default()
+            },
+            PowerMode::Custom => Self::default(),
+        }
+    }
+
+    pub fn for_power_mode(rows: &[FanTableRow], mode: PowerMode, custom_code: u32) -> Self {
+        let code = match mode {
+            PowerMode::Quiet => 1u16,
+            PowerMode::Balanced => 2u16,
+            PowerMode::Performance => 3u16,
+            PowerMode::Custom => custom_code as u16,
+        };
+        let mode_rows: Vec<&FanTableRow> = rows.iter().filter(|r| r.mode == code).collect();
+        if mode_rows.is_empty() {
+            return Self::default_for_mode(mode);
+        }
+        Self::from_bios_rows(rows, code)
+    }
+
     pub fn from_bios_rows(rows: &[FanTableRow], preferred_mode: u16) -> Self {
         let mut curve = Self::default();
         let mode_rows: Vec<&FanTableRow> = rows
@@ -275,5 +318,36 @@ mod tests {
         curve.sanitize_after_drag(4);
         assert_eq!(curve.rpm_points[4], 4000);
         assert!(curve.validate().is_ok());
+    }
+
+    #[test]
+    fn selects_distinct_bios_curves_per_power_mode() {
+        let quiet_row = FanTableRow {
+            mode: 1,
+            fan_id: 1,
+            sensor_id: 4,
+            min_rpm: 0,
+            max_rpm: 5200,
+            rpm_step: 100,
+            design_max_speed_num: 10,
+            start_only_upward: 0,
+            end_only_upward: 0,
+            fan_speeds: vec![0, 1400, 1700, 1900, 2200, 2500, 2900, 3500, 4300, 5200],
+            sensor_temps: vec![70, 74, 78, 82, 86, 89, 92, 95, 99, 100],
+        };
+        let balanced_row = FanTableRow {
+            mode: 2,
+            fan_speeds: vec![0, 1400, 1900, 2200, 2500, 2900, 3500, 4300, 5000, 5200],
+            sensor_temps: vec![70, 73, 77, 80, 84, 84, 92, 95, 99, 100],
+            ..quiet_row.clone()
+        };
+        let rows = vec![quiet_row, balanced_row];
+        let q = FanCurve::for_power_mode(&rows, PowerMode::Quiet, 255);
+        let b = FanCurve::for_power_mode(&rows, PowerMode::Balanced, 255);
+        assert_ne!(q.rpm_points, b.rpm_points);
+        assert_eq!(q.rpm_points[2], 1700);
+        assert_eq!(b.rpm_points[2], 1900);
+        assert_eq!(q.rpm_points[8], 4300);
+        assert_eq!(b.rpm_points[8], 5000);
     }
 }
