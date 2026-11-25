@@ -21,7 +21,7 @@ use crate::hardware::events::HardwareEvent;
 use crate::hardware::fan::FanCurve;
 use crate::hardware::gamezone::{GpuWorkingMode, PowerMode};
 use crate::hardware::telemetry::TelemetryStore;
-use crate::hardware::{build_probe_report, relaunch_as_admin, FullHardwareSnapshot, HardwareController};
+use crate::hardware::{relaunch_as_admin, FullHardwareSnapshot, HardwareController};
 use crate::tray::{TrayAction, TrayController};
 use crate::ui::automation_tab::{render_automation_tab, AutomationUiAction};
 use crate::ui::custom_limits::{render_custom_limits_tab, PowerLimitUiAction};
@@ -90,7 +90,7 @@ impl LoqApp {
 
         let fan_curve = snap.active_fan_curve.clone();
         let autostart_enabled = autostart::is_autostart_enabled();
-        let diagnostic_text = build_probe_report();
+        let diagnostic_text = hw.build_probe_report();
 
         if start_minimized {
             cc.egui_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -815,7 +815,7 @@ impl eframe::App for LoqApp {
                             }
                             AutomationUiAction::RefreshDiagnostic => {
                                 self.refresh_hardware();
-                                self.diagnostic_text = build_probe_report();
+                                self.diagnostic_text = self.hw.build_probe_report();
                                 self.notify("Raport diagnostic actualizat.", false);
                             }
                         }
