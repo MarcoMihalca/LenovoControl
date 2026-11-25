@@ -3,6 +3,51 @@ use serde::{Deserialize, Serialize};
 use crate::hardware::wmi_client::{WmiClient, WmiError, WmiValue};
 
 pub const CLASS_GAMEZONE: &str = "LENOVO_GAMEZONE_DATA";
+pub const CLASS_INTELLIGENT_OP_LIST: &str = "LENOVO_INTELLIGENT_OP_LIST";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntelligentOpEntry {
+    pub process_name: String,
+    pub submode: u32,
+}
+
+/// Reads Lenovo's firmware game-optimization table (`LENOVO_INTELLIGENT_OP_LIST`),
+/// mapping known game executable names (e.g. `csgo.exe`, `dota2.exe`) to BIOS AI SubMode IDs (`1..=4`).
+pub fn read_intelligent_op_list(wmi: &WmiClient) -> Vec<IntelligentOpEntry> {
+    let Ok(rows) = wmi.query_class(CLASS_INTELLIGENT_OP_LIST) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        let mut proc_name: Option<String> = None;
+        let mut submode: Option<u32> = None;
+        for (k, v) in &row.fields {
+            if k.eq_ignore_ascii_case("processname") {
+                if let Some(s) = v.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        proc_name = Some(trimmed.to_string());
+                    }
+                }
+            } else if k.eq_ignore_ascii_case("mode") {
+                submode = v.as_u32();
+            }
+        }
+        if let (Some(name), Some(mode)) = (proc_name, submode) {
+            if mode > 0 {
+                let key = name.to_ascii_lowercase();
+                if seen.insert(key) {
+                    out.push(IntelligentOpEntry {
+                        process_name: name,
+                        submode: mode,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PowerMode {

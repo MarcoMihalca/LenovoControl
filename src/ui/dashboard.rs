@@ -3,6 +3,7 @@ use egui::{
     Ui, Vec2,
 };
 
+use crate::automation::ai_engine::AiEngineStatus;
 use crate::config::{default_dashboard_cards, DashboardCardId, DashboardCardSlot};
 use crate::hardware::energy_drv::BatteryChargeMode;
 use crate::hardware::gamezone::PowerMode;
@@ -44,7 +45,7 @@ pub fn render_dashboard(
     ui: &mut Ui,
     hw: &FullHardwareSnapshot,
     telemetry: &TelemetryStore,
-    ai_engine_pref: bool,
+    ai_status: &AiEngineStatus,
     customize_cards: &mut bool,
     dashboard_cards: &mut Vec<DashboardCardSlot>,
     actions: &mut Vec<DashboardAction>,
@@ -91,8 +92,6 @@ pub fn render_dashboard(
         telemetry.latest.battery.on_ac
     };
 
-    let ai_active = hw.gamezone_state.intelligent_submode > 0 || ai_engine_pref;
-
     // 1. Directly Clickable 4-Tile Power Mode Strip
     ui.columns(4, |cols| {
         let modes = [
@@ -110,12 +109,14 @@ pub fn render_dashboard(
                 desc,
                 active,
                 blocked_by_battery,
-                hw.gamezone_caps.ai_mode_supported,
-                ai_active,
+                on_ac,
+                ai_status,
             );
             match outcome {
                 TileOutcome::SelectMode => actions.push(DashboardAction::SetPowerMode(mode)),
-                TileOutcome::ToggleAiEngine => actions.push(DashboardAction::SetAiEngine(!ai_active)),
+                TileOutcome::ToggleAiEngine => {
+                    actions.push(DashboardAction::SetAiEngine(!ai_status.enabled))
+                }
                 TileOutcome::OpenCustomEditor => actions.push(DashboardAction::OpenCustomEditor),
                 TileOutcome::None => {}
             }
@@ -1018,8 +1019,8 @@ fn power_mode_tile(
     desc: &str,
     active: bool,
     blocked: bool,
-    ai_supported: bool,
-    ai_active: bool,
+    on_ac: bool,
+    ai_status: &AiEngineStatus,
 ) -> TileOutcome {
     let accent = if blocked {
         TEXT_DISABLED
@@ -1107,15 +1108,51 @@ fn power_mode_tile(
                     .color(TEXT_DISABLED),
             );
 
-            if active && mode == PowerMode::Balanced && ai_supported {
+            if active && mode == PowerMode::Balanced && ai_status.supported {
                 ui.add_space(6.0);
-                let label = if ai_active {
-                    "AI Engine: Pornit"
+                let (label, btn_accent, tooltip) = if ai_status.enabled {
+                    if ai_status.active_submode > 0 {
+                        let game = ai_status.detected_game.as_deref().unwrap_or("Joc activ");
+                        (
+                            format!("AI Engine: SM {}", ai_status.active_submode),
+                            Some(ACCENT_OK),
+                            format!(
+                                "Lenovo AI Engine ACTIV în BIOS (SubMode {}) pentru '{game}'. Apasă pentru a opri.",
+                                ai_status.active_submode
+                            ),
+                        )
+                    } else if !on_ac {
+                        (
+                            "AI Engine: Pornit".to_string(),
+                            Some(ACCENT_QUIET),
+                            "AI Engine este PORNIT (identic cu Legion Toolkit), dar aplică SubMode 1–4 doar pe încărcător (AC) când rulează un joc.".to_string(),
+                        )
+                    } else {
+                        let sync_note = if ai_status.synced_with_llt {
+                            " Sincronizat cu Legion Toolkit."
+                        } else {
+                            ""
+                        };
+                        (
+                            "AI Engine: Pornit".to_string(),
+                            Some(ACCENT_QUIET),
+                            format!(
+                                "AI Engine activ în fundal ({} jocuri BIOS + {} GameConfigStore). Aplică automat SubMode 1–4 când pornești un joc pe AC.{sync_note}",
+                                ai_status.op_list_count, ai_status.game_store_count
+                            ),
+                        )
+                    }
                 } else {
-                    "AI Engine: Oprit"
+                    (
+                        "AI Engine: Oprit".to_string(),
+                        None,
+                        "Activează Lenovo AI Engine pentru modul Balanced — optimizează automat puterea și ventilatoarele când detectează un joc pe AC.".to_string(),
+                    )
                 };
-                let btn_accent = if ai_active { Some(ACCENT_QUIET) } else { None };
-                if icon_button(ui, IconKind::Bolt, label, btn_accent, true).clicked() {
+                if icon_button(ui, IconKind::Bolt, &label, btn_accent, true)
+                    .on_hover_text(tooltip)
+                    .clicked()
+                {
                     inner_outcome = TileOutcome::ToggleAiEngine;
                 }
             } else if active && mode == PowerMode::Custom {
@@ -1125,10 +1162,10 @@ fn power_mode_tile(
                 {
                     inner_outcome = TileOutcome::OpenCustomEditor;
                 }
-            } else if !active && mode == PowerMode::Balanced && ai_supported && ai_active {
+            } else if !active && mode == PowerMode::Balanced && ai_status.supported && ai_status.enabled {
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("AI Engine: activat")
+                    RichText::new("AI Engine: pornit")
                         .size(10.5)
                         .color(ACCENT_QUIET),
                 );

@@ -1,3 +1,4 @@
+pub mod ai_engine;
 pub mod autostart;
 
 use crate::config::{AutomationConfig, PowerAutomationRule};

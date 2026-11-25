@@ -18,7 +18,8 @@ use egui::{
 };
 use parking_lot::RwLock;
 
-use crate::automation::autostart;
+use crate::automation::ai_engine::{self, AiEngineHandle};
+use crate::automation::autostart::{self, AutostartMode};
 use crate::config::{AppConfig, CustomPreset};
 use crate::hardware::events::HardwareEvent;
 use crate::hardware::fan::FanCurve;
@@ -61,9 +62,10 @@ pub struct LoqApp {
     tray_rx: Receiver<TrayUiNotification>,
     shared_power_mode: Arc<RwLock<Option<PowerMode>>>,
     cool_shutdown_deadline: Arc<RwLock<Option<Instant>>>,
+    ai_engine: AiEngineHandle,
     stop_flag: Arc<AtomicBool>,
     config: AppConfig,
-    autostart_enabled: bool,
+    autostart_mode: AutostartMode,
     window_visible: Arc<AtomicBool>,
     allow_close: bool,
     viewed_fan_mode: PowerMode,
@@ -93,6 +95,10 @@ impl LoqApp {
 
         let mut config = AppConfig::load_or_default();
         config.ui.ensure_all_cards();
+        // Sync initial AI Engine preference with Lenovo Legion Toolkit's balancemode.json if installed
+        if let Some(llt_ai) = ai_engine::read_llt_ai_mode() {
+            config.ai_engine_balanced = llt_ai;
+        }
         let mut snap = hw.refresh_all();
 
         // Apply configured Startup Power Mode (if set and allowed on current AC/DC power state)
@@ -101,17 +107,17 @@ impl LoqApp {
                 snap.gamezone_state.power_mode = Some(actual);
             }
         }
-        if snap.gamezone_state.power_mode == Some(PowerMode::Balanced)
-            && config.ai_engine_balanced
-            && snap.gamezone_caps.ai_mode_supported
-        {
-            if let Ok(sub) = hw.set_ai_engine(true) {
-                snap.gamezone_state.intelligent_submode = sub;
-            }
-        }
 
         let shared_power_mode = Arc::new(RwLock::new(snap.gamezone_state.power_mode));
         let cool_shutdown_deadline = Arc::new(RwLock::new(None));
+        let ai_engine = ai_engine::spawn_ai_engine(
+            Arc::clone(&hw),
+            Arc::clone(&shared_power_mode),
+            Arc::clone(&stop_flag),
+            snap.gamezone_caps.ai_mode_supported,
+            config.ai_engine_balanced,
+            snap.gamezone_state.intelligent_submode,
+        );
         let window_visible = Arc::new(AtomicBool::new(!start_minimized));
         let (tray_tx, tray_rx) = unbounded();
 
@@ -125,6 +131,7 @@ impl LoqApp {
             window_visible: Arc::clone(&window_visible),
             stop_flag: Arc::clone(&stop_flag),
             ui_tx: tray_tx,
+            ai_wake: ai_engine.wake_sender(),
         });
 
         let mut draft_limits = BTreeMap::new();
@@ -134,7 +141,7 @@ impl LoqApp {
 
         let viewed_fan_mode = snap.gamezone_state.power_mode.unwrap_or(PowerMode::Balanced);
         let fan_curve = snap.active_fan_curve.clone();
-        let autostart_enabled = autostart::is_autostart_enabled();
+        let autostart_mode = autostart::current_autostart_mode();
         let diagnostic_text = hw.build_probe_report();
 
         if start_minimized {
@@ -152,9 +159,10 @@ impl LoqApp {
             tray_rx,
             shared_power_mode,
             cool_shutdown_deadline,
+            ai_engine,
             stop_flag,
             config,
-            autostart_enabled,
+            autostart_mode,
             window_visible,
             allow_close: false,
             viewed_fan_mode,
@@ -185,6 +193,7 @@ impl LoqApp {
         let prev_mode = self.snap.gamezone_state.power_mode;
         self.snap = self.hw.refresh_all();
         *self.shared_power_mode.write() = self.snap.gamezone_state.power_mode;
+        self.ai_engine.notify_state_changed();
         if let Some(m) = self.snap.gamezone_state.power_mode {
             if prev_mode != Some(m) {
                 self.viewed_fan_mode = m;
@@ -221,10 +230,12 @@ impl LoqApp {
                     self.snap.gamezone_state.power_mode = Some(mode);
                     self.viewed_fan_mode = mode;
                     *self.shared_power_mode.write() = Some(mode);
+                    self.ai_engine.notify_state_changed();
                     self.notify(format!("Fn+Q detectat -> {}", mode.label()), false);
                 }
                 HardwareEvent::PowerSourceChanged { on_ac } => {
                     self.snap.on_ac = on_ac;
+                    self.ai_engine.notify_state_changed();
                     if let Some(summary) = crate::automation::apply_power_source_rule(
                         &self.config.automation,
                         &self.hw,
@@ -716,11 +727,14 @@ impl eframe::App for LoqApp {
                     .show(ui, |ui| match self.tab {
                         Tab::Dashboard => {
                             let mut actions = Vec::new();
+                            let ai_status = self.ai_engine.status();
+                            self.config.ai_engine_balanced = ai_status.enabled;
+                            self.snap.gamezone_state.intelligent_submode = ai_status.active_submode;
                             render_dashboard(
                                 ui,
                                 &self.snap,
                                 &tel_snapshot,
-                                self.config.ai_engine_balanced,
+                                &ai_status,
                                 &mut self.customize_dashboard,
                                 &mut self.config.ui.dashboard_cards,
                                 &mut actions,
@@ -732,14 +746,8 @@ impl eframe::App for LoqApp {
                                             Ok(actual) => {
                                                 self.snap.gamezone_state.power_mode = Some(actual);
                                                 self.viewed_fan_mode = actual;
-                                                if actual == PowerMode::Balanced
-                                                    && self.config.ai_engine_balanced
-                                                    && self.snap.gamezone_caps.ai_mode_supported
-                                                {
-                                                    if let Ok(sub) = self.hw.set_ai_engine(true) {
-                                                        self.snap.gamezone_state.intelligent_submode = sub;
-                                                    }
-                                                }
+                                                *self.shared_power_mode.write() = Some(actual);
+                                                self.ai_engine.notify_state_changed();
                                                 if actual != m {
                                                     self.notify(
                                                         format!(
@@ -762,24 +770,26 @@ impl eframe::App for LoqApp {
                                         }
                                     }
                                     DashboardAction::SetAiEngine(enabled) => {
-                                        match self.hw.set_ai_engine(enabled) {
-                                            Ok(sub) => {
-                                                self.snap.gamezone_state.intelligent_submode = sub;
-                                                self.config.ai_engine_balanced = enabled;
-                                                let _ = self.config.save();
-                                                self.notify(
-                                                    if enabled {
-                                                        "AI Engine (Balanced) -> PORNIT"
-                                                    } else {
-                                                        "AI Engine (Balanced) -> Oprit"
-                                                    },
-                                                    false,
-                                                );
-                                            }
-                                            Err(e) => {
-                                                self.notify(format!("Eroare AI Engine: {e}"), true)
-                                            }
-                                        }
+                                        let synced_llt = self.ai_engine.set_enabled(enabled);
+                                        self.config.ai_engine_balanced = enabled;
+                                        let _ = self.config.save();
+                                        let sync_hint = if synced_llt {
+                                            " (sincronizat cu Legion Toolkit)"
+                                        } else {
+                                            ""
+                                        };
+                                        self.notify(
+                                            if enabled {
+                                                format!(
+                                                    "AI Engine (Balanced) PORNIT — detectează jocurile pe AC{sync_hint}"
+                                                )
+                                            } else {
+                                                format!(
+                                                    "AI Engine (Balanced) OPRIT — SubMode resetat la 0{sync_hint}"
+                                                )
+                                            },
+                                            false,
+                                        );
                                     }
                                     DashboardAction::OpenCustomEditor => {
                                         self.show_custom_editor = true;
@@ -1344,7 +1354,7 @@ impl eframe::App for LoqApp {
                             render_automation_tab(
                                 ui,
                                 &mut self.config,
-                                self.autostart_enabled,
+                                self.autostart_mode,
                                 &self.snap,
                                 &self.diagnostic_text,
                                 &mut actions,
@@ -1357,21 +1367,17 @@ impl eframe::App for LoqApp {
                                             self.notify(format!("Eroare salvare: {e}"), true)
                                         }
                                     },
-                                    AutomationUiAction::SetAutostart(enable) => {
-                                        match autostart::set_autostart(enable) {
+                                    AutomationUiAction::SetAutostartMode(mode) => {
+                                        match autostart::set_autostart_mode(mode) {
                                             Ok(()) => {
-                                                self.autostart_enabled = enable;
+                                                self.autostart_mode = mode;
                                                 self.notify(
-                                                    if enable {
-                                                        "Autostart elevat activat (Task Scheduler)."
-                                                    } else {
-                                                        "Autostart dezactivat."
-                                                    },
+                                                    format!("Startup Mode -> {}", mode.label()),
                                                     false,
                                                 );
                                             }
                                             Err(e) => {
-                                                self.notify(format!("Eroare Autostart: {e}"), true)
+                                                self.notify(format!("Eroare Startup Mode: {e}"), true)
                                             }
                                         }
                                     }
