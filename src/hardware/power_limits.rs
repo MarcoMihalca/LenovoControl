@@ -1,0 +1,202 @@
+use thiserror::Error;
+
+use crate::hardware::wmi_client::{WmiClient, WmiError, WmiValue};
+
+pub const CLASS_CAPABILITY_00: &str = "LENOVO_CAPABILITY_DATA_00";
+pub const CLASS_CAPABILITY_01: &str = "LENOVO_CAPABILITY_DATA_01";
+pub const CLASS_OTHER_METHOD: &str = "LENOVO_OTHER_METHOD";
+
+#[derive(Debug, Error)]
+pub enum PowerLimitError {
+    #[error("WMI error: {0}")]
+    Wmi(#[from] WmiError),
+    #[error("Valoarea {value} este în afara limitelor BIOS [{min}..={max}] pentru {name}")]
+    OutOfRange {
+        name: String,
+        value: u32,
+        min: u32,
+        max: u32,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct CapabilityFlag {
+    pub id: u32,
+    pub name: String,
+    pub capability: u32,
+    pub default_value: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PowerLimitSpec {
+    pub id: u32,
+    pub name: String,
+    pub unit: &'static str,
+    pub min: u32,
+    pub max: u32,
+    pub step: u32,
+    pub default_value: u32,
+    pub current_value: u32,
+}
+
+impl PowerLimitSpec {
+    pub fn snap_value(&self, val: u32) -> u32 {
+        let clamped = val.clamp(self.min, self.max);
+        let step = self.step.max(1);
+        let offset = clamped.saturating_sub(self.min);
+        let snapped = self.min + ((offset + step / 2) / step) * step;
+        snapped.clamp(self.min, self.max)
+    }
+
+    pub fn validate(&self, val: u32) -> Result<u32, PowerLimitError> {
+        if val < self.min || val > self.max {
+            return Err(PowerLimitError::OutOfRange {
+                name: self.name.clone(),
+                value: val,
+                min: self.min,
+                max: self.max,
+            });
+        }
+        Ok(self.snap_value(val))
+    }
+}
+
+/// Maps Lenovo WMI `LENOVO_CAPABILITY_DATA_01` / `LENOVO_OTHER_METHOD` feature IDs
+/// to human-readable labels and units.
+/// Format in Lenovo Gen 8+ firmware: `[DeviceID:8][FeatureID:8][ModeID:8][Reserved:8]`
+/// where ModeID `0xFF` = Custom mode (or `0x00` = global).
+pub fn describe_capability_id(id: u32) -> (String, &'static str) {
+    let dev_feat = id >> 16;
+    match dev_feat {
+        0x0101 => ("CPU Short-Term Power Limit (sPPT / PL2)".into(), "W"),
+        0x0102 => ("CPU Long-Term Power Limit (SPL / PL1)".into(), "W"),
+        0x0103 => ("CPU Peak Power Limit (fPPT)".into(), "W"),
+        0x0104 => ("CPU Temperature Limit".into(), "°C"),
+        0x0105 => ("APU sPPT Power Limit".into(), "W"),
+        0x0106 => ("CPU Cross-Loading Power Limit".into(), "W"),
+        0x0107 => ("CPU PL1 Tau".into(), "s"),
+        0x0201 => ("GPU Power Boost (Dynamic Boost)".into(), "W"),
+        0x0202 => ("GPU Configurable TGP (cTGP)".into(), "W"),
+        0x0203 => ("GPU Temperature Limit".into(), "°C"),
+        0x0204 => ("GPU Total Processing Power Target (AC)".into(), "W"),
+        0x0205 => ("GPU to CPU Dynamic Boost".into(), "W"),
+        0x0402 => ("Fan Full Speed".into(), ""),
+        0x0403 => ("Fan Curve Mode".into(), ""),
+        _ => (format!("BIOS Feature 0x{id:08X}"), ""),
+    }
+}
+
+pub fn read_capabilities_00(wmi: &WmiClient) -> Result<Vec<CapabilityFlag>, WmiError> {
+    let rows = wmi.query_class(CLASS_CAPABILITY_00)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let id = r.get_u32("IDs").unwrap_or(0);
+        let (name, _) = describe_capability_id(id);
+        out.push(CapabilityFlag {
+            id,
+            name,
+            capability: r.get_u32("Capability").unwrap_or(0),
+            default_value: r.get_u32("DefaultValue").unwrap_or(0),
+        });
+    }
+    Ok(out)
+}
+
+pub fn read_power_limits(wmi: &WmiClient) -> Result<Vec<PowerLimitSpec>, WmiError> {
+    let rows = wmi.query_class(CLASS_CAPABILITY_01)?;
+    let other_path = wmi.first_instance_path(CLASS_OTHER_METHOD).ok();
+    let mut specs = Vec::new();
+
+    for r in rows {
+        let id = r.get_u32("IDs").unwrap_or(0);
+        let cap = r.get_u32("Capability").unwrap_or(0);
+        // Bit 0 or non-zero capability indicates feature is supported/writable
+        if id == 0 || cap == 0 {
+            continue;
+        }
+        // Only expose Custom-mode (0xFF00) or mode-agnostic (0x0000) tunable ranges
+        let mode_byte = (id >> 8) & 0xFF;
+        if mode_byte != 0xFF && mode_byte != 0x00 {
+            continue;
+        }
+        let min = r.get_u32("MinValue").unwrap_or(0);
+        let max = r.get_u32("MaxValue").unwrap_or(0);
+        if max <= min {
+            continue;
+        }
+        let step = r.get_u32("Step").unwrap_or(1).max(1);
+        let default_value = r.get_u32("DefaultValue").unwrap_or(min).clamp(min, max);
+        let current_value = other_path
+            .as_deref()
+            .and_then(|p| get_feature_value(wmi, p, id).ok())
+            .filter(|&v| v >= min && v <= max)
+            .unwrap_or(default_value);
+
+        let (name, unit) = describe_capability_id(id);
+        specs.push(PowerLimitSpec {
+            id,
+            name,
+            unit,
+            min,
+            max,
+            step,
+            default_value,
+            current_value,
+        });
+    }
+
+    specs.sort_by_key(|s| s.id);
+    Ok(specs)
+}
+
+pub fn get_feature_value(wmi: &WmiClient, instance_path: &str, id: u32) -> Result<u32, WmiError> {
+    let out = wmi.exec_method(
+        CLASS_OTHER_METHOD,
+        instance_path,
+        "GetFeatureValue",
+        &[("IDs", WmiValue::U32(id))],
+    )?;
+    out.get_u32("value")
+}
+
+pub fn set_power_limit(
+    wmi: &WmiClient,
+    spec: &PowerLimitSpec,
+    value: u32,
+) -> Result<u32, PowerLimitError> {
+    let validated = spec.validate(value)?;
+    let path = wmi.first_instance_path(CLASS_OTHER_METHOD)?;
+    wmi.exec_method(
+        CLASS_OTHER_METHOD,
+        &path,
+        "SetFeatureValue",
+        &[
+            ("IDs", WmiValue::U32(spec.id)),
+            ("value", WmiValue::U32(validated)),
+        ],
+    )?;
+    Ok(validated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_limit_snap_and_bounds() {
+        let spec = PowerLimitSpec {
+            id: 0x0102FF00,
+            name: "CPU SPL".into(),
+            unit: "W",
+            min: 25,
+            max: 65,
+            step: 5,
+            default_value: 45,
+            current_value: 45,
+        };
+        assert_eq!(spec.validate(47).unwrap(), 45);
+        assert_eq!(spec.validate(48).unwrap(), 50);
+        assert!(spec.validate(20).is_err());
+        assert!(spec.validate(70).is_err());
+    }
+}

@@ -1,0 +1,388 @@
+use std::collections::VecDeque;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use nvml_wrapper::enum_wrappers::device::TemperatureSensor;
+use nvml_wrapper::Nvml;
+use parking_lot::RwLock;
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
+use windows::core::{GUID, PCWSTR};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
+    SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+};
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::Power::{
+    BatteryInformation, GetSystemPowerStatus, BATTERY_INFORMATION, BATTERY_QUERY_INFORMATION,
+    BATTERY_STATUS, BATTERY_WAIT_STATUS, IOCTL_BATTERY_QUERY_INFORMATION,
+    IOCTL_BATTERY_QUERY_STATUS, IOCTL_BATTERY_QUERY_TAG, SYSTEM_POWER_STATUS,
+};
+
+use crate::hardware::gamezone::GameZone;
+use crate::hardware::wmi_client::WmiClient;
+
+const MAX_HISTORY: usize = 180;
+
+/// Standard Windows GUID_DEVICE_BATTERY: {72631E54-78A4-11D0-BCF7-00AA00B7B32A}
+const GUID_DEVICE_BATTERY: GUID = GUID::from_u128(0x7263_1e54_78a4_11d0_bcf7_00aa_00b7_b32a);
+
+#[derive(Debug, Clone, Default)]
+pub struct BatteryTelemetry {
+    pub on_ac: bool,
+    pub percent: u8,
+    pub charging: bool,
+    pub power_watts: Option<f32>,
+    pub voltage_v: Option<f32>,
+    pub design_capacity_mwh: Option<u32>,
+    pub full_charge_capacity_mwh: Option<u32>,
+    pub remaining_capacity_mwh: Option<u32>,
+    pub health_percent: Option<f32>,
+    pub cycle_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GpuTelemetry {
+    pub active: bool,
+    pub name: Option<String>,
+    pub temp_c: Option<u32>,
+    pub power_watts: Option<f32>,
+    pub power_limit_watts: Option<f32>,
+    pub utilization_pct: Option<u32>,
+    pub vram_used_mb: Option<u64>,
+    pub vram_total_mb: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TelemetrySnapshot {
+    pub cpu_temp_c: u32,
+    pub gpu_temp_c: u32,
+    pub fan1_rpm: u32,
+    pub fan2_rpm: u32,
+    pub cpu_usage_pct: f32,
+    pub cpu_freq_mhz: u64,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    pub battery: BatteryTelemetry,
+    pub dgpu: GpuTelemetry,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TelemetryStore {
+    pub latest: TelemetrySnapshot,
+    pub history: VecDeque<TelemetrySnapshot>,
+}
+
+impl TelemetryStore {
+    pub fn push(&mut self, snap: TelemetrySnapshot) {
+        self.latest = snap.clone();
+        if self.history.len() >= MAX_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(snap);
+    }
+}
+
+pub fn read_ac_online() -> bool {
+    let mut status = SYSTEM_POWER_STATUS::default();
+    unsafe {
+        if GetSystemPowerStatus(&mut status).is_ok() {
+            return status.ACLineStatus == 1;
+        }
+    }
+    true
+}
+
+pub fn read_battery_telemetry() -> BatteryTelemetry {
+    let mut tel = BatteryTelemetry::default();
+    let mut status = SYSTEM_POWER_STATUS::default();
+    unsafe {
+        if GetSystemPowerStatus(&mut status).is_ok() {
+            tel.on_ac = status.ACLineStatus == 1;
+            tel.percent = if status.BatteryLifePercent <= 100 {
+                status.BatteryLifePercent
+            } else {
+                0
+            };
+            tel.charging = (status.BatteryFlag & 8) != 0;
+        }
+    }
+
+    if let Some((info, bst)) = query_win32_battery_ioctl() {
+        tel.design_capacity_mwh = Some(info.DesignedCapacity);
+        tel.full_charge_capacity_mwh = Some(info.FullChargedCapacity);
+        if info.DesignedCapacity > 0 && info.FullChargedCapacity > 0 {
+            tel.health_percent =
+                Some((info.FullChargedCapacity as f32 / info.DesignedCapacity as f32) * 100.0);
+        }
+        if info.CycleCount > 0 {
+            tel.cycle_count = Some(info.CycleCount);
+        }
+        if bst.Capacity != u32::MAX {
+            tel.remaining_capacity_mwh = Some(bst.Capacity);
+        }
+        if bst.Voltage != 0 && bst.Voltage != u32::MAX {
+            tel.voltage_v = Some(bst.Voltage as f32 / 1000.0);
+        }
+        // Rate is signed i32 in mW; 0x80000000 means unknown
+        if bst.Rate != i32::MIN {
+            tel.power_watts = Some(bst.Rate as f32 / 1000.0);
+        }
+    }
+
+    tel
+}
+
+fn query_win32_battery_ioctl() -> Option<(BATTERY_INFORMATION, BATTERY_STATUS)> {
+    unsafe {
+        let hdev = SetupDiGetClassDevsW(
+            Some(&GUID_DEVICE_BATTERY),
+            PCWSTR::null(),
+            None,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+        .ok()?;
+
+        struct DevInfoGuard(windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO);
+        impl Drop for DevInfoGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = SetupDiDestroyDeviceInfoList(self.0);
+                }
+            }
+        }
+        let _guard = DevInfoGuard(hdev);
+
+        let mut iface = SP_DEVICE_INTERFACE_DATA {
+            cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+            ..Default::default()
+        };
+        SetupDiEnumDeviceInterfaces(hdev, None, &GUID_DEVICE_BATTERY, 0, &mut iface).ok()?;
+
+        let mut needed = 0u32;
+        let _ = SetupDiGetDeviceInterfaceDetailW(hdev, &iface, None, 0, Some(&mut needed), None);
+        if needed < size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32 {
+            return None;
+        }
+
+        let mut buf = vec![0u8; needed as usize];
+        let detail_ptr = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+        (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+
+        SetupDiGetDeviceInterfaceDetailW(
+            hdev,
+            &iface,
+            Some(detail_ptr),
+            needed,
+            None,
+            None,
+        )
+        .ok()?;
+
+        let path_ptr = &(*detail_ptr).DevicePath as *const u16;
+        let handle = CreateFileW(
+            PCWSTR(path_ptr),
+            (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+        .ok()?;
+
+        struct HandleGuard(windows::Win32::Foundation::HANDLE);
+        impl Drop for HandleGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+        let _hguard = HandleGuard(handle);
+
+        let mut tag = 0u32;
+        let wait_timeout = 0u32;
+        let mut returned = 0u32;
+        DeviceIoControl(
+            handle,
+            IOCTL_BATTERY_QUERY_TAG,
+            Some(&wait_timeout as *const u32 as *const _),
+            size_of::<u32>() as u32,
+            Some(&mut tag as *mut u32 as *mut _),
+            size_of::<u32>() as u32,
+            Some(&mut returned),
+            None,
+        )
+        .ok()?;
+        if tag == 0 {
+            return None;
+        }
+
+        let bqi = BATTERY_QUERY_INFORMATION {
+            BatteryTag: tag,
+            InformationLevel: BatteryInformation,
+            AtRate: 0,
+        };
+        let mut bi = BATTERY_INFORMATION::default();
+        DeviceIoControl(
+            handle,
+            IOCTL_BATTERY_QUERY_INFORMATION,
+            Some(&bqi as *const _ as *const _),
+            size_of::<BATTERY_QUERY_INFORMATION>() as u32,
+            Some(&mut bi as *mut _ as *mut _),
+            size_of::<BATTERY_INFORMATION>() as u32,
+            Some(&mut returned),
+            None,
+        )
+        .ok()?;
+
+        let bws = BATTERY_WAIT_STATUS {
+            BatteryTag: tag,
+            ..Default::default()
+        };
+        let mut bs = BATTERY_STATUS::default();
+        DeviceIoControl(
+            handle,
+            IOCTL_BATTERY_QUERY_STATUS,
+            Some(&bws as *const _ as *const _),
+            size_of::<BATTERY_WAIT_STATUS>() as u32,
+            Some(&mut bs as *mut _ as *mut _),
+            size_of::<BATTERY_STATUS>() as u32,
+            Some(&mut returned),
+            None,
+        )
+        .ok()?;
+
+        Some((bi, bs))
+    }
+}
+
+pub fn probe_nvml_once() -> GpuTelemetry {
+    let mut tel = GpuTelemetry::default();
+    let Ok(nvml) = Nvml::init() else {
+        return tel;
+    };
+    let Ok(dev) = nvml.device_by_index(0) else {
+        return tel;
+    };
+    tel.active = true;
+    tel.name = dev.name().ok();
+    tel.temp_c = dev.temperature(TemperatureSensor::Gpu).ok();
+    tel.power_watts = dev.power_usage().ok().map(|mw| mw as f32 / 1000.0);
+    tel.power_limit_watts = dev.enforced_power_limit().ok().map(|mw| mw as f32 / 1000.0);
+    tel.utilization_pct = dev.utilization_rates().ok().map(|u| u.gpu);
+    if let Ok(mem) = dev.memory_info() {
+        tel.vram_used_mb = Some(mem.used / (1024 * 1024));
+        tel.vram_total_mb = Some(mem.total / (1024 * 1024));
+    }
+    tel
+}
+
+pub fn spawn_telemetry_thread(
+    store: Arc<RwLock<TelemetryStore>>,
+    interval_ms: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("loq-telemetry".into())
+        .spawn(move || {
+            let mut sys = System::new_with_specifics(
+                RefreshKind::nothing()
+                    .with_cpu(CpuRefreshKind::everything())
+                    .with_memory(MemoryRefreshKind::everything()),
+            );
+            let wmi = WmiClient::connect_root_wmi().ok();
+            let nvml = Nvml::init().ok();
+            let mut last_nvml_check = Instant::now() - Duration::from_secs(60);
+            let mut cached_nvml = GpuTelemetry::default();
+
+            while !stop.load(Ordering::Relaxed) {
+                sys.refresh_cpu_usage();
+                sys.refresh_cpu_frequency();
+                sys.refresh_memory();
+
+                let cpu_usage = sys.global_cpu_usage();
+                let cpu_freq = sys
+                    .cpus()
+                    .iter()
+                    .map(|c| c.frequency())
+                    .max()
+                    .unwrap_or(0);
+                let ram_used_gb = sys.used_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
+                let ram_total_gb = sys.total_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
+
+                let (cpu_temp, mut gpu_temp, fan1, fan2) = wmi
+                    .as_ref()
+                    .and_then(|c| GameZone::open(c).ok())
+                    .map(|gz| gz.get_telemetry_fast())
+                    .unwrap_or((0, 0, 0, 0));
+
+                // Only poll NVML when GameZone reports non-zero GPU temp (dGPU awake) or every 15s
+                let should_poll_nvml = gpu_temp > 0 || last_nvml_check.elapsed() >= Duration::from_secs(15);
+                if should_poll_nvml {
+                    last_nvml_check = Instant::now();
+                    if let Some(ref nvml_ctx) = nvml {
+                        if let Ok(dev) = nvml_ctx.device_by_index(0) {
+                            let mut g = GpuTelemetry {
+                                active: true,
+                                name: dev.name().ok(),
+                                temp_c: dev.temperature(TemperatureSensor::Gpu).ok(),
+                                power_watts: dev.power_usage().ok().map(|mw| mw as f32 / 1000.0),
+                                power_limit_watts: dev
+                                    .enforced_power_limit()
+                                    .ok()
+                                    .map(|mw| mw as f32 / 1000.0),
+                                utilization_pct: dev.utilization_rates().ok().map(|u| u.gpu),
+                                vram_used_mb: None,
+                                vram_total_mb: None,
+                            };
+                            if let Ok(mem) = dev.memory_info() {
+                                g.vram_used_mb = Some(mem.used / (1024 * 1024));
+                                g.vram_total_mb = Some(mem.total / (1024 * 1024));
+                            }
+                            if gpu_temp == 0 {
+                                if let Some(t) = g.temp_c {
+                                    gpu_temp = t;
+                                }
+                            }
+                            cached_nvml = g;
+                        } else {
+                            cached_nvml = GpuTelemetry::default();
+                        }
+                    }
+                }
+
+                let snap = TelemetrySnapshot {
+                    cpu_temp_c: cpu_temp,
+                    gpu_temp_c: gpu_temp,
+                    fan1_rpm: fan1,
+                    fan2_rpm: fan2,
+                    cpu_usage_pct: cpu_usage,
+                    cpu_freq_mhz: cpu_freq,
+                    ram_used_gb,
+                    ram_total_gb,
+                    battery: read_battery_telemetry(),
+                    dgpu: cached_nvml.clone(),
+                };
+
+                store.write().push(snap);
+
+                let sleep_ms = interval_ms.load(Ordering::Relaxed).clamp(500, 15_000);
+                let mut elapsed = 0u64;
+                while elapsed < sleep_ms && !stop.load(Ordering::Relaxed) {
+                    let chunk = 200.min(sleep_ms - elapsed);
+                    std::thread::sleep(Duration::from_millis(chunk));
+                    elapsed += chunk;
+                }
+            }
+        })
+        .expect("spawn telemetry thread")
+}
