@@ -5,6 +5,7 @@ pub mod fan;
 pub mod gamezone;
 pub mod lighting;
 pub mod power_limits;
+pub mod specs;
 pub mod telemetry;
 pub mod wmi_client;
 
@@ -424,6 +425,17 @@ impl HardwareController {
         Ok(())
     }
 
+    pub fn set_battery_night_charge(&self, enabled: bool) -> Result<(), HardwareError> {
+        energy_drv::set_battery_night_charge(enabled)?;
+        Ok(())
+    }
+
+    /// Reads full device hardware specifications on the MTA WMI worker thread.
+    pub fn read_system_specs(&self) -> specs::SystemSpecs {
+        self.with_wmi(|_| Ok(specs::read_system_specs()))
+            .unwrap_or_default()
+    }
+
     pub fn set_fn_lock(&self, enabled: bool) -> Result<(), HardwareError> {
         energy_drv::set_fn_lock(enabled)?;
         Ok(())
@@ -650,4 +662,14 @@ impl HardwareController {
 /// Standalone helper for CLI `--probe`.
 pub fn build_probe_report() -> String {
     HardwareController::new().build_probe_report()
+}
+
+/// Initiates a clean Windows shutdown immediately (used when Cool Shutdown countdown expires).
+pub fn trigger_windows_shutdown() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("shutdown.exe")
+        .args(["/s", "/t", "0", "/c", "LOQControl Cool Shutdown"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
 }

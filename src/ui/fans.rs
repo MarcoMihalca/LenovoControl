@@ -19,6 +19,7 @@ use crate::ui::theme::{
 pub enum FanUiAction {
     SetFullSpeed(bool),
     SetFanCoolingBoost(bool),
+    ToggleCoolShutdown,
     ApplyCurve(FanCurve),
     SavePreset { name: String, rpm: [u16; 10] },
     ResetToBiosDefault,
@@ -33,6 +34,7 @@ pub fn render_fans_tab(
     custom_curve: &mut FanCurve,
     config: &AppConfig,
     new_preset_name: &mut String,
+    cool_shutdown_active: bool,
     actions: &mut Vec<FanUiAction>,
 ) {
     page_header(
@@ -140,6 +142,30 @@ pub fn render_fans_tab(
                                 TEXT_DISABLED
                             }),
                     );
+                }
+
+                ui.add_space(10.0);
+                if icon_button(
+                    ui,
+                    IconKind::Snowflake,
+                    if cool_shutdown_active {
+                        "Anulează Cool Shutdown"
+                    } else {
+                        "Cool Shutdown (3m)"
+                    },
+                    Some(if cool_shutdown_active {
+                        ACCENT_PERFORMANCE
+                    } else {
+                        ACCENT_QUIET
+                    }),
+                    true,
+                )
+                .on_hover_text(
+                    "Pornește ventilatoarele la turație maximă și oprește Windows automat după 3 minute",
+                )
+                .clicked()
+                {
+                    actions.push(FanUiAction::ToggleCoolShutdown);
                 }
             });
         });
@@ -394,27 +420,47 @@ pub fn render_fans_tab(
     });
 }
 
+/// Renders a sub-pixel vertically centered telemetry pill so dot, proportional label,
+/// and monospace value share the exact same horizontal midline (fixes mixed-font baseline shift).
 fn metric_chip(ui: &mut Ui, label: &str, value: &str, dot_color: Color32) {
-    egui::Frame::new()
-        .fill(BG_WELL)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(9, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (dr, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                ui.painter().circle_filled(dr.center(), 3.0, dot_color);
-                ui.label(RichText::new(label).size(11.5).color(TEXT_MUTED));
-                ui.label(
-                    RichText::new(value)
-                        .monospace()
-                        .size(12.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-            });
-        });
+    let painter = ui.painter();
+    let label_galley =
+        painter.layout_no_wrap(label.to_owned(), FontId::proportional(11.5), TEXT_MUTED);
+    let value_galley =
+        painter.layout_no_wrap(value.trim().to_owned(), FontId::monospace(12.0), TEXT_PRIMARY);
+
+    let pad_x = 10.0;
+    let dot_d = 6.0;
+    let gap1 = 6.0;
+    let gap2 = 7.0;
+    let height = 26.0;
+    let width =
+        pad_x * 2.0 + dot_d + gap1 + label_galley.size().x + gap2 + value_galley.size().x;
+
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(6), BG_WELL);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+
+        let cy = rect.center().y;
+        let mut x = rect.left() + pad_x;
+        p.circle_filled(Pos2::new(x + dot_d * 0.5, cy), dot_d * 0.5, dot_color);
+        x += dot_d + gap1;
+
+        let lbl_w = label_galley.size().x;
+        let lbl_h = label_galley.size().y;
+        p.galley(Pos2::new(x, cy - lbl_h * 0.5), label_galley, TEXT_MUTED);
+        x += lbl_w + gap2;
+
+        let val_h = value_galley.size().y;
+        p.galley(Pos2::new(x, cy - val_h * 0.5), value_galley, TEXT_PRIMARY);
+    }
 }
 
 fn draw_fan_curve_plot(

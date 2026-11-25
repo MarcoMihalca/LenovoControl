@@ -16,10 +16,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::hardware::energy_drv::BatteryChargeMode;
 use crate::hardware::gamezone::PowerMode;
 use crate::hardware::telemetry::{TelemetrySnapshot, TelemetryStore};
-use crate::hardware::HardwareController;
+use crate::hardware::{trigger_windows_shutdown, HardwareController};
 use crate::ui::dashboard::preferred_low_refresh_rate;
 
 pub const MAIN_WINDOW_TITLE: &str = "LOQControl — Lenovo LOQ 15APH8";
+pub const COOL_SHUTDOWN_DURATION: Duration = Duration::from_secs(180);
+
+/// Legacy Win32 `NOTIFYICONDATAW.szTip` safe length (63 UTF-16 code units before NUL)
+/// enforced by `tray-icon` on Windows so tooltips are never truncated mid-line.
+const TRAY_TOOLTIP_MAX_CHARS: usize = 63;
 
 #[derive(Debug, Clone)]
 pub enum TrayUiNotification {
@@ -33,43 +38,114 @@ pub struct TraySpawnConfig {
     pub hw: Arc<HardwareController>,
     pub telemetry: Arc<RwLock<TelemetryStore>>,
     pub current_mode: Arc<RwLock<Option<PowerMode>>>,
+    pub cool_shutdown_deadline: Arc<RwLock<Option<Instant>>>,
     pub supported_rates: Vec<u32>,
     pub window_visible: Arc<AtomicBool>,
     pub stop_flag: Arc<AtomicBool>,
     pub ui_tx: Sender<TrayUiNotification>,
 }
 
-/// Formats a rich, multi-line Windows tray hover tooltip guaranteed to stay within
-/// the Win32 `NOTIFYICONDATAW.szTip` 127-character limit.
-pub fn format_tray_tooltip(mode: Option<PowerMode>, tel: &TelemetrySnapshot) -> String {
-    let mode_lbl = mode.map(PowerMode::label).unwrap_or("—");
+/// Starts Cool Shutdown: enables Fan Full Speed (best-effort) and sets a 3-minute shutdown timer.
+pub fn start_cool_shutdown(
+    hw: &HardwareController,
+    current_mode: &RwLock<Option<PowerMode>>,
+    deadline_lock: &RwLock<Option<Instant>>,
+) -> (String, bool) {
+    let fan_res = hw.set_fan_full_speed(true);
+    if matches!(fan_res, Ok(true)) {
+        *current_mode.write() = Some(PowerMode::Custom);
+    }
+    *deadline_lock.write() = Some(Instant::now() + COOL_SHUTDOWN_DURATION);
+
+    match fan_res {
+        Ok(true) => (
+            "Cool Shutdown pornit: Full Speed activ, oprire Windows în 3:00.".into(),
+            false,
+        ),
+        Ok(false) => (
+            "Cool Shutdown pornit (3:00), dar BIOS nu a confirmat Full Speed.".into(),
+            true,
+        ),
+        Err(e) => (
+            format!("Cool Shutdown pornit (3:00); Full Speed indisponibil: {e}"),
+            true,
+        ),
+    }
+}
+
+/// Cancels an active Cool Shutdown countdown and turns Fan Full Speed back off.
+pub fn cancel_cool_shutdown(
+    hw: &HardwareController,
+    deadline_lock: &RwLock<Option<Instant>>,
+) -> String {
+    *deadline_lock.write() = None;
+    let _ = hw.set_fan_full_speed(false);
+    "Cool Shutdown anulat — ventilatoarele au revenit la normal.".into()
+}
+
+/// Formats a compact, multi-line Windows tray hover tooltip guaranteed to stay within
+/// the 63-character limit used by `tray-icon` on Windows so every metric stays intact.
+pub fn format_tray_tooltip(
+    mode: Option<PowerMode>,
+    tel: &TelemetrySnapshot,
+    cool_remaining: Option<Duration>,
+) -> String {
+    if let Some(rem) = cool_remaining {
+        let secs = rem.as_secs();
+        let mm = secs / 60;
+        let ss = secs % 60;
+        let gpu_temp = tel.dgpu.temp_c.unwrap_or(tel.gpu_temp_c);
+        let gpu_str = if gpu_temp > 0 {
+            format!("{gpu_temp}°")
+        } else {
+            "Off".to_string()
+        };
+        let tip = format!(
+            "COOL SHUTDOWN {mm:02}:{ss:02}\nCPU {}° | GPU {gpu_str}\nFan {}/{}",
+            tel.cpu_temp_c, tel.fan1_rpm, tel.fan2_rpm
+        );
+        return clamp_tooltip(&tip);
+    }
+
+    let mode_lbl = match mode {
+        Some(PowerMode::Quiet) => "Quiet",
+        Some(PowerMode::Balanced) => "Balanced",
+        Some(PowerMode::Performance) => "Perf",
+        Some(PowerMode::Custom) => "Custom",
+        None => "LOQ",
+    };
+
     let gpu_temp = tel.dgpu.temp_c.unwrap_or(tel.gpu_temp_c);
     let gpu_str = if gpu_temp > 0 {
-        format!("{gpu_temp}°C")
+        format!("{gpu_temp}°")
     } else {
         "Sleep".to_string()
     };
+
     let bat = &tel.battery;
-    let src = if bat.on_ac { "AC" } else { "DC" };
     let bat_str = match bat.power_watts {
-        Some(w) => format!("{}% ({w:+.1}W, {src})", bat.percent),
-        None => format!("{}% ({src})", bat.percent),
+        Some(w) => format!("{}% {:+.0}W", bat.percent, w),
+        None => format!("{}% {}", bat.percent, if bat.on_ac { "AC" } else { "DC" }),
     };
 
     let full = format!(
-        "LOQControl • {mode_lbl}\nCPU: {}°C ({:.0}%) | GPU: {gpu_str}\nFans: {} / {} RPM\nBat: {bat_str}",
+        "{mode_lbl} · {bat_str}\nCPU {}° {:.0}% | GPU {gpu_str}\nFan {}/{}",
         tel.cpu_temp_c, tel.cpu_usage_pct, tel.fan1_rpm, tel.fan2_rpm
     );
-    if full.chars().count() <= 126 {
-        full
+    clamp_tooltip(&full)
+}
+
+fn clamp_tooltip(s: &str) -> String {
+    if s.chars().count() <= TRAY_TOOLTIP_MAX_CHARS {
+        s.to_string()
     } else {
-        full.chars().take(126).collect()
+        s.chars().take(TRAY_TOOLTIP_MAX_CHARS).collect()
     }
 }
 
 /// Spawns a dedicated Win32 message-pump thread that owns the `TrayIcon` and context menu.
-/// Running on its own message loop ensures tray clicks, Quit, quick toggles, and live hover
-/// tooltips continue working instantaneously even while the `eframe` window is hidden.
+/// Running on its own message loop ensures tray clicks, Quit, Cool Shutdown countdown,
+/// quick toggles, and live hover tooltips continue working even while the GUI is hidden.
 pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("loq-tray".into())
@@ -83,10 +159,12 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
             let item_balanced = MenuItem::new("Power Mode: Balanced (Alb)", true, None);
             let item_perf = MenuItem::new("Power Mode: Performance (Roșu, AC)", true, None);
             let item_custom = MenuItem::new("Power Mode: Custom (Violet, AC)", true, None);
-            let item_full_speed = MenuItem::new("Comută Fan Full Speed (100%, AC)", true, None);
+            let item_full_speed = MenuItem::new("Comută Fan Full Speed (AC)", true, None);
             let item_conservation = MenuItem::new("Comută Battery Conservation", true, None);
             let item_hz_low = MenuItem::new(format!("Refresh Rate: {low_hz} Hz"), true, None);
             let item_hz_max = MenuItem::new(format!("Refresh Rate: {max_hz} Hz"), true, None);
+            let item_cool_shutdown =
+                MenuItem::new("Cool Shutdown (Full Speed + Oprire 3 min)", true, None);
             let item_quit = MenuItem::new("Ieșire LOQControl", true, None);
 
             let ids = TrayMenuIds {
@@ -99,6 +177,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                 conservation: item_conservation.id().clone(),
                 hz_low: item_hz_low.id().clone(),
                 hz_max: item_hz_max.id().clone(),
+                cool_shutdown: item_cool_shutdown.id().clone(),
                 quit: item_quit.id().clone(),
             };
 
@@ -117,6 +196,8 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     &item_hz_low,
                     &item_hz_max,
                     &PredefinedMenuItem::separator(),
+                    &item_cool_shutdown,
+                    &PredefinedMenuItem::separator(),
                     &item_quit,
                 ])
                 .is_err()
@@ -133,7 +214,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
 
             let tray = match TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
-                .with_tooltip("LOQControl — Lenovo LOQ 15APH8")
+                .with_tooltip("LOQControl")
                 .with_icon(icon)
                 .build()
             {
@@ -148,6 +229,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
             let mut last_tooltip_refresh = Instant::now() - Duration::from_secs(10);
             let mut full_speed_cached = false;
             let mut conservation_cached = false;
+            let mut cool_label_active = false;
 
             while !cfg.stop_flag.load(Ordering::Relaxed) {
                 // Pump Win32 messages for the tray icon & popup menu
@@ -157,6 +239,34 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
+                }
+
+                // Monitor Cool Shutdown countdown even while the main window is hidden
+                let cool_remaining = {
+                    let deadline = *cfg.cool_shutdown_deadline.read();
+                    match deadline {
+                        Some(dl) => {
+                            let now = Instant::now();
+                            if now >= dl {
+                                *cfg.cool_shutdown_deadline.write() = None;
+                                trigger_windows_shutdown();
+                                None
+                            } else {
+                                Some(dl.saturating_duration_since(now))
+                            }
+                        }
+                        None => None,
+                    }
+                };
+
+                let is_cool_active = cool_remaining.is_some();
+                if is_cool_active != cool_label_active {
+                    cool_label_active = is_cool_active;
+                    item_cool_shutdown.set_text(if is_cool_active {
+                        "Anulează Cool Shutdown"
+                    } else {
+                        "Cool Shutdown (Full Speed + Oprire 3 min)"
+                    });
                 }
 
                 // Handle tray icon left-click (show/hide window immediately)
@@ -176,7 +286,6 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     let id = evt.id;
                     if id == ids.quit {
                         cfg.stop_flag.store(true, Ordering::Relaxed);
-                        // Drop tray BEFORE exiting so Windows removes the icon immediately
                         drop(tray);
                         cfg.ctx.send_viewport_cmd(ViewportCommand::Close);
                         cfg.ctx.request_repaint();
@@ -228,23 +337,46 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                         }
                     } else if id == ids.hz_low {
                         match cfg.hw.set_refresh_rate(low_hz) {
-                            Ok(()) => notify_ui(&cfg, &format!("Refresh Rate -> {low_hz} Hz"), false),
+                            Ok(()) => {
+                                notify_ui(&cfg, &format!("Refresh Rate -> {low_hz} Hz"), false)
+                            }
                             Err(e) => notify_ui(&cfg, &format!("Refresh Rate: {e}"), true),
                         }
                     } else if id == ids.hz_max {
                         match cfg.hw.set_refresh_rate(max_hz) {
-                            Ok(()) => notify_ui(&cfg, &format!("Refresh Rate -> {max_hz} Hz"), false),
+                            Ok(()) => {
+                                notify_ui(&cfg, &format!("Refresh Rate -> {max_hz} Hz"), false)
+                            }
                             Err(e) => notify_ui(&cfg, &format!("Refresh Rate: {e}"), true),
+                        }
+                    } else if id == ids.cool_shutdown {
+                        if cfg.cool_shutdown_deadline.read().is_some() {
+                            let msg = cancel_cool_shutdown(&cfg.hw, &cfg.cool_shutdown_deadline);
+                            full_speed_cached = false;
+                            notify_ui(&cfg, &msg, false);
+                        } else {
+                            let (msg, is_err) = start_cool_shutdown(
+                                &cfg.hw,
+                                &cfg.current_mode,
+                                &cfg.cool_shutdown_deadline,
+                            );
+                            full_speed_cached = !is_err;
+                            notify_ui(&cfg, &msg, is_err);
                         }
                     }
                 }
 
-                // Refresh live hover tooltip & mode-colored icon every 1.5s (even when hidden!)
-                if last_tooltip_refresh.elapsed() >= Duration::from_millis(1500) {
+                // Refresh live hover tooltip & mode-colored icon every 1s (faster during Cool Shutdown)
+                let refresh_period = if is_cool_active {
+                    Duration::from_millis(900)
+                } else {
+                    Duration::from_millis(1500)
+                };
+                if last_tooltip_refresh.elapsed() >= refresh_period {
                     last_tooltip_refresh = Instant::now();
                     let mode = *cfg.current_mode.read();
                     let tel = cfg.telemetry.read().latest.clone();
-                    let tooltip = format_tray_tooltip(mode, &tel);
+                    let tooltip = format_tray_tooltip(mode, &tel, cool_remaining);
                     let _ = tray.set_tooltip(Some(&tooltip));
 
                     if mode != last_mode {
@@ -271,6 +403,7 @@ struct TrayMenuIds {
     conservation: MenuId,
     hz_low: MenuId,
     hz_max: MenuId,
+    cool_shutdown: MenuId,
     quit: MenuId,
 }
 
@@ -346,20 +479,17 @@ pub fn generate_icon_rgba(mode: Option<PowerMode>) -> (Vec<u8>, u32, u32) {
             let idx = ((y * size + x) * 4) as usize;
 
             if dist <= 14.5 {
-                // Dark background disc
                 rgba[idx] = 15;
                 rgba[idx + 1] = 23;
                 rgba[idx + 2] = 42;
                 rgba[idx + 3] = 255;
 
-                // Glowing Lenovo power ring
                 if (7.5..=12.0).contains(&dist) {
                     rgba[idx] = r;
                     rgba[idx + 1] = g;
                     rgba[idx + 2] = b;
                     rgba[idx + 3] = 255;
                 }
-                // Center dot
                 if dist <= 3.2 {
                     rgba[idx] = r;
                     rgba[idx + 1] = g;
@@ -386,27 +516,44 @@ mod tests {
     #[test]
     fn tray_tooltip_contains_metrics_and_fits_win32_limit() {
         let snap = TelemetrySnapshot {
-            cpu_temp_c: 48,
-            gpu_temp_c: 42,
-            fan1_rpm: 2200,
-            fan2_rpm: 2100,
-            cpu_usage_pct: 14.3,
+            cpu_temp_c: 98,
+            gpu_temp_c: 87,
+            fan1_rpm: 5200,
+            fan2_rpm: 5200,
+            cpu_usage_pct: 100.0,
             battery: BatteryTelemetry {
-                on_ac: false,
-                percent: 64,
-                power_watts: Some(-11.4),
+                on_ac: true,
+                percent: 100,
+                power_watts: Some(112.4),
                 ..Default::default()
             },
             dgpu: GpuTelemetry::default(),
             ..Default::default()
         };
-        let tip = format_tray_tooltip(Some(PowerMode::Quiet), &snap);
-        assert!(tip.chars().count() <= 126, "tooltip too long: {}", tip.len());
-        assert!(tip.contains("Quiet"));
-        assert!(tip.contains("48°C"));
-        assert!(tip.contains("42°C"));
-        assert!(tip.contains("2200"));
-        assert!(tip.contains("64%"));
-        assert!(tip.contains("-11.4W"));
+        for mode in [
+            Some(PowerMode::Quiet),
+            Some(PowerMode::Balanced),
+            Some(PowerMode::Performance),
+            Some(PowerMode::Custom),
+        ] {
+            let tip = format_tray_tooltip(mode, &snap, None);
+            assert!(
+                tip.chars().count() <= TRAY_TOOLTIP_MAX_CHARS,
+                "tooltip exceeds 63 chars ({}): {tip:?}",
+                tip.chars().count()
+            );
+            assert!(tip.contains("98°"));
+            assert!(tip.contains("87°"));
+            assert!(tip.contains("5200/5200"));
+            assert!(tip.contains("100%"));
+        }
+
+        let cool_tip = format_tray_tooltip(
+            Some(PowerMode::Custom),
+            &snap,
+            Some(Duration::from_secs(165)),
+        );
+        assert!(cool_tip.chars().count() <= TRAY_TOOLTIP_MAX_CHARS);
+        assert!(cool_tip.contains("02:45"));
     }
 }

@@ -13,6 +13,12 @@ const ENERGY_DRV_PATH: &str = r"\\.\EnergyDrv";
 /// Lenovo ACPIVPC / EnergyDrv IOCTL codes (reverse-engineered in LenovoLegionToolkit)
 pub const IOCTL_ENERGY_SETTINGS: u32 = 0x8310_20E8;
 pub const IOCTL_ENERGY_BATTERY_CHARGE_MODE: u32 = 0x8310_20F8;
+pub const IOCTL_ENERGY_BATTERY_NIGHT_CHARGE: u32 = 0x8310_2150;
+
+// Selectors for IOCTL_ENERGY_BATTERY_NIGHT_CHARGE (Overnight Battery Charging Mode)
+const NIGHT_CHARGE_QUERY: u32 = 0x11;
+const NIGHT_CHARGE_ON: u32 = 0x8000_0012;
+const NIGHT_CHARGE_OFF: u32 = 0x0000_0012;
 
 // Selectors for IOCTL_ENERGY_BATTERY_CHARGE_MODE (GBMD / SBMC)
 const BAT_QUERY_STATUS: u32 = 0xFF;
@@ -80,7 +86,9 @@ pub struct EnergyDrvState {
     pub available: bool,
     pub raw_battery_bits: u32,
     pub raw_settings_bits: u32,
+    pub raw_night_charge_bits: u32,
     pub battery_mode: Option<BatteryChargeMode>,
+    pub night_charge_enabled: Option<bool>,
     pub fn_lock: Option<bool>,
     pub always_on_usb: Option<AlwaysOnUsbMode>,
 }
@@ -196,21 +204,47 @@ pub fn decode_always_on_usb(raw: u32) -> AlwaysOnUsbMode {
     }
 }
 
+/// Decode `IOCTL_ENERGY_BATTERY_NIGHT_CHARGE(0x11)` response (matches LenovoLegionToolkit):
+/// - Bit 0: supported
+/// - Bit 4: enabled (Overnight Battery Charging Mode ON)
+pub fn decode_night_charge(raw: u32) -> Option<bool> {
+    if (raw & 1) != 0 {
+        Some((raw & (1 << 4)) != 0)
+    } else {
+        None
+    }
+}
+
 pub fn read_energy_state() -> Result<EnergyDrvState, EnergyDrvError> {
     let drv = DriverHandle::open()?;
     let raw_bat = drv.ioctl_u32(IOCTL_ENERGY_BATTERY_CHARGE_MODE, BAT_QUERY_STATUS)?;
     let raw_set = drv
         .ioctl_u32(IOCTL_ENERGY_SETTINGS, SETTINGS_QUERY)
         .unwrap_or(0);
+    let raw_night = drv
+        .ioctl_u32(IOCTL_ENERGY_BATTERY_NIGHT_CHARGE, NIGHT_CHARGE_QUERY)
+        .unwrap_or(0);
 
     Ok(EnergyDrvState {
         available: true,
         raw_battery_bits: raw_bat,
         raw_settings_bits: raw_set,
+        raw_night_charge_bits: raw_night,
         battery_mode: Some(decode_battery_charge_mode(raw_bat)),
+        night_charge_enabled: decode_night_charge(raw_night),
         fn_lock: Some(decode_fn_lock(raw_set)),
         always_on_usb: Some(decode_always_on_usb(raw_set)),
     })
+}
+
+pub fn set_battery_night_charge(enabled: bool) -> Result<(), EnergyDrvError> {
+    let drv = DriverHandle::open()?;
+    let cmd = if enabled {
+        NIGHT_CHARGE_ON
+    } else {
+        NIGHT_CHARGE_OFF
+    };
+    drv.ioctl_write_u32(IOCTL_ENERGY_BATTERY_NIGHT_CHARGE, cmd)
 }
 
 pub fn set_battery_charge_mode(target: BatteryChargeMode) -> Result<(), EnergyDrvError> {
@@ -280,5 +314,8 @@ mod tests {
             decode_always_on_usb((1 << 3) | (1 << 12)),
             AlwaysOnUsbMode::WhenSleepingAndHibernating
         );
+        assert_eq!(decode_night_charge(0), None);
+        assert_eq!(decode_night_charge(0x01), Some(false));
+        assert_eq!(decode_night_charge(0x11), Some(true));
     }
 }

@@ -22,6 +22,11 @@ pub enum IconKind {
     Copy,
     Reset,
     Save,
+    Moon,
+    Memory,
+    Disk,
+    Info,
+    Snowflake,
 }
 
 /// Allocates a crisp square icon slot and paints a uniform 1.5px vector icon.
@@ -302,6 +307,82 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Co
                 Pos2::new(body.right() - r * 0.3, body.bottom()),
             );
             painter.rect_stroke(bot_slot, CornerRadius::ZERO, stroke, egui::StrokeKind::Inside);
+        }
+
+        IconKind::Moon => {
+            let segs = 16;
+            let start = -1.1_f32;
+            let end = 2.6_f32;
+            let mut pts = Vec::with_capacity(segs + 1);
+            for i in 0..=segs {
+                let t = i as f32 / segs as f32;
+                let a = start + t * (end - start);
+                pts.push(Pos2::new(c.x + a.cos() * r * 0.85, c.y + a.sin() * r * 0.85));
+            }
+            painter.add(egui::Shape::line(pts, stroke));
+            let inner = vec![
+                Pos2::new(c.x + start.cos() * r * 0.85, c.y + start.sin() * r * 0.85),
+                Pos2::new(c.x - r * 0.05, c.y - r * 0.05),
+                Pos2::new(c.x + end.cos() * r * 0.85, c.y + end.sin() * r * 0.85),
+            ];
+            painter.add(egui::Shape::line(inner, stroke));
+        }
+
+        IconKind::Memory => {
+            let stick = Rect::from_min_max(
+                Pos2::new(c.x - r, c.y - r * 0.48),
+                Pos2::new(c.x + r, c.y + r * 0.42),
+            );
+            painter.rect_stroke(stick, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            for ox in [-0.48, 0.0, 0.48] {
+                let chip = Rect::from_center_size(
+                    Pos2::new(c.x + r * ox, c.y - r * 0.03),
+                    Vec2::new(r * 0.28, r * 0.4),
+                );
+                painter.rect_filled(chip, CornerRadius::same(1), color);
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x + r * ox, stick.bottom()),
+                        Pos2::new(c.x + r * ox, c.y + r * 0.82),
+                    ],
+                    stroke,
+                );
+            }
+        }
+
+        IconKind::Disk => {
+            let body = Rect::from_min_max(
+                Pos2::new(c.x - r * 0.88, c.y - r * 0.78),
+                Pos2::new(c.x + r * 0.88, c.y + r * 0.78),
+            );
+            painter.rect_stroke(body, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    Pos2::new(body.left(), c.y + r * 0.25),
+                    Pos2::new(body.right(), c.y + r * 0.25),
+                ],
+                stroke,
+            );
+            painter.circle_filled(Pos2::new(c.x + r * 0.45, c.y + r * 0.52), 1.3, color);
+        }
+
+        IconKind::Info => {
+            painter.circle_stroke(c, r * 0.88, stroke);
+            painter.circle_filled(Pos2::new(c.x, c.y - r * 0.36), 1.2, color);
+            painter.line_segment(
+                [Pos2::new(c.x, c.y - r * 0.05), Pos2::new(c.x, c.y + r * 0.48)],
+                stroke,
+            );
+        }
+
+        IconKind::Snowflake => {
+            for k in 0..3 {
+                let a = (k as f32) * (TAU / 6.0);
+                let dx = a.cos() * r * 0.92;
+                let dy = a.sin() * r * 0.92;
+                painter.line_segment([Pos2::new(c.x - dx, c.y - dy), Pos2::new(c.x + dx, c.y + dy)], stroke);
+            }
+            painter.circle_filled(c, r * 0.2, color);
         }
     }
 }

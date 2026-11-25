@@ -16,8 +16,8 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows::Win32::Foundation::{CloseHandle, FILETIME};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Power::{
@@ -35,6 +35,38 @@ const MAX_HISTORY: usize = 180;
 
 /// Standard Windows GUID_DEVICE_BATTERY: {72631E54-78A4-11D0-BCF7-00AA00B7B32A}
 const GUID_DEVICE_BATTERY: GUID = GUID::from_u128(0x7263_1e54_78a4_11d0_bcf7_00aa_00b7_b32a);
+const IOCTL_DISK_PERFORMANCE: u32 = 0x0007_0020;
+const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+const STORAGE_DEVICE_TEMPERATURE_PROPERTY: u32 = 51;
+const DRIVE_FIXED: u32 = 3;
+
+#[derive(Debug, Clone, Default)]
+pub struct DriveSpaceInfo {
+    pub letter: String,
+    pub used_gb: f32,
+    pub total_gb: f32,
+}
+
+impl DriveSpaceInfo {
+    pub fn used_pct(&self) -> f32 {
+        if self.total_gb > 0.0 {
+            ((self.used_gb / self.total_gb) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DiskTelemetry {
+    pub utilization_pct: f32,
+    pub read_mb_s: f32,
+    pub write_mb_s: f32,
+    pub temp_c: Option<i32>,
+    pub total_used_gb: f32,
+    pub total_capacity_gb: f32,
+    pub drives: Vec<DriveSpaceInfo>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct BatteryTelemetry {
@@ -72,6 +104,10 @@ pub struct TelemetrySnapshot {
     pub cpu_freq_mhz: u64,
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
+    pub ram_available_gb: f32,
+    pub swap_used_gb: f32,
+    pub swap_total_gb: f32,
+    pub disk: DiskTelemetry,
     pub battery: BatteryTelemetry,
     pub dgpu: GpuTelemetry,
 }
@@ -318,6 +354,196 @@ fn compute_cpu_usage_pct(prev: (u64, u64, u64), curr: (u64, u64, u64)) -> f32 {
     ((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DiskPerfRaw {
+    bytes_read: i64,
+    bytes_written: i64,
+    read_time: i64,
+    write_time: i64,
+    idle_time: i64,
+    read_count: u32,
+    write_count: u32,
+    queue_depth: u32,
+    split_count: u32,
+    query_time: i64,
+    storage_device_number: u32,
+    storage_manager_name: [u16; 8],
+}
+
+#[repr(C)]
+struct StoragePropertyQuery {
+    property_id: u32,
+    query_type: u32,
+    additional_parameters: [u8; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct StorageTemperatureInfo {
+    index: u16,
+    temperature: i16,
+    over_threshold: i16,
+    under_threshold: i16,
+    over_threshold_changeable: u8,
+    under_threshold_changeable: u8,
+    event_generated: u8,
+    reserved0: u8,
+    reserved1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct StorageTemperatureDataDescriptor {
+    version: u32,
+    size: u32,
+    critical_temperature: i16,
+    warning_temperature: i16,
+    info_count: u16,
+    reserved0: [u8; 2],
+    reserved1: [u32; 2],
+    temperature_info: [StorageTemperatureInfo; 4],
+}
+
+fn read_disk_perf_raw() -> Option<DiskPerfRaw> {
+    let path: Vec<u16> = r"\\.\PhysicalDrive0"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let handle = CreateFileW(
+            PCWSTR(path.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+        .ok()?;
+        let mut perf = DiskPerfRaw::default();
+        let mut returned = 0u32;
+        let res = DeviceIoControl(
+            handle,
+            IOCTL_DISK_PERFORMANCE,
+            None,
+            0,
+            Some(&mut perf as *mut _ as *mut _),
+            size_of::<DiskPerfRaw>() as u32,
+            Some(&mut returned),
+            None,
+        );
+        let _ = CloseHandle(handle);
+        res.ok()?;
+        Some(perf)
+    }
+}
+
+/// Reads NVMe / SSD temperature (°C) directly via native Win32 `IOCTL_STORAGE_QUERY_PROPERTY`
+/// (`StorageDeviceTemperatureProperty = 51`), requiring zero external drivers.
+pub fn read_nvme_temperature_c() -> Option<i32> {
+    for drive_idx in 0..3u32 {
+        let path: Vec<u16> = format!(r"\\.\PhysicalDrive{drive_idx}")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let Ok(handle) = CreateFileW(
+                PCWSTR(path.as_ptr()),
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            ) else {
+                continue;
+            };
+            let query = StoragePropertyQuery {
+                property_id: STORAGE_DEVICE_TEMPERATURE_PROPERTY,
+                query_type: 0,
+                additional_parameters: [0; 4],
+            };
+            let mut desc = StorageTemperatureDataDescriptor::default();
+            let mut returned = 0u32;
+            let ok = DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                Some(&query as *const _ as *const _),
+                size_of::<StoragePropertyQuery>() as u32,
+                Some(&mut desc as *mut _ as *mut _),
+                size_of::<StorageTemperatureDataDescriptor>() as u32,
+                Some(&mut returned),
+                None,
+            )
+            .is_ok();
+            let _ = CloseHandle(handle);
+            if ok && desc.info_count > 0 {
+                let temp = desc.temperature_info[0].temperature as i32;
+                if (1..125).contains(&temp) {
+                    return Some(temp);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Reads used / total storage space for all fixed Windows drives (`C:\`, `D:\`, ...).
+pub fn read_drives_space() -> Vec<DriveSpaceInfo> {
+    let mut drives = Vec::new();
+    let mask = unsafe { GetLogicalDrives() };
+    for bit in 0..26u32 {
+        if (mask & (1 << bit)) == 0 {
+            continue;
+        }
+        let letter_char = (b'A' + bit as u8) as char;
+        let root = format!("{letter_char}:\\");
+        let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+        let dtype = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+        if dtype != DRIVE_FIXED {
+            continue;
+        }
+        let mut free_avail = 0u64;
+        let mut total_bytes = 0u64;
+        let mut total_free = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(wide.as_ptr()),
+                Some(&mut free_avail),
+                Some(&mut total_bytes),
+                Some(&mut total_free),
+            )
+            .is_ok()
+        };
+        if ok && total_bytes > 0 {
+            let gb = 1024.0 * 1024.0 * 1024.0;
+            let total_gb = total_bytes as f32 / gb;
+            let used_gb = total_bytes.saturating_sub(total_free) as f32 / gb;
+            drives.push(DriveSpaceInfo {
+                letter: format!("{letter_char}:"),
+                used_gb,
+                total_gb,
+            });
+        }
+    }
+    drives
+}
+
+fn compute_disk_delta(prev: DiskPerfRaw, curr: DiskPerfRaw) -> (f32, f32, f32) {
+    let dt_100ns = (curr.query_time - prev.query_time).max(1) as f64;
+    let dt_sec = (dt_100ns / 10_000_000.0).max(0.05);
+    let busy_100ns = ((curr.read_time - prev.read_time).max(0)
+        + (curr.write_time - prev.write_time).max(0)) as f64;
+    let util_pct = ((busy_100ns / dt_100ns) * 100.0).clamp(0.0, 100.0) as f32;
+    let read_mb_s =
+        ((curr.bytes_read - prev.bytes_read).max(0) as f64 / (1024.0 * 1024.0) / dt_sec) as f32;
+    let write_mb_s =
+        ((curr.bytes_written - prev.bytes_written).max(0) as f64 / (1024.0 * 1024.0) / dt_sec)
+            as f32;
+    (util_pct, read_mb_s, write_mb_s)
+}
+
 pub fn spawn_telemetry_thread(
     store: Arc<RwLock<TelemetryStore>>,
     interval_ms: Arc<AtomicU64>,
@@ -332,6 +558,10 @@ pub fn spawn_telemetry_thread(
                     .with_memory(MemoryRefreshKind::everything()),
             );
             let mut prev_times = read_system_times();
+            let mut prev_disk = read_disk_perf_raw();
+            let mut last_slow_disk_check = Instant::now() - Duration::from_secs(60);
+            let mut cached_drives = read_drives_space();
+            let mut cached_disk_temp = read_nvme_temperature_c();
             let wmi = WmiClient::connect_root_wmi().ok();
             let nvml = Nvml::init().ok();
             let mut last_nvml_check = Instant::now() - Duration::from_secs(60);
@@ -357,8 +587,42 @@ pub fn spawn_telemetry_thread(
                     .map(|c| c.frequency())
                     .max()
                     .unwrap_or(0);
-                let ram_used_gb = sys.used_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
-                let ram_total_gb = sys.total_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
+                let gib = 1024.0 * 1024.0 * 1024.0;
+                let ram_used_gb = sys.used_memory() as f32 / gib;
+                let ram_total_gb = sys.total_memory() as f32 / gib;
+                let ram_available_gb = sys.available_memory() as f32 / gib;
+                let swap_used_gb = sys.used_swap() as f32 / gib;
+                let swap_total_gb = sys.total_swap() as f32 / gib;
+
+                // Disk activity % and throughput via Win32 IOCTL_DISK_PERFORMANCE
+                let curr_disk = read_disk_perf_raw();
+                let (disk_util, disk_r, disk_w) = match (prev_disk, curr_disk) {
+                    (Some(p), Some(c)) => compute_disk_delta(p, c),
+                    _ => (0.0, 0.0, 0.0),
+                };
+                if curr_disk.is_some() {
+                    prev_disk = curr_disk;
+                }
+
+                // Refresh drive free space & NVMe temperature every 5s
+                if last_slow_disk_check.elapsed() >= Duration::from_secs(5) {
+                    last_slow_disk_check = Instant::now();
+                    cached_drives = read_drives_space();
+                    if let Some(t) = read_nvme_temperature_c() {
+                        cached_disk_temp = Some(t);
+                    }
+                }
+                let total_used_gb: f32 = cached_drives.iter().map(|d| d.used_gb).sum();
+                let total_capacity_gb: f32 = cached_drives.iter().map(|d| d.total_gb).sum();
+                let disk_tel = DiskTelemetry {
+                    utilization_pct: disk_util,
+                    read_mb_s: disk_r,
+                    write_mb_s: disk_w,
+                    temp_c: cached_disk_temp,
+                    total_used_gb,
+                    total_capacity_gb,
+                    drives: cached_drives.clone(),
+                };
 
                 // Prefer Gen 8 LENOVO_OTHER_METHOD (SensorsControllerV3) for live RPM & temps,
                 // falling back to LENOVO_GAMEZONE_DATA where needed.
@@ -422,6 +686,10 @@ pub fn spawn_telemetry_thread(
                     cpu_freq_mhz: cpu_freq,
                     ram_used_gb,
                     ram_total_gb,
+                    ram_available_gb,
+                    swap_used_gb,
+                    swap_total_gb,
+                    disk: disk_tel,
                     battery: read_battery_telemetry(),
                     dgpu: cached_nvml.clone(),
                 };
