@@ -24,7 +24,7 @@ use crate::hardware::display::{DisplayError, DisplayInfo};
 use crate::hardware::energy_drv::{AlwaysOnUsbMode, BatteryChargeMode, EnergyDrvError, EnergyDrvState};
 use crate::hardware::fan::{FanCurve, FanError, FanTableRow};
 use crate::hardware::gamezone::{GameZone, GameZoneCapabilities, GameZoneState, GpuWorkingMode, PowerMode};
-use crate::hardware::lighting::LightingZone;
+use crate::hardware::lighting::{KeyboardBacklightInfo, WhiteKeyboardBacklight};
 use crate::hardware::power_limits::{CapabilityFlag, PowerLimitError, PowerLimitSpec};
 use crate::hardware::wmi_client::{WmiClient, WmiError};
 
@@ -40,11 +40,14 @@ pub enum HardwareError {
     EnergyDrv(#[from] EnergyDrvError),
     #[error("Display error: {0}")]
     Display(#[from] DisplayError),
+    #[error("{0} necesită conectarea încărcătorului (AC)")]
+    RequiresAc(&'static str),
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct FullHardwareSnapshot {
     pub is_elevated: bool,
+    pub on_ac: bool,
     pub gamezone_caps: GameZoneCapabilities,
     pub gamezone_state: GameZoneState,
     pub fan_tables: Vec<FanTableRow>,
@@ -53,7 +56,7 @@ pub struct FullHardwareSnapshot {
     pub capability_flags: Vec<CapabilityFlag>,
     pub power_limits: Vec<PowerLimitSpec>,
     pub energy_state: EnergyDrvState,
-    pub lighting_zones: Vec<LightingZone>,
+    pub keyboard_backlight: KeyboardBacklightInfo,
     pub display: DisplayInfo,
 }
 
@@ -180,6 +183,7 @@ impl HardwareController {
     pub fn refresh_all(&self) -> FullHardwareSnapshot {
         let mut snap = FullHardwareSnapshot {
             is_elevated: is_elevated(),
+            on_ac: telemetry::read_ac_online(),
             display: display::get_display_info().unwrap_or_default(),
             energy_state: energy_drv::read_energy_state().unwrap_or_default(),
             ..Default::default()
@@ -193,13 +197,32 @@ impl HardwareController {
             default_curve,
             cap_flags,
             power_limits,
-            lighting_zones,
+            keyboard_backlight,
         )) = self.with_wmi(|wmi| {
-            let (mut gz_caps, gz_state) = if let Ok(gz) = GameZone::open(wmi) {
+            let (mut gz_caps, mut gz_state) = if let Ok(gz) = GameZone::open(wmi) {
                 (gz.probe_capabilities(), gz.read_state())
             } else {
                 (GameZoneCapabilities::default(), GameZoneState::default())
             };
+
+            // Gen 8 live fan RPM, temps & Full Speed via LENOVO_OTHER_METHOD (SensorsControllerV3)
+            if let Ok(sensors) = power_limits::read_gen8_sensors(wmi) {
+                if let Some(t) = sensors.cpu_temp_c {
+                    gz_state.cpu_temp_c = t;
+                }
+                if let Some(t) = sensors.gpu_temp_c {
+                    gz_state.gpu_temp_c = t;
+                }
+                if let Some(f) = sensors.fan1_rpm {
+                    gz_state.fan1_rpm = f;
+                }
+                if let Some(f) = sensors.fan2_rpm {
+                    gz_state.fan2_rpm = f;
+                }
+            }
+            if let Ok(fs) = power_limits::get_fan_full_speed_other(wmi) {
+                gz_state.fan_full_speed = fs;
+            }
 
             let (tables, custom_code, default_curve) =
                 if let Ok(tables) = fan::read_fan_table_data(wmi) {
@@ -214,7 +237,7 @@ impl HardwareController {
 
             let cap_flags = power_limits::read_capabilities_00(wmi).unwrap_or_default();
             let power_limits = power_limits::read_power_limits(wmi).unwrap_or_default();
-            let lighting_zones = lighting::read_lighting_zones(wmi).unwrap_or_default();
+            let keyboard_backlight = lighting::read_keyboard_backlight(wmi);
             Ok((
                 gz_caps,
                 gz_state,
@@ -223,7 +246,7 @@ impl HardwareController {
                 default_curve,
                 cap_flags,
                 power_limits,
-                lighting_zones,
+                keyboard_backlight,
             ))
         }) {
             *self.custom_mode_code.lock().unwrap() = custom_code;
@@ -234,35 +257,59 @@ impl HardwareController {
             snap.active_fan_curve = default_curve;
             snap.capability_flags = cap_flags;
             snap.power_limits = power_limits;
-            snap.lighting_zones = lighting_zones;
+            snap.keyboard_backlight = keyboard_backlight;
         }
 
         snap
     }
 
-    pub fn set_power_mode(&self, mode: PowerMode) -> Result<(), HardwareError> {
+    pub fn set_power_mode(&self, mode: PowerMode) -> Result<PowerMode, HardwareError> {
+        if matches!(mode, PowerMode::Performance | PowerMode::Custom) && !telemetry::read_ac_online() {
+            return Err(HardwareError::RequiresAc(mode.label()));
+        }
         let custom_code = *self.custom_mode_code.lock().unwrap();
         self.with_wmi(move |wmi| {
             let gz = GameZone::open(wmi)?;
             gz.set_power_mode(mode, custom_code)?;
-            Ok(())
+            // Re-read real firmware state so UI never diverges from BIOS
+            let (_, actual) = gz.get_power_mode()?;
+            Ok(actual.unwrap_or(mode))
         })
     }
 
-    pub fn set_fan_full_speed(&self, enabled: bool) -> Result<(), HardwareError> {
+    pub fn set_fan_full_speed(&self, enabled: bool) -> Result<bool, HardwareError> {
+        if enabled && !telemetry::read_ac_online() {
+            return Err(HardwareError::RequiresAc("Fan Full Speed"));
+        }
+        let custom_code = *self.custom_mode_code.lock().unwrap();
         self.with_wmi(move |wmi| {
+            // Lenovo Gen 8 (LOQ 15APH8): FanFullSpeed (0x04020000) works in Custom mode via LENOVO_OTHER_METHOD
+            if enabled {
+                if let Ok(gz) = GameZone::open(wmi) {
+                    if gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) != Some(PowerMode::Custom) {
+                        gz.set_power_mode(PowerMode::Custom, custom_code)?;
+                    }
+                }
+            }
+            if power_limits::set_fan_full_speed_other(wmi, enabled).is_ok() {
+                let actual = power_limits::get_fan_full_speed_other(wmi).unwrap_or(enabled);
+                return Ok(actual);
+            }
+            // Fallback for older BIOS
             let gz = GameZone::open(wmi)?;
             gz.set_fan_full_speed(enabled)?;
-            Ok(())
+            Ok(enabled)
         })
     }
 
     pub fn apply_custom_fan_curve(&self, curve: &FanCurve) -> Result<(), HardwareError> {
+        if !telemetry::read_ac_online() {
+            return Err(HardwareError::RequiresAc("Custom Fan Curve"));
+        }
         let custom_code = *self.custom_mode_code.lock().unwrap();
         let curve = curve.clone();
         self.with_wmi(move |wmi| {
             let gz = GameZone::open(wmi)?;
-            // Firmware rule: must be in Custom thermal profile before Fan_Set_Table takes effect
             if gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) != Some(PowerMode::Custom) {
                 gz.set_power_mode(PowerMode::Custom, custom_code)?;
             }
@@ -272,6 +319,9 @@ impl HardwareController {
     }
 
     pub fn set_power_limit(&self, spec: &PowerLimitSpec, value: u32) -> Result<u32, HardwareError> {
+        if !telemetry::read_ac_online() {
+            return Err(HardwareError::RequiresAc("Limitele Custom Mode"));
+        }
         let custom_code = *self.custom_mode_code.lock().unwrap();
         let spec = spec.clone();
         self.with_wmi(move |wmi| {
@@ -316,10 +366,14 @@ impl HardwareController {
         })
     }
 
-    pub fn set_lighting(&self, lighting_id: u8, brightness: u8, state_type: u8) -> Result<(), HardwareError> {
+    pub fn set_keyboard_backlight(
+        &self,
+        state: WhiteKeyboardBacklight,
+    ) -> Result<WhiteKeyboardBacklight, HardwareError> {
         self.with_wmi(move |wmi| {
-            lighting::set_lighting_status(wmi, lighting_id, brightness, state_type)?;
-            Ok(())
+            lighting::set_keyboard_backlight(wmi, state)?;
+            let read_back = lighting::read_keyboard_backlight(wmi).state.unwrap_or(state);
+            Ok(read_back)
         })
     }
 
@@ -360,8 +414,18 @@ impl HardwareController {
             if let Err(e) = power_limits::read_power_limits(wmi) {
                 lines.push_str(&format!("  [diag] CapabilityData01 error: {e}\n"));
             }
-            if let Err(e) = lighting::read_lighting_zones(wmi) {
-                lines.push_str(&format!("  [diag] LightingData error: {e}\n"));
+            match power_limits::read_gen8_sensors(wmi) {
+                Ok(s) => {
+                    lines.push_str(&format!(
+                        "  [diag] Gen8 Sensors (OTHER_METHOD): cpu={:?}C gpu={:?}C fan1={:?}RPM fan2={:?}RPM\n",
+                        s.cpu_temp_c, s.gpu_temp_c, s.fan1_rpm, s.fan2_rpm
+                    ));
+                }
+                Err(e) => lines.push_str(&format!("  [diag] Gen8 Sensors error: {e}\n")),
+            }
+            match power_limits::get_fan_full_speed_other(wmi) {
+                Ok(fs) => lines.push_str(&format!("  [diag] FullSpeed (0x04020000): {fs}\n")),
+                Err(e) => lines.push_str(&format!("  [diag] FullSpeed (0x04020000) error: {e}\n")),
             }
             let live_fan = match fan::get_current_fan_table(wmi, 1, 4) {
                 Ok((f, s)) => format!("  FanTable={f:?}\n  SensorTable={s:?}\n"),
@@ -488,23 +552,17 @@ impl HardwareController {
             snap.energy_state.always_on_usb
         ));
 
+        out.push_str("\n--- White Keyboard Backlight ---\n");
         out.push_str(&format!(
-            "\n--- Lighting Zones ({}) ---\n",
-            snap.lighting_zones.len()
+            "Supported: {} | Backend: {} | State: {:?}\n",
+            snap.keyboard_backlight.supported,
+            if snap.keyboard_backlight.uses_wmi {
+                "LENOVO_LIGHTING_METHOD"
+            } else {
+                "EnergyDrv (0x83102144)"
+            },
+            snap.keyboard_backlight.state
         ));
-        for z in &snap.lighting_zones {
-            out.push_str(&format!(
-                "  ID={} '{}' type={} iface={} brightness={}/{} state={} (states={})\n",
-                z.id,
-                z.name,
-                z.lighting_type,
-                z.control_interface,
-                z.current_brightness,
-                z.max_brightness,
-                z.current_state,
-                z.state_type_num
-            ));
-        }
 
         out.push_str("\n--- Display ---\n");
         out.push_str(&format!(

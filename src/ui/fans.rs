@@ -33,6 +33,12 @@ pub fn render_fans_tab(
         "Trage cu mouse-ul cele 10 puncte de turație (0–5200 RPM) și aplică în Custom Mode",
     );
 
+    let on_ac = if telemetry.history.is_empty() {
+        hw.on_ac
+    } else {
+        telemetry.latest.battery.on_ac
+    };
+
     // Top live telemetry & Full Speed bar
     card_frame().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -59,20 +65,19 @@ pub fn render_fans_tab(
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let fs = hw.gamezone_state.fan_full_speed;
-                let btn = egui::Button::new(
-                    RichText::new(if fs {
-                        "🌀 Full Speed ACTIV (Oprește)"
-                    } else {
-                        "🌀 Activează Full Speed (100%)"
-                    })
-                    .strong(),
-                )
-                .fill(if fs {
+                let label = if fs {
+                    "🌀 Full Speed ACTIV (Oprește)"
+                } else if !on_ac {
+                    "🌀 Full Speed (Necesită AC)"
+                } else {
+                    "🌀 Activează Full Speed (100%)"
+                };
+                let btn = egui::Button::new(RichText::new(label).strong()).fill(if fs {
                     Color32::from_rgba_unmultiplied(244, 63, 94, 70)
                 } else {
                     Color32::from_rgb(26, 35, 52)
                 });
-                if ui.add(btn).clicked() {
+                if ui.add_enabled(on_ac || fs, btn).clicked() {
                     actions.push(FanUiAction::SetFullSpeed(!fs));
                 }
             });
@@ -86,7 +91,9 @@ pub fn render_fans_tab(
         ui.horizontal(|ui| {
             ui.label(RichText::new("Editor Vizual Curbă Ventilatoare (10 Trepte)").strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if hw.gamezone_state.power_mode == Some(PowerMode::Custom) {
+                if !on_ac {
+                    pill(ui, "Necesită Încărcător (AC)", ACCENT_WARN);
+                } else if hw.gamezone_state.power_mode == Some(PowerMode::Custom) {
                     pill(ui, "Custom Mode Activ", ACCENT_CUSTOM);
                 } else {
                     pill(
@@ -145,7 +152,8 @@ pub fn render_fans_tab(
         // Action Buttons + Presets
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add(
+                .add_enabled(
+                    on_ac,
                     egui::Button::new(RichText::new("✔ Aplică Curba în Custom Mode").strong())
                         .fill(Color32::from_rgba_unmultiplied(168, 85, 247, 70)),
                 )
@@ -154,7 +162,7 @@ pub fn render_fans_tab(
                 actions.push(FanUiAction::ApplyCurve(curve.clone()));
             }
 
-            if ui.button("↺ Reset la Default BIOS").clicked() {
+            if ui.add_enabled(on_ac, egui::Button::new("↺ Reset la Default BIOS")).clicked() {
                 actions.push(FanUiAction::ResetToBiosDefault);
             }
 

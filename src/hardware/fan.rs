@@ -163,16 +163,14 @@ impl FanCurve {
         }
     }
 
-    /// Encode the Lenovo WMI `Fan_Set_Table` 28-byte payload (LenovoLegionToolkit `FanTable.GetBytes()`):
+    /// Encode the Lenovo WMI `Fan_Set_Table` 64-byte payload (matches LenovoLegionToolkit `FanTable.GetBytes()`):
     /// - Byte 0: `FSTM` = 1 (enable custom table)
     /// - Byte 1: `FSID` = 0 (all fans / table selector)
     /// - Bytes 2..5: `FSTL` (u32 LE = 0)
     /// - Bytes 6..25: 10 x `u16 LE` fan speed values divided by 100 (e.g. 1400 RPM -> 14)
-    /// - Bytes 26..27: `MinSpeed` / trailing reserved u16 (0)
-    ///
-    /// Note: Exact scaling (RPM/100 vs gear index 0..10) is verified against live `Fan_Get_Table` in `--probe`.
+    /// - Bytes 26..63: zero-padded to 64 bytes as expected by Lenovo Gen 8 ACPI firmware
     pub fn to_wmi_bytes_rpm100(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(28);
+        let mut buf = Vec::with_capacity(64);
         buf.push(1u8); // FSTM
         buf.push(0u8); // FSID
         buf.extend_from_slice(&0u32.to_le_bytes()); // FSTL
@@ -180,15 +178,7 @@ impl FanCurve {
             let scaled = rpm / 100;
             buf.extend_from_slice(&scaled.to_le_bytes());
         }
-        buf.extend_from_slice(&0u16.to_le_bytes());
-        buf
-    }
-
-    /// Alternate 36-byte Lenovo Gen 8+ `FanTable` layout (LLT `FanTable` struct:
-    /// FSTM(1), FSID(1), FSTL(4), FSS0..FSS9(10 x u16 = 20), trailing padding(10)).
-    pub fn to_wmi_bytes_extended(&self) -> Vec<u8> {
-        let mut buf = self.to_wmi_bytes_rpm100();
-        buf.resize(36, 0);
+        buf.resize(64, 0);
         buf
     }
 }
@@ -256,7 +246,7 @@ mod tests {
         let curve = FanCurve::default();
         assert!(curve.validate().is_ok());
         let bytes = curve.to_wmi_bytes_rpm100();
-        assert_eq!(bytes.len(), 28);
+        assert_eq!(bytes.len(), 64);
         assert_eq!(bytes[0], 1); // FSTM
         assert_eq!(bytes[1], 0); // FSID
         // Step 0 = 1400 RPM => 14 (0x000E)

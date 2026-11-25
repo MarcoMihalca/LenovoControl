@@ -2,6 +2,7 @@ use egui::{RichText, Ui};
 
 use crate::hardware::energy_drv::{AlwaysOnUsbMode, BatteryChargeMode};
 use crate::hardware::gamezone::GpuWorkingMode;
+use crate::hardware::lighting::WhiteKeyboardBacklight;
 use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::FullHardwareSnapshot;
 use crate::ui::theme::{
@@ -16,11 +17,7 @@ pub enum HardwareUiAction {
     SetAlwaysOnUsb(AlwaysOnUsbMode),
     SetWinKeyLock(bool),
     SetTouchpadLock(bool),
-    SetLighting {
-        id: u8,
-        brightness: u8,
-        state: u8,
-    },
+    SetKeyboardBacklight(WhiteKeyboardBacklight),
     SetRefreshRate(u32),
     SetOverdrive(bool),
     RequestGpuMode(GpuWorkingMode),
@@ -232,60 +229,35 @@ pub fn render_hardware_tab(
 
     ui.add_space(10.0);
 
-    // 4. Lighting Zones (LENOVO_LIGHTING_METHOD)
-    card_frame().show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Iluminare Tastatură & Sistem (Lenovo Lighting)").strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                pill(
-                    ui,
-                    &format!("{} zone detectate", hw.lighting_zones.len()),
-                    ACCENT_QUIET,
-                );
+    // 4. White Keyboard Backlight (Off / Low / High)
+    if hw.keyboard_backlight.supported {
+        card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Iluminare Tastatură").strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let cur_lbl = hw
+                        .keyboard_backlight
+                        .state
+                        .map(WhiteKeyboardBacklight::label)
+                        .unwrap_or("—");
+                    pill(ui, cur_lbl, ACCENT_QUIET);
+                });
+            });
+            ui.add_space(6.0);
+
+            ui.horizontal_wrapped(|ui| {
+                let cur = hw.keyboard_backlight.state;
+                for state in [
+                    WhiteKeyboardBacklight::Off,
+                    WhiteKeyboardBacklight::Low,
+                    WhiteKeyboardBacklight::High,
+                ] {
+                    let selected = cur == Some(state);
+                    if ui.selectable_label(selected, state.label()).clicked() && !selected {
+                        actions.push(HardwareUiAction::SetKeyboardBacklight(state));
+                    }
+                }
             });
         });
-        ui.add_space(6.0);
-
-        if hw.lighting_zones.is_empty() {
-            ui.label(RichText::new("Nu s-au detectat zone de iluminare WMI.").color(TEXT_MUTED));
-        } else {
-            for zone in &hw.lighting_zones {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(&zone.name).strong());
-                    if zone.max_brightness > 0 {
-                        for lvl in 0..=zone.max_brightness {
-                            let label = match lvl {
-                                0 => "Oprit".to_string(),
-                                1 => "Nivel 1".to_string(),
-                                2 => "Nivel 2".to_string(),
-                                n => format!("Nivel {n}"),
-                            };
-                            let active = zone.current_brightness == lvl
-                                && (lvl == 0 || zone.current_state > 0);
-                            if ui.selectable_label(active, label).clicked() {
-                                let state = if lvl == 0 { 0 } else { 1 };
-                                actions.push(HardwareUiAction::SetLighting {
-                                    id: zone.id,
-                                    brightness: lvl,
-                                    state,
-                                });
-                            }
-                        }
-                    } else {
-                        let on = zone.current_state > 0;
-                        if ui
-                            .selectable_label(on, if on { "PORNIT" } else { "Oprit" })
-                            .clicked()
-                        {
-                            actions.push(HardwareUiAction::SetLighting {
-                                id: zone.id,
-                                brightness: 0,
-                                state: u8::from(!on),
-                            });
-                        }
-                    }
-                });
-            }
-        }
-    });
+    }
 }
