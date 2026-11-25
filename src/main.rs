@@ -10,7 +10,7 @@ use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    FindWindowW, MessageBoxW, SetForegroundWindow, ShowWindow, MB_ICONERROR, MB_OK, SW_RESTORE,
 };
 
 use loq_control::config::AppConfig;
@@ -54,10 +54,35 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     }
 }
 
+fn show_error_dialog(title: &str, msg: &str) {
+    if let Ok(cfg_path) = AppConfig::config_path() {
+        if let Some(dir) = cfg_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(dir.join("crash.log"), msg);
+        }
+    }
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let msg_w: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(msg_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let is_probe = args.iter().any(|a| a == "--probe");
     let start_minimized = args.iter().any(|a| a == "--minimized");
+
+    if !is_probe {
+        std::panic::set_hook(Box::new(|info| {
+            show_error_dialog("LOQControl — Eroare neașteptată", &info.to_string());
+        }));
+    }
 
     if is_probe {
         // Attach to parent PowerShell/cmd console in release builds so --probe prints output
@@ -143,5 +168,11 @@ fn main() -> eframe::Result<()> {
     );
 
     stop_after.store(true, Ordering::Relaxed);
+    if let Err(ref err) = res {
+        show_error_dialog(
+            "LOQControl — Eroare inițializare interfață",
+            &format!("Nu s-a putut porni interfața grafică eframe/OpenGL:\n\n{err}"),
+        );
+    }
     res
 }
