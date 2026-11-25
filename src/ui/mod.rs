@@ -11,12 +11,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{unbounded, Receiver};
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use egui::{
     Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Pos2, Rect, RichText, Sense, Stroke,
     Ui, Vec2, ViewportCommand,
 };
 use parking_lot::RwLock;
+use windows::Win32::Foundation::COLORREF;
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Gdi::CreateSolidBrush;
+use windows::Win32::UI::WindowsAndMessaging::{
+    SetClassLongPtrW, ShowWindow, GCLP_HBRBACKGROUND, SW_HIDE,
+};
 
 use crate::automation::ai_engine::{self, AiEngineHandle};
 use crate::automation::autostart::{self, AutostartMode};
@@ -28,13 +34,15 @@ use crate::hardware::specs::SystemSpecs;
 use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::{relaunch_as_admin, FullHardwareSnapshot, HardwareController};
 use crate::tray::{
-    cancel_cool_shutdown, spawn_tray_thread, start_cool_shutdown, TraySpawnConfig,
-    TrayUiNotification, COOL_SHUTDOWN_DURATION,
+    cancel_cool_shutdown, find_main_window_hwnd, is_window_shown_on_os, spawn_tray_thread,
+    start_cool_shutdown, CoolShutdownState, TraySpawnConfig, TrayUiNotification,
 };
 use crate::ui::automation_tab::{render_automation_tab, AutomationUiAction};
 use crate::ui::custom_limits::{render_custom_limits_tab, PowerLimitUiAction};
 use crate::ui::dashboard::{render_dashboard, DashboardAction};
-use crate::ui::fans::{render_fans_tab, FanUiAction};
+use crate::ui::fans::{
+    cool_shutdown_context_menu, render_fans_tab, CoolShutdownMenuChoice, FanUiAction,
+};
 use crate::ui::hardware_tab::{render_hardware_tab, HardwareUiAction};
 use crate::ui::icons::{draw_icon, paint_icon, IconKind};
 use crate::ui::theme::{
@@ -60,8 +68,13 @@ pub struct LoqApp {
     telemetry_interval_ms: Arc<AtomicU64>,
     event_rx: Receiver<HardwareEvent>,
     tray_rx: Receiver<TrayUiNotification>,
+    refresh_tx: Sender<FullHardwareSnapshot>,
+    refresh_rx: Receiver<FullHardwareSnapshot>,
+    refresh_in_flight: Arc<AtomicBool>,
+    dark_surface_applied: bool,
     shared_power_mode: Arc<RwLock<Option<PowerMode>>>,
-    cool_shutdown_deadline: Arc<RwLock<Option<Instant>>>,
+    cool_shutdown_state: Arc<RwLock<Option<CoolShutdownState>>>,
+    cool_shutdown_default_mins: Arc<AtomicU64>,
     ai_engine: AiEngineHandle,
     stop_flag: Arc<AtomicBool>,
     config: AppConfig,
@@ -109,7 +122,9 @@ impl LoqApp {
         }
 
         let shared_power_mode = Arc::new(RwLock::new(snap.gamezone_state.power_mode));
-        let cool_shutdown_deadline = Arc::new(RwLock::new(None));
+        let cool_shutdown_state = Arc::new(RwLock::new(None));
+        let cool_shutdown_default_mins =
+            Arc::new(AtomicU64::new(config.ui.cool_shutdown_minutes_clamped()));
         let ai_engine = ai_engine::spawn_ai_engine(
             Arc::clone(&hw),
             Arc::clone(&shared_power_mode),
@@ -120,13 +135,16 @@ impl LoqApp {
         );
         let window_visible = Arc::new(AtomicBool::new(!start_minimized));
         let (tray_tx, tray_rx) = unbounded();
+        let (refresh_tx, refresh_rx) = unbounded();
+        let refresh_in_flight = Arc::new(AtomicBool::new(false));
 
         let _tray_thread = spawn_tray_thread(TraySpawnConfig {
             ctx: cc.egui_ctx.clone(),
             hw: Arc::clone(&hw),
             telemetry: Arc::clone(&telemetry),
             current_mode: Arc::clone(&shared_power_mode),
-            cool_shutdown_deadline: Arc::clone(&cool_shutdown_deadline),
+            cool_shutdown_state: Arc::clone(&cool_shutdown_state),
+            cool_shutdown_default_mins: Arc::clone(&cool_shutdown_default_mins),
             supported_rates: snap.display.supported_rates.clone(),
             window_visible: Arc::clone(&window_visible),
             stop_flag: Arc::clone(&stop_flag),
@@ -145,11 +163,10 @@ impl LoqApp {
         let diagnostic_text = hw.build_probe_report();
 
         if start_minimized {
-            cc.egui_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             telemetry_interval_ms.store(config.ui.tray_telemetry_interval_ms, Ordering::Relaxed);
         }
 
-        Self {
+        let mut app = Self {
             tab: Tab::Dashboard,
             hw,
             snap,
@@ -157,8 +174,13 @@ impl LoqApp {
             telemetry_interval_ms,
             event_rx,
             tray_rx,
+            refresh_tx,
+            refresh_rx,
+            refresh_in_flight,
+            dark_surface_applied: false,
             shared_power_mode,
-            cool_shutdown_deadline,
+            cool_shutdown_state,
+            cool_shutdown_default_mins,
             ai_engine,
             stop_flag,
             config,
@@ -176,7 +198,42 @@ impl LoqApp {
             show_specs_modal: false,
             system_specs: None,
             status_toast: None,
+        };
+        app.ensure_dark_win32_surface();
+        app
+    }
+
+    fn set_cool_shutdown_minutes(&mut self, minutes: u64) {
+        let mins = minutes.clamp(1, 60);
+        self.config.ui.cool_shutdown_minutes = mins;
+        self.cool_shutdown_default_mins.store(mins, Ordering::Relaxed);
+        let _ = self.config.save();
+        self.notify(format!("Interval Cool Shutdown setat la {mins} min."), false);
+    }
+
+    fn trigger_cool_shutdown_for(&mut self, minutes: u64) {
+        let mins = minutes.clamp(1, 60);
+        self.config.ui.cool_shutdown_minutes = mins;
+        self.cool_shutdown_default_mins.store(mins, Ordering::Relaxed);
+        let _ = self.config.save();
+        let (msg, is_err) = start_cool_shutdown(
+            &self.hw,
+            &self.shared_power_mode,
+            &self.cool_shutdown_state,
+            mins,
+        );
+        if !is_err {
+            self.snap.gamezone_state.fan_full_speed = true;
+            self.snap.gamezone_state.power_mode = Some(PowerMode::Custom);
+            self.viewed_fan_mode = PowerMode::Custom;
         }
+        self.notify(msg, is_err);
+    }
+
+    fn stop_cool_shutdown(&mut self) {
+        let msg = cancel_cool_shutdown(&self.hw, &self.cool_shutdown_state);
+        self.snap.gamezone_state.fan_full_speed = false;
+        self.notify(msg, false);
     }
 
     fn notify(&mut self, msg: impl Into<String>, is_err: bool) {
@@ -189,9 +246,9 @@ impl LoqApp {
         self.status_toast = Some((m, is_err, Instant::now()));
     }
 
-    fn refresh_hardware(&mut self) {
+    fn apply_hardware_snapshot(&mut self, snap: FullHardwareSnapshot) {
         let prev_mode = self.snap.gamezone_state.power_mode;
-        self.snap = self.hw.refresh_all();
+        self.snap = snap;
         *self.shared_power_mode.write() = self.snap.gamezone_state.power_mode;
         self.ai_engine.notify_state_changed();
         if let Some(m) = self.snap.gamezone_state.power_mode {
@@ -207,22 +264,80 @@ impl LoqApp {
         }
     }
 
-    fn set_visible(&mut self, ctx: &egui::Context, visible: bool) {
-        self.window_visible.store(visible, Ordering::Relaxed);
-        ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
-        if visible {
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
-            self.telemetry_interval_ms
-                .store(self.config.ui.telemetry_interval_ms, Ordering::Relaxed);
-            self.refresh_hardware();
-        } else {
-            self.telemetry_interval_ms
-                .store(self.config.ui.tray_telemetry_interval_ms, Ordering::Relaxed);
+    fn refresh_hardware(&mut self) {
+        let snap = self.hw.refresh_all();
+        self.apply_hardware_snapshot(snap);
+    }
+
+    /// Triggers a non-blocking hardware refresh on a short background thread so reopening the
+    /// window from System Tray paints the dark frame immediately (<2ms) without freezing/flickering.
+    fn request_async_refresh(&self, ctx: &egui::Context) {
+        if self.refresh_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let hw = Arc::clone(&self.hw);
+        let tx = self.refresh_tx.clone();
+        let flag = Arc::clone(&self.refresh_in_flight);
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("loq-hw-refresh".into())
+            .spawn(move || {
+                let snap = hw.refresh_all();
+                let _ = tx.send(snap);
+                flag.store(false, Ordering::Release);
+                ctx.request_repaint();
+            });
+    }
+
+    fn hide_to_tray(&mut self) {
+        self.window_visible.store(false, Ordering::SeqCst);
+        self.telemetry_interval_ms
+            .store(self.config.ui.tray_telemetry_interval_ms, Ordering::Relaxed);
+        // Hide directly on the owning GUI thread via Win32 SW_HIDE (never queues stale
+        // ViewportCommand::Visible(false) that could fire on the next reopen and cause flicker).
+        if let Some(hwnd) = find_main_window_hwnd() {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
         }
     }
 
-    fn process_background_events(&mut self) {
+    /// Configures Windows 11 dark titlebar (DWM) + `#0B0F17` class background brush once so
+    /// showing/restoring the Win32 HWND never flashes a white background before OpenGL swaps.
+    fn ensure_dark_win32_surface(&mut self) {
+        if self.dark_surface_applied {
+            return;
+        }
+        let Some(hwnd) = find_main_window_hwnd() else {
+            return;
+        };
+        unsafe {
+            let dark_val: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_val as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+            // COLORREF is 0x00BBGGRR for BG_CANVAS (#0B0F17 -> R=0x0B, G=0x0F, B=0x17)
+            let dark_brush = CreateSolidBrush(COLORREF(0x0017_0F0B));
+            if !dark_brush.is_invalid() {
+                let _ = SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, dark_brush.0 as isize);
+            }
+        }
+        self.dark_surface_applied = true;
+    }
+
+    fn process_background_events(&mut self, ctx: &egui::Context) {
+        // 0. Completed async hardware refreshes
+        let mut latest_snap = None;
+        while let Ok(snap) = self.refresh_rx.try_recv() {
+            latest_snap = Some(snap);
+        }
+        if let Some(snap) = latest_snap {
+            self.apply_hardware_snapshot(snap);
+        }
+
         // 1. Hardware events (Fn+Q & AC/DC transition)
         while let Ok(evt) = self.event_rx.try_recv() {
             match evt {
@@ -241,7 +356,7 @@ impl LoqApp {
                         &self.hw,
                         on_ac,
                     ) {
-                        self.refresh_hardware();
+                        self.request_async_refresh(ctx);
                         if summary.errors.is_empty() {
                             self.notify(
                                 format!(
@@ -269,13 +384,13 @@ impl LoqApp {
         // 2. Notifications from the dedicated System Tray thread
         while let Ok(notif) = self.tray_rx.try_recv() {
             match notif {
-                TrayUiNotification::RefreshHardware => self.refresh_hardware(),
+                TrayUiNotification::RefreshHardware => self.request_async_refresh(ctx),
                 TrayUiNotification::Toast { message, is_err } => self.notify(message, is_err),
                 TrayUiNotification::VisibilityChanged(visible) => {
                     if visible {
                         self.telemetry_interval_ms
                             .store(self.config.ui.telemetry_interval_ms, Ordering::Relaxed);
-                        self.refresh_hardware();
+                        self.request_async_refresh(ctx);
                     } else {
                         self.telemetry_interval_ms
                             .store(self.config.ui.tray_telemetry_interval_ms, Ordering::Relaxed);
@@ -385,21 +500,35 @@ fn sidebar_action_row(ui: &mut Ui, icon: IconKind, label: &str) -> egui::Respons
 }
 
 impl eframe::App for LoqApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        BG_CANVAS.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ensure_dark_win32_surface();
+
         // Intercept window close button (X) to minimize to tray
         if ctx.input(|i| i.viewport().close_requested())
             && !self.allow_close
             && self.config.ui.close_to_tray
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.set_visible(ctx, false);
+            self.hide_to_tray();
         }
 
-        self.process_background_events();
+        self.process_background_events(ctx);
 
-        // Low-overhead polling when hidden in tray (tray thread handles clicks/Quit/tooltips)
-        if !self.window_visible.load(Ordering::Relaxed) {
-            return;
+        // Auto-heal visibility flag if OS restored the window (e.g. single-instance relaunch / Alt+Tab)
+        if !self.window_visible.load(Ordering::SeqCst) {
+            let os_shown = find_main_window_hwnd().is_some_and(is_window_shown_on_os);
+            if os_shown {
+                self.window_visible.store(true, Ordering::SeqCst);
+                self.telemetry_interval_ms
+                    .store(self.config.ui.telemetry_interval_ms, Ordering::Relaxed);
+                self.request_async_refresh(ctx);
+            } else {
+                return;
+            }
         }
 
         ctx.request_repaint_after(Duration::from_millis(500));
@@ -565,13 +694,14 @@ impl eframe::App for LoqApp {
                 }
 
                 let cool_remaining = self
-                    .cool_shutdown_deadline
+                    .cool_shutdown_state
                     .read()
-                    .map(|dl| dl.saturating_duration_since(Instant::now()));
+                    .map(|st| st.deadline.saturating_duration_since(Instant::now()));
+                let cool_mins = self.config.ui.cool_shutdown_minutes_clamped();
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     if sidebar_action_row(ui, IconKind::MinimizeTray, "Ascunde în Tray").clicked() {
-                        self.set_visible(ctx, false);
+                        self.hide_to_tray();
                     }
                     ui.add_space(2.0);
                     if sidebar_action_row(ui, IconKind::Refresh, "Reîmprospătează").clicked() {
@@ -583,28 +713,35 @@ impl eframe::App for LoqApp {
                         let s = rem.as_secs();
                         format!("Anulează ({:02}:{:02})", s / 60, s % 60)
                     } else {
-                        "Cool Shutdown (3m)".into()
+                        format!("Cool Shutdown ({cool_mins}m)")
                     };
-                    if sidebar_action_row(ui, IconKind::Snowflake, &cool_label)
-                        .on_hover_text("Pornește Full Speed și oprește Windows automat după 3 minute")
-                        .clicked()
-                    {
+                    let cool_resp = sidebar_action_row(ui, IconKind::Snowflake, &cool_label)
+                        .on_hover_text(format!(
+                            "Pornește Full Speed și oprește Windows automat după {cool_mins} min.\nClick-dreapta pentru a alege alt interval."
+                        ));
+                    if cool_resp.clicked() {
                         if cool_remaining.is_some() {
-                            let msg = cancel_cool_shutdown(&self.hw, &self.cool_shutdown_deadline);
-                            self.snap.gamezone_state.fan_full_speed = false;
-                            self.notify(msg, false);
+                            self.stop_cool_shutdown();
                         } else {
-                            let (msg, is_err) = start_cool_shutdown(
-                                &self.hw,
-                                &self.shared_power_mode,
-                                &self.cool_shutdown_deadline,
-                            );
-                            if !is_err {
-                                self.snap.gamezone_state.fan_full_speed = true;
-                                self.snap.gamezone_state.power_mode = Some(PowerMode::Custom);
-                                self.viewed_fan_mode = PowerMode::Custom;
+                            self.trigger_cool_shutdown_for(cool_mins);
+                        }
+                    }
+                    let mut sidebar_menu_choice = None;
+                    cool_resp.context_menu(|ui| {
+                        sidebar_menu_choice =
+                            cool_shutdown_context_menu(ui, cool_mins, cool_remaining.is_some());
+                    });
+                    if let Some(choice) = sidebar_menu_choice {
+                        match choice {
+                            CoolShutdownMenuChoice::SelectMinutes(m) => {
+                                self.set_cool_shutdown_minutes(m);
                             }
-                            self.notify(msg, is_err);
+                            CoolShutdownMenuChoice::StartNow(m) => {
+                                self.trigger_cool_shutdown_for(m);
+                            }
+                            CoolShutdownMenuChoice::Cancel => {
+                                self.stop_cool_shutdown();
+                            }
                         }
                     }
                     ui.add_space(6.0);
@@ -665,13 +802,12 @@ impl eframe::App for LoqApp {
                 }
 
                 // Active Cool Shutdown countdown banner with instant Cancel button
-                let active_cool = self
-                    .cool_shutdown_deadline
-                    .read()
-                    .map(|dl| dl.saturating_duration_since(Instant::now()));
-                if let Some(rem) = active_cool {
+                let active_cool = *self.cool_shutdown_state.read();
+                if let Some(st) = active_cool {
+                    let rem = st.deadline.saturating_duration_since(Instant::now());
                     let secs = rem.as_secs();
-                    let frac = (secs as f32 / COOL_SHUTDOWN_DURATION.as_secs() as f32).clamp(0.0, 1.0);
+                    let total_secs = st.total.as_secs().max(1);
+                    let frac = (secs as f32 / total_secs as f32).clamp(0.0, 1.0);
                     Frame::new()
                         .fill(Color32::from_rgba_unmultiplied(244, 63, 94, 24))
                         .stroke(Stroke::new(
@@ -706,12 +842,7 @@ impl eframe::App for LoqApp {
                                         )
                                         .clicked()
                                         {
-                                            let msg = cancel_cool_shutdown(
-                                                &self.hw,
-                                                &self.cool_shutdown_deadline,
-                                            );
-                                            self.snap.gamezone_state.fan_full_speed = false;
-                                            self.notify(msg, false);
+                                            self.stop_cool_shutdown();
                                         }
                                     },
                                 );
@@ -917,7 +1048,7 @@ impl eframe::App for LoqApp {
 
                         Tab::Fans => {
                             let mut actions = Vec::new();
-                            let cool_active = self.cool_shutdown_deadline.read().is_some();
+                            let cool_active = self.cool_shutdown_state.read().is_some();
                             render_fans_tab(
                                 ui,
                                 &self.snap,
@@ -932,27 +1063,18 @@ impl eframe::App for LoqApp {
                             for act in actions {
                                 match act {
                                     FanUiAction::ToggleCoolShutdown => {
-                                        if self.cool_shutdown_deadline.read().is_some() {
-                                            let msg = cancel_cool_shutdown(
-                                                &self.hw,
-                                                &self.cool_shutdown_deadline,
-                                            );
-                                            self.snap.gamezone_state.fan_full_speed = false;
-                                            self.notify(msg, false);
+                                        if self.cool_shutdown_state.read().is_some() {
+                                            self.stop_cool_shutdown();
                                         } else {
-                                            let (msg, is_err) = start_cool_shutdown(
-                                                &self.hw,
-                                                &self.shared_power_mode,
-                                                &self.cool_shutdown_deadline,
-                                            );
-                                            if !is_err {
-                                                self.snap.gamezone_state.fan_full_speed = true;
-                                                self.snap.gamezone_state.power_mode =
-                                                    Some(PowerMode::Custom);
-                                                self.viewed_fan_mode = PowerMode::Custom;
-                                            }
-                                            self.notify(msg, is_err);
+                                            let mins = self.config.ui.cool_shutdown_minutes_clamped();
+                                            self.trigger_cool_shutdown_for(mins);
                                         }
+                                    }
+                                    FanUiAction::SetCoolShutdownMinutes(m) => {
+                                        self.set_cool_shutdown_minutes(m);
+                                    }
+                                    FanUiAction::StartCoolShutdownMinutes(m) => {
+                                        self.trigger_cool_shutdown_for(m);
                                     }
                                     FanUiAction::SetFullSpeed(v) => {
                                         match self.hw.set_fan_full_speed(v) {

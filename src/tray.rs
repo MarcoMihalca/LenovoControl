@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,9 +8,11 @@ use muda::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use parking_lot::RwLock;
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, FindWindowW, PeekMessageW, SetForegroundWindow, ShowWindow,
-    TranslateMessage, MSG, PM_REMOVE, SW_HIDE, SW_RESTORE, SW_SHOW,
+    BringWindowToTop, DispatchMessageW, FindWindowW, IsIconic, IsWindowVisible, PeekMessageW,
+    SetForegroundWindow, ShowWindowAsync, TranslateMessage, MSG, PM_REMOVE, SW_HIDE, SW_RESTORE,
+    SW_SHOW,
 };
 
 use crate::hardware::energy_drv::BatteryChargeMode;
@@ -20,7 +22,13 @@ use crate::hardware::{trigger_windows_shutdown, HardwareController};
 use crate::ui::dashboard::preferred_low_refresh_rate;
 
 pub const MAIN_WINDOW_TITLE: &str = "LOQControl — Lenovo LOQ 15APH8";
-pub const COOL_SHUTDOWN_DURATION: Duration = Duration::from_secs(180);
+pub const COOL_SHUTDOWN_PRESET_MINS: [u64; 6] = [1, 2, 3, 5, 10, 15];
+
+#[derive(Debug, Clone, Copy)]
+pub struct CoolShutdownState {
+    pub deadline: Instant,
+    pub total: Duration,
+}
 
 /// Legacy Win32 `NOTIFYICONDATAW.szTip` safe length (63 UTF-16 code units before NUL)
 /// enforced by `tray-icon` on Windows so tooltips are never truncated mid-line.
@@ -38,7 +46,8 @@ pub struct TraySpawnConfig {
     pub hw: Arc<HardwareController>,
     pub telemetry: Arc<RwLock<TelemetryStore>>,
     pub current_mode: Arc<RwLock<Option<PowerMode>>>,
-    pub cool_shutdown_deadline: Arc<RwLock<Option<Instant>>>,
+    pub cool_shutdown_state: Arc<RwLock<Option<CoolShutdownState>>>,
+    pub cool_shutdown_default_mins: Arc<AtomicU64>,
     pub supported_rates: Vec<u32>,
     pub window_visible: Arc<AtomicBool>,
     pub stop_flag: Arc<AtomicBool>,
@@ -46,29 +55,36 @@ pub struct TraySpawnConfig {
     pub ai_wake: Sender<()>,
 }
 
-/// Starts Cool Shutdown: enables Fan Full Speed (best-effort) and sets a 3-minute shutdown timer.
+/// Starts (or reschedules) Cool Shutdown: enables Fan Full Speed (best-effort) and sets a
+/// Windows shutdown timer for `minutes` (clamped to `1..=60`).
 pub fn start_cool_shutdown(
     hw: &HardwareController,
     current_mode: &RwLock<Option<PowerMode>>,
-    deadline_lock: &RwLock<Option<Instant>>,
+    state_lock: &RwLock<Option<CoolShutdownState>>,
+    minutes: u64,
 ) -> (String, bool) {
+    let mins = minutes.clamp(1, 60);
+    let total = Duration::from_secs(mins * 60);
     let fan_res = hw.set_fan_full_speed(true);
     if matches!(fan_res, Ok(true)) {
         *current_mode.write() = Some(PowerMode::Custom);
     }
-    *deadline_lock.write() = Some(Instant::now() + COOL_SHUTDOWN_DURATION);
+    *state_lock.write() = Some(CoolShutdownState {
+        deadline: Instant::now() + total,
+        total,
+    });
 
     match fan_res {
         Ok(true) => (
-            "Cool Shutdown pornit: Full Speed activ, oprire Windows în 3:00.".into(),
+            format!("Cool Shutdown pornit: Full Speed activ, oprire Windows în {mins:02}:00."),
             false,
         ),
         Ok(false) => (
-            "Cool Shutdown pornit (3:00), dar BIOS nu a confirmat Full Speed.".into(),
+            format!("Cool Shutdown pornit ({mins:02}:00), dar BIOS nu a confirmat Full Speed."),
             true,
         ),
         Err(e) => (
-            format!("Cool Shutdown pornit (3:00); Full Speed indisponibil: {e}"),
+            format!("Cool Shutdown pornit ({mins:02}:00); Full Speed indisponibil: {e}"),
             true,
         ),
     }
@@ -77,9 +93,9 @@ pub fn start_cool_shutdown(
 /// Cancels an active Cool Shutdown countdown and turns Fan Full Speed back off.
 pub fn cancel_cool_shutdown(
     hw: &HardwareController,
-    deadline_lock: &RwLock<Option<Instant>>,
+    state_lock: &RwLock<Option<CoolShutdownState>>,
 ) -> String {
-    *deadline_lock.write() = None;
+    *state_lock.write() = None;
     let _ = hw.set_fan_full_speed(false);
     "Cool Shutdown anulat — ventilatoarele au revenit la normal.".into()
 }
@@ -155,7 +171,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
             let low_hz = preferred_low_refresh_rate(&cfg.supported_rates);
 
             let menu = Menu::new();
-            let item_show = MenuItem::new("Deschide / Ascunde LOQControl", true, None);
+            let item_show = MenuItem::new("Deschide LOQControl", true, None);
             let item_quiet = MenuItem::new("Power Mode: Quiet (Albastru)", true, None);
             let item_balanced = MenuItem::new("Power Mode: Balanced (Alb)", true, None);
             let item_perf = MenuItem::new("Power Mode: Performance (Roșu, AC)", true, None);
@@ -164,8 +180,12 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
             let item_conservation = MenuItem::new("Comută Battery Conservation", true, None);
             let item_hz_low = MenuItem::new(format!("Refresh Rate: {low_hz} Hz"), true, None);
             let item_hz_max = MenuItem::new(format!("Refresh Rate: {max_hz} Hz"), true, None);
-            let item_cool_shutdown =
-                MenuItem::new("Cool Shutdown (Full Speed + Oprire 3 min)", true, None);
+            let init_cool_mins = cfg.cool_shutdown_default_mins.load(Ordering::Relaxed).clamp(1, 60);
+            let item_cool_shutdown = MenuItem::new(
+                format!("Cool Shutdown (Full Speed + Oprire {init_cool_mins} min)"),
+                true,
+                None,
+            );
             let item_quit = MenuItem::new("Ieșire LOQControl", true, None);
 
             let ids = TrayMenuIds {
@@ -229,9 +249,11 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
 
             let mut last_mode = initial_mode;
             let mut last_tooltip_refresh = Instant::now() - Duration::from_secs(10);
+            let mut last_toggle_click = Instant::now() - Duration::from_secs(5);
             let mut full_speed_cached = false;
             let mut conservation_cached = false;
             let mut cool_label_active = false;
+            let mut last_cool_mins = init_cool_mins;
 
             while !cfg.stop_flag.load(Ordering::Relaxed) {
                 // Pump Win32 messages for the tray icon & popup menu
@@ -245,16 +267,16 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
 
                 // Monitor Cool Shutdown countdown even while the main window is hidden
                 let cool_remaining = {
-                    let deadline = *cfg.cool_shutdown_deadline.read();
-                    match deadline {
-                        Some(dl) => {
+                    let state = *cfg.cool_shutdown_state.read();
+                    match state {
+                        Some(st) => {
                             let now = Instant::now();
-                            if now >= dl {
-                                *cfg.cool_shutdown_deadline.write() = None;
+                            if now >= st.deadline {
+                                *cfg.cool_shutdown_state.write() = None;
                                 trigger_windows_shutdown();
                                 None
                             } else {
-                                Some(dl.saturating_duration_since(now))
+                                Some(st.deadline.saturating_duration_since(now))
                             }
                         }
                         None => None,
@@ -262,16 +284,20 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                 };
 
                 let is_cool_active = cool_remaining.is_some();
-                if is_cool_active != cool_label_active {
+                let current_cool_mins =
+                    cfg.cool_shutdown_default_mins.load(Ordering::Relaxed).clamp(1, 60);
+                if is_cool_active != cool_label_active || current_cool_mins != last_cool_mins {
                     cool_label_active = is_cool_active;
+                    last_cool_mins = current_cool_mins;
                     item_cool_shutdown.set_text(if is_cool_active {
-                        "Anulează Cool Shutdown"
+                        "Anulează Cool Shutdown".to_string()
                     } else {
-                        "Cool Shutdown (Full Speed + Oprire 3 min)"
+                        format!("Cool Shutdown (Full Speed + Oprire {current_cool_mins} min)")
                     });
                 }
 
-                // Handle tray icon left-click (show/hide window immediately)
+                // Handle tray icon left-click (debounced so rapid double-clicks never flicker open->hide)
+                let mut left_clicked = false;
                 while let Ok(evt) = TrayIconEvent::receiver().try_recv() {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
@@ -279,8 +305,12 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                         ..
                     } = evt
                     {
-                        toggle_main_window(&cfg);
+                        left_clicked = true;
                     }
+                }
+                if left_clicked && last_toggle_click.elapsed() >= Duration::from_millis(250) {
+                    last_toggle_click = Instant::now();
+                    toggle_main_window(&cfg);
                 }
 
                 // Handle tray menu selections immediately (works even while window is hidden!)
@@ -294,7 +324,8 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                         std::thread::sleep(Duration::from_millis(80));
                         std::process::exit(0);
                     } else if id == ids.show {
-                        toggle_main_window(&cfg);
+                        last_toggle_click = Instant::now();
+                        show_main_window(&cfg);
                     } else if id == ids.quiet {
                         apply_tray_power_mode(&cfg, PowerMode::Quiet);
                     } else if id == ids.balanced {
@@ -352,15 +383,20 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                             Err(e) => notify_ui(&cfg, &format!("Refresh Rate: {e}"), true),
                         }
                     } else if id == ids.cool_shutdown {
-                        if cfg.cool_shutdown_deadline.read().is_some() {
-                            let msg = cancel_cool_shutdown(&cfg.hw, &cfg.cool_shutdown_deadline);
+                        if cfg.cool_shutdown_state.read().is_some() {
+                            let msg = cancel_cool_shutdown(&cfg.hw, &cfg.cool_shutdown_state);
                             full_speed_cached = false;
                             notify_ui(&cfg, &msg, false);
                         } else {
+                            let mins = cfg
+                                .cool_shutdown_default_mins
+                                .load(Ordering::Relaxed)
+                                .clamp(1, 60);
                             let (msg, is_err) = start_cool_shutdown(
                                 &cfg.hw,
                                 &cfg.current_mode,
-                                &cfg.cool_shutdown_deadline,
+                                &cfg.cool_shutdown_state,
+                                mins,
                             );
                             full_speed_cached = !is_err;
                             notify_ui(&cfg, &msg, is_err);
@@ -409,35 +445,64 @@ struct TrayMenuIds {
     quit: MenuId,
 }
 
-fn toggle_main_window(cfg: &TraySpawnConfig) {
-    let currently_visible = cfg.window_visible.load(Ordering::Relaxed);
-    let next = !currently_visible;
-    cfg.window_visible.store(next, Ordering::Relaxed);
-
-    // Direct Win32 ShowWindow guarantees immediate wake even when eframe isn't repainting!
+pub fn find_main_window_hwnd() -> Option<HWND> {
     let title_w: Vec<u16> = MAIN_WINDOW_TITLE
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr())) {
-            if next {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
-            } else {
-                let _ = ShowWindow(hwnd, SW_HIDE);
+    unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr())).ok() }
+}
+
+/// Returns `true` when the real Win32 window is currently visible and not minimized to the taskbar.
+pub fn is_window_shown_on_os(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}
+
+/// Explicitly shows, restores, and focuses the LOQControl window.
+/// Uses `ShowWindowAsync` (never cross-thread blocking `ShowWindow` and never queues stale
+/// `ViewportCommand::Visible` into egui while hidden, which previously caused white flicker + re-hide).
+fn show_main_window(cfg: &TraySpawnConfig) {
+    cfg.window_visible.store(true, Ordering::SeqCst);
+    let _ = cfg.ui_tx.send(TrayUiNotification::VisibilityChanged(true));
+
+    if let Some(hwnd) = find_main_window_hwnd() {
+        unsafe {
+            let _ = ShowWindowAsync(hwnd, SW_SHOW);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
             }
+            // Give the owning GUI thread's message loop a brief beat to process SW_SHOW
+            // before activating foreground focus, avoiding cross-thread ShowWindow deadlocks.
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
         }
     }
-
-    cfg.ctx.send_viewport_cmd(ViewportCommand::Visible(next));
-    if next {
-        cfg.ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-        cfg.ctx.send_viewport_cmd(ViewportCommand::Focus);
-    }
-    let _ = cfg.ui_tx.send(TrayUiNotification::VisibilityChanged(next));
     cfg.ctx.request_repaint();
+}
+
+fn hide_main_window(cfg: &TraySpawnConfig) {
+    cfg.window_visible.store(false, Ordering::SeqCst);
+    let _ = cfg.ui_tx.send(TrayUiNotification::VisibilityChanged(false));
+
+    if let Some(hwnd) = find_main_window_hwnd() {
+        unsafe {
+            let _ = ShowWindowAsync(hwnd, SW_HIDE);
+        }
+    }
+}
+
+fn toggle_main_window(cfg: &TraySpawnConfig) {
+    // Query authoritative OS window state instead of relying solely on a cached boolean
+    let shown = find_main_window_hwnd()
+        .map(is_window_shown_on_os)
+        .unwrap_or_else(|| cfg.window_visible.load(Ordering::SeqCst));
+
+    if shown {
+        hide_main_window(cfg);
+    } else {
+        show_main_window(cfg);
+    }
 }
 
 fn apply_tray_power_mode(cfg: &TraySpawnConfig, mode: PowerMode) {

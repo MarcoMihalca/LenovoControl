@@ -7,6 +7,7 @@ use crate::hardware::fan::FanCurve;
 use crate::hardware::gamezone::PowerMode;
 use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::FullHardwareSnapshot;
+use crate::tray::COOL_SHUTDOWN_PRESET_MINS;
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
     card_frame, icon_button, mode_color, page_header, segmented_button, status_badge,
@@ -15,11 +16,115 @@ use crate::ui::theme::{
     TEXT_PRIMARY,
 };
 
+#[derive(Debug, Clone, Copy)]
+pub enum CoolShutdownMenuChoice {
+    SelectMinutes(u64),
+    StartNow(u64),
+    Cancel,
+}
+
+/// Reusable right-click interval picker for Cool Shutdown buttons (Sidebar & Fans tab).
+pub fn cool_shutdown_context_menu(
+    ui: &mut Ui,
+    selected_mins: u64,
+    active: bool,
+) -> Option<CoolShutdownMenuChoice> {
+    let mut choice = None;
+    ui.set_min_width(196.0);
+    ui.horizontal(|ui| {
+        draw_icon(ui, IconKind::Snowflake, 13.0, ACCENT_QUIET);
+        ui.label(
+            RichText::new("Interval Cool Shutdown")
+                .size(12.0)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+    });
+    ui.separator();
+
+    for mins in COOL_SHUTDOWN_PRESET_MINS {
+        let is_selected = mins == selected_mins;
+        let label = if mins == 1 {
+            if is_selected {
+                "1 minut  (selectat)".to_string()
+            } else {
+                "1 minut".to_string()
+            }
+        } else if is_selected {
+            format!("{mins} minute  (selectat)")
+        } else {
+            format!("{mins} minute")
+        };
+        let text = if is_selected {
+            RichText::new(label).strong().color(ACCENT_QUIET)
+        } else {
+            RichText::new(label).color(TEXT_PRIMARY)
+        };
+        if ui.button(text).clicked() {
+            choice = Some(CoolShutdownMenuChoice::SelectMinutes(mins));
+            ui.close_menu();
+        }
+    }
+
+    ui.separator();
+    let custom_id = ui.id().with("cool_shutdown_custom_min");
+    let mut custom_val: u64 = ui.data(|d| d.get_temp(custom_id).unwrap_or(selected_mins));
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Altul:").size(11.5).color(TEXT_MUTED));
+        ui.add(
+            egui::DragValue::new(&mut custom_val)
+                .range(1..=60)
+                .speed(0.2)
+                .suffix(" min"),
+        );
+        if ui.small_button("Setează").clicked() {
+            choice = Some(CoolShutdownMenuChoice::SelectMinutes(custom_val.clamp(1, 60)));
+            ui.close_menu();
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(custom_id, custom_val));
+
+    ui.separator();
+    if active {
+        if ui
+            .button(
+                RichText::new(format!("Reprogramează ({selected_mins} min)"))
+                    .color(ACCENT_QUIET),
+            )
+            .clicked()
+        {
+            choice = Some(CoolShutdownMenuChoice::StartNow(selected_mins));
+            ui.close_menu();
+        }
+        if ui
+            .button(RichText::new("Anulează oprirea").color(ACCENT_PERFORMANCE))
+            .clicked()
+        {
+            choice = Some(CoolShutdownMenuChoice::Cancel);
+            ui.close_menu();
+        }
+    } else if ui
+        .button(
+            RichText::new(format!("Pornește acum ({selected_mins} min)"))
+                .strong()
+                .color(ACCENT_QUIET),
+        )
+        .clicked()
+    {
+        choice = Some(CoolShutdownMenuChoice::StartNow(selected_mins));
+        ui.close_menu();
+    }
+
+    choice
+}
+
 #[derive(Debug, Clone)]
 pub enum FanUiAction {
     SetFullSpeed(bool),
     SetFanCoolingBoost(bool),
     ToggleCoolShutdown,
+    SetCoolShutdownMinutes(u64),
+    StartCoolShutdownMinutes(u64),
     ApplyCurve(FanCurve),
     SavePreset { name: String, rpm: [u16; 10] },
     ResetToBiosDefault,
@@ -145,14 +250,16 @@ pub fn render_fans_tab(
                 }
 
                 ui.add_space(10.0);
-                if icon_button(
+                let cool_mins = config.ui.cool_shutdown_minutes_clamped();
+                let cool_btn_label = if cool_shutdown_active {
+                    "Anulează Cool Shutdown".to_string()
+                } else {
+                    format!("Cool Shutdown ({cool_mins}m)")
+                };
+                let cool_btn = icon_button(
                     ui,
                     IconKind::Snowflake,
-                    if cool_shutdown_active {
-                        "Anulează Cool Shutdown"
-                    } else {
-                        "Cool Shutdown (3m)"
-                    },
+                    &cool_btn_label,
                     Some(if cool_shutdown_active {
                         ACCENT_PERFORMANCE
                     } else {
@@ -160,13 +267,29 @@ pub fn render_fans_tab(
                     }),
                     true,
                 )
-                .on_hover_text(
-                    "Pornește ventilatoarele la turație maximă și oprește Windows automat după 3 minute",
-                )
-                .clicked()
-                {
+                .on_hover_text(format!(
+                    "Pornește ventilatoarele la turație maximă și oprește Windows automat după {cool_mins} min.\nClick-dreapta pentru a selecta alt interval."
+                ));
+                if cool_btn.clicked() {
                     actions.push(FanUiAction::ToggleCoolShutdown);
                 }
+                cool_btn.context_menu(|ui| {
+                    if let Some(choice) =
+                        cool_shutdown_context_menu(ui, cool_mins, cool_shutdown_active)
+                    {
+                        match choice {
+                            CoolShutdownMenuChoice::SelectMinutes(m) => {
+                                actions.push(FanUiAction::SetCoolShutdownMinutes(m));
+                            }
+                            CoolShutdownMenuChoice::StartNow(m) => {
+                                actions.push(FanUiAction::StartCoolShutdownMinutes(m));
+                            }
+                            CoolShutdownMenuChoice::Cancel => {
+                                actions.push(FanUiAction::ToggleCoolShutdown);
+                            }
+                        }
+                    }
+                });
             });
         });
     });

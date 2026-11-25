@@ -45,6 +45,7 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
                 .encode_utf16()
                 .collect();
             if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+                let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_SHOW);
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
             }
@@ -147,6 +148,7 @@ fn main() -> eframe::Result<()> {
             .with_title("LOQControl — Lenovo LOQ 15APH8")
             .with_inner_size([1040.0, 680.0])
             .with_min_inner_size([860.0, 560.0])
+            .with_visible(!start_min)
             .with_icon(icon),
         ..Default::default()
     };
