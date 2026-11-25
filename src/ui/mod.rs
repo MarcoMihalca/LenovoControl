@@ -61,6 +61,7 @@ pub struct LoqApp {
     autostart_enabled: bool,
     window_visible: Arc<AtomicBool>,
     allow_close: bool,
+    viewed_fan_mode: PowerMode,
     fan_curve: FanCurve,
     new_preset_name: String,
     draft_limits: BTreeMap<u32, u32>,
@@ -103,6 +104,7 @@ impl LoqApp {
             draft_limits.insert(spec.id, spec.current_value);
         }
 
+        let viewed_fan_mode = snap.gamezone_state.power_mode.unwrap_or(PowerMode::Balanced);
         let fan_curve = snap.active_fan_curve.clone();
         let autostart_enabled = autostart::is_autostart_enabled();
         let diagnostic_text = hw.build_probe_report();
@@ -126,6 +128,7 @@ impl LoqApp {
             autostart_enabled,
             window_visible,
             allow_close: false,
+            viewed_fan_mode,
             fan_curve,
             new_preset_name: String::new(),
             draft_limits,
@@ -146,8 +149,14 @@ impl LoqApp {
     }
 
     fn refresh_hardware(&mut self) {
+        let prev_mode = self.snap.gamezone_state.power_mode;
         self.snap = self.hw.refresh_all();
         *self.shared_power_mode.write() = self.snap.gamezone_state.power_mode;
+        if let Some(m) = self.snap.gamezone_state.power_mode {
+            if prev_mode != Some(m) {
+                self.viewed_fan_mode = m;
+            }
+        }
         for spec in &self.snap.power_limits {
             self.draft_limits
                 .entry(spec.id)
@@ -177,6 +186,7 @@ impl LoqApp {
             match evt {
                 HardwareEvent::PowerModeChanged(mode) => {
                     self.snap.gamezone_state.power_mode = Some(mode);
+                    self.viewed_fan_mode = mode;
                     *self.shared_power_mode.write() = Some(mode);
                     self.notify(format!("Fn+Q detectat -> {}", mode.label()), false);
                 }
@@ -575,6 +585,7 @@ impl eframe::App for LoqApp {
                                         match self.hw.set_power_mode(m) {
                                             Ok(actual) => {
                                                 self.snap.gamezone_state.power_mode = Some(actual);
+                                                self.viewed_fan_mode = actual;
                                                 if actual != m {
                                                     self.notify(
                                                         format!(
@@ -692,6 +703,7 @@ impl eframe::App for LoqApp {
                                 ui,
                                 &self.snap,
                                 &tel_snapshot,
+                                &mut self.viewed_fan_mode,
                                 &mut self.fan_curve,
                                 &self.config,
                                 &mut self.new_preset_name,
@@ -794,6 +806,7 @@ impl eframe::App for LoqApp {
                                         match self.hw.set_power_mode(PowerMode::Custom) {
                                             Ok(actual) => {
                                                 self.snap.gamezone_state.power_mode = Some(actual);
+                                                self.viewed_fan_mode = actual;
                                                 self.notify(
                                                     format!("Power Mode -> {}", actual.label()),
                                                     false,

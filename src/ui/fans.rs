@@ -9,9 +9,10 @@ use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::FullHardwareSnapshot;
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    card_frame, icon_button, page_header, status_badge, toggle_switch, ACCENT_CUSTOM, ACCENT_OK,
-    ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN, BG_CARD, BG_WELL, BORDER_STRONG, BORDER_SUBTLE,
-    TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY,
+    card_frame, icon_button, mode_color, page_header, segmented_button, status_badge,
+    toggle_switch, well_frame, ACCENT_CUSTOM, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET,
+    ACCENT_WARN, BG_CARD, BG_WELL, BORDER_STRONG, BORDER_SUBTLE, TEXT_DISABLED, TEXT_MUTED,
+    TEXT_PRIMARY,
 };
 
 #[derive(Debug, Clone)]
@@ -22,19 +23,21 @@ pub enum FanUiAction {
     ResetToBiosDefault,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_fans_tab(
     ui: &mut Ui,
     hw: &FullHardwareSnapshot,
     telemetry: &TelemetryStore,
-    curve: &mut FanCurve,
+    viewed_mode: &mut PowerMode,
+    custom_curve: &mut FanCurve,
     config: &AppConfig,
     new_preset_name: &mut String,
     actions: &mut Vec<FanUiAction>,
 ) {
     page_header(
         ui,
-        "Ventilatoare & Curbe Custom",
-        "Trage cu mouse-ul cele 10 puncte de turație (0–5200 RPM) și aplică în Custom Mode",
+        "Ventilatoare & Curbe",
+        "Inspectează curbele reale din BIOS pentru fiecare mod sau personalizează curba în Custom Mode",
     );
 
     let on_ac = if telemetry.history.is_empty() {
@@ -118,38 +121,109 @@ pub fn render_fans_tab(
 
     ui.add_space(10.0);
 
-    // 2. Interactive 10-point draggable curve editor
+    // 2. Curve Viewer (BIOS per-mode) & Custom Mode Draggable Editor
+    let active_mode = hw.gamezone_state.power_mode;
+    let is_custom_view = *viewed_mode == PowerMode::Custom;
+    let curve_accent = mode_color(*viewed_mode);
+
+    let mut bios_preview = if is_custom_view {
+        None
+    } else {
+        Some(FanCurve::for_power_mode(
+            &hw.fan_tables,
+            *viewed_mode,
+            hw.gamezone_caps.custom_mode_code,
+        ))
+    };
+
     card_frame().show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("Editor Vizual Curbă Ventilatoare (10 Trepte)")
+                RichText::new(format!("Curbă Ventilatoare — {}", viewed_mode.label()))
                     .size(13.5)
                     .strong()
                     .color(TEXT_PRIMARY),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+
+            if active_mode == Some(*viewed_mode) {
+                status_badge(ui, "Mod Activ", curve_accent);
+            }
+
+            if is_custom_view {
                 if !on_ac {
-                    status_badge(ui, "Necesită Încărcător (AC)", ACCENT_WARN);
-                } else if hw.gamezone_state.power_mode == Some(PowerMode::Custom) {
-                    status_badge(ui, "Custom Mode Activ", ACCENT_CUSTOM);
-                } else {
+                    status_badge(ui, "Aplicarea necesită AC", ACCENT_WARN);
+                } else if active_mode != Some(PowerMode::Custom) {
                     status_badge(ui, "Comută automat în Custom Mode", ACCENT_WARN);
                 }
+            } else {
+                status_badge(ui, "BIOS Read-Only", TEXT_MUTED);
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                well_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        for mode in [
+                            PowerMode::Quiet,
+                            PowerMode::Balanced,
+                            PowerMode::Performance,
+                            PowerMode::Custom,
+                        ] {
+                            let selected = *viewed_mode == mode;
+                            if segmented_button(ui, mode.label(), selected, mode_color(mode))
+                                .clicked()
+                            {
+                                *viewed_mode = mode;
+                            }
+                        }
+                    });
+                });
             });
         });
-        ui.add_space(2.0);
-        ui.label(
-            RichText::new(
-                "Trage orice punct vertical. Validare automată: curbă monoton crescătoare + protecție termică la 97–100 °C.",
-            )
-            .size(11.5)
-            .color(TEXT_MUTED),
-        );
+
+        ui.add_space(3.0);
+        if is_custom_view {
+            ui.label(
+                RichText::new(
+                    "Trage orice punct vertical (0–5200 RPM). Validare automată: curbă crescătoare + protecție termică la 97–100 °C.",
+                )
+                .size(11.5)
+                .color(TEXT_MUTED),
+            );
+        } else {
+            ui.label(
+                RichText::new(format!(
+                    "Curba reală citită din firmware-ul BIOS pentru modul {}. Firmware-ul Lenovo permite editarea curbei doar în Custom Mode.",
+                    viewed_mode.label()
+                ))
+                .size(11.5)
+                .color(TEXT_MUTED),
+            );
+        }
+
         ui.add_space(10.0);
 
-        draw_draggable_fan_curve(ui, curve, telemetry.latest.cpu_temp_c);
+        if let Some(ref mut ro_curve) = bios_preview {
+            draw_fan_curve_plot(
+                ui,
+                ro_curve,
+                telemetry.latest.cpu_temp_c,
+                curve_accent,
+                false,
+            );
+        } else {
+            draw_fan_curve_plot(
+                ui,
+                custom_curve,
+                telemetry.latest.cpu_temp_c,
+                curve_accent,
+                true,
+            );
+        }
 
         ui.add_space(10.0);
+
+        let displayed_curve: &FanCurve = bios_preview.as_ref().unwrap_or(custom_curve);
 
         // Numeric table readout of all 10 points (Consolas tabular alignment)
         egui::Grid::new("fan_table_grid")
@@ -168,13 +242,13 @@ pub fn render_fans_tab(
                 ui.end_row();
 
                 ui.label(RichText::new("CPU (°C)").size(11.5).color(ACCENT_WARN));
-                for t in curve.cpu_temps {
+                for t in displayed_curve.cpu_temps {
                     ui.label(RichText::new(format!("{t:3}°")).monospace().size(11.5));
                 }
                 ui.end_row();
 
                 ui.label(RichText::new("GPU (°C)").size(11.5).color(ACCENT_CUSTOM));
-                for t in curve.gpu_temps {
+                for t in displayed_curve.gpu_temps {
                     ui.label(RichText::new(format!("{t:3}°")).monospace().size(11.5));
                 }
                 ui.end_row();
@@ -183,9 +257,9 @@ pub fn render_fans_tab(
                     RichText::new("Țintă RPM")
                         .size(11.5)
                         .strong()
-                        .color(ACCENT_QUIET),
+                        .color(curve_accent),
                 );
-                for rpm in curve.rpm_points {
+                for rpm in displayed_curve.rpm_points {
                     ui.label(
                         RichText::new(format!("{rpm:4}"))
                             .monospace()
@@ -199,74 +273,98 @@ pub fn render_fans_tab(
 
         ui.add_space(12.0);
 
-        // Action Bar + Presets
-        ui.horizontal_wrapped(|ui| {
-            if icon_button(
-                ui,
-                IconKind::Check,
-                "Aplică Curba în Custom Mode",
-                Some(ACCENT_CUSTOM),
-                on_ac,
-            )
-            .clicked()
-            {
-                actions.push(FanUiAction::ApplyCurve(curve.clone()));
-            }
-
-            if icon_button(ui, IconKind::Reset, "Reset Default BIOS", None, on_ac).clicked() {
-                actions.push(FanUiAction::ResetToBiosDefault);
-            }
-
-            ui.separator();
-            ui.label(RichText::new("Preseturi:").size(12.0).color(TEXT_MUTED));
-            for preset in &config.custom_presets {
-                if ui.button(&preset.name).clicked() {
-                    curve.rpm_points = preset.fan_rpm;
-                    curve.sanitize_after_drag(9);
+        if let Some(ref ro_curve) = bios_preview {
+            // Read-only BIOS mode footer: offer 1-click copy into Custom editor
+            ui.horizontal_wrapped(|ui| {
+                if icon_button(
+                    ui,
+                    IconKind::Copy,
+                    &format!("Copiază '{}' ca bază în Custom", viewed_mode.label()),
+                    Some(ACCENT_CUSTOM),
+                    true,
+                )
+                .clicked()
+                {
+                    custom_curve.rpm_points = ro_curve.rpm_points;
+                    custom_curve.sanitize_after_drag(9);
+                    *viewed_mode = PowerMode::Custom;
                 }
-            }
-        });
+                if icon_button(ui, IconKind::Sliders, "Deschide Editor Custom", None, true)
+                    .clicked()
+                {
+                    *viewed_mode = PowerMode::Custom;
+                }
+            });
+        } else {
+            // Custom Mode Action Bar + Presets
+            ui.horizontal_wrapped(|ui| {
+                if icon_button(
+                    ui,
+                    IconKind::Check,
+                    "Aplică Curba în Custom Mode",
+                    Some(ACCENT_CUSTOM),
+                    on_ac,
+                )
+                .clicked()
+                {
+                    actions.push(FanUiAction::ApplyCurve(custom_curve.clone()));
+                }
 
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Salvează curba ca preset:")
-                    .size(12.0)
-                    .color(TEXT_MUTED),
-            );
-            ui.add(
-                egui::TextEdit::singleline(new_preset_name)
-                    .hint_text("ex. Gaming Silențios")
-                    .desired_width(180.0),
-            );
-            let can_save = !new_preset_name.trim().is_empty();
-            if icon_button(ui, IconKind::Save, "Salvează", None, can_save).clicked() {
-                actions.push(FanUiAction::SavePreset {
-                    name: new_preset_name.trim().to_string(),
-                    rpm: curve.rpm_points,
-                });
-                new_preset_name.clear();
-            }
-        });
+                if icon_button(ui, IconKind::Reset, "Reset Default BIOS", None, on_ac).clicked() {
+                    actions.push(FanUiAction::ResetToBiosDefault);
+                }
 
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if let Err(err) = curve.validate() {
-                draw_icon(ui, IconKind::Warning, 14.0, ACCENT_PERFORMANCE);
+                ui.separator();
+                ui.label(RichText::new("Preseturi:").size(12.0).color(TEXT_MUTED));
+                for preset in &config.custom_presets {
+                    if ui.button(&preset.name).clicked() {
+                        custom_curve.rpm_points = preset.fan_rpm;
+                        custom_curve.sanitize_after_drag(9);
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(err.to_string())
+                    RichText::new("Salvează curba ca preset:")
                         .size(12.0)
-                        .color(ACCENT_PERFORMANCE),
+                        .color(TEXT_MUTED),
                 );
-            } else {
-                draw_icon(ui, IconKind::Check, 14.0, ACCENT_OK);
-                ui.label(
-                    RichText::new("Curbă validă și sigură termic.")
-                        .size(12.0)
-                        .color(ACCENT_OK),
+                ui.add(
+                    egui::TextEdit::singleline(new_preset_name)
+                        .hint_text("ex. Gaming Silențios")
+                        .desired_width(180.0),
                 );
-            }
-        });
+                let can_save = !new_preset_name.trim().is_empty();
+                if icon_button(ui, IconKind::Save, "Salvează", None, can_save).clicked() {
+                    actions.push(FanUiAction::SavePreset {
+                        name: new_preset_name.trim().to_string(),
+                        rpm: custom_curve.rpm_points,
+                    });
+                    new_preset_name.clear();
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if let Err(err) = custom_curve.validate() {
+                    draw_icon(ui, IconKind::Warning, 14.0, ACCENT_PERFORMANCE);
+                    ui.label(
+                        RichText::new(err.to_string())
+                            .size(12.0)
+                            .color(ACCENT_PERFORMANCE),
+                    );
+                } else {
+                    draw_icon(ui, IconKind::Check, 14.0, ACCENT_OK);
+                    ui.label(
+                        RichText::new("Curbă validă și sigură termic.")
+                            .size(12.0)
+                            .color(ACCENT_OK),
+                    );
+                }
+            });
+        }
     });
 }
 
@@ -293,9 +391,20 @@ fn metric_chip(ui: &mut Ui, label: &str, value: &str, dot_color: Color32) {
         });
 }
 
-fn draw_draggable_fan_curve(ui: &mut Ui, curve: &mut FanCurve, live_cpu_temp: u32) {
+fn draw_fan_curve_plot(
+    ui: &mut Ui,
+    curve: &mut FanCurve,
+    live_cpu_temp: u32,
+    accent: Color32,
+    editable: bool,
+) {
     let desired = Vec2::new(ui.available_width().max(420.0), 260.0);
-    let (rect, response) = ui.allocate_exact_size(desired, Sense::click_and_drag());
+    let sense = if editable {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(desired, sense);
     let painter = ui.painter_at(rect);
 
     painter.rect_filled(rect, CornerRadius::same(8), BG_WELL);
@@ -377,8 +486,8 @@ fn draw_draggable_fan_curve(ui: &mut Ui, curve: &mut FanCurve, live_cpu_temp: u3
         );
     }
 
-    // Shaded area under curve
-    let area_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 24);
+    // Shaded area under curve tinted to the mode accent
+    let area_fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 24);
     for w in pts.windows(2) {
         let quad = vec![
             w[0],
@@ -390,49 +499,55 @@ fn draw_draggable_fan_curve(ui: &mut Ui, curve: &mut FanCurve, live_cpu_temp: u3
     }
 
     // Curve polyline
-    painter.add(egui::Shape::line(pts.to_vec(), Stroke::new(2.0_f32, ACCENT_QUIET)));
+    painter.add(egui::Shape::line(pts.to_vec(), Stroke::new(2.0_f32, accent)));
 
-    // Handle drag interaction on closest point
+    // Handle drag interaction only when editable (Custom Mode)
     let drag_id = ui.id().with("fan_curve_active_idx");
-    let mut active_idx: Option<usize> = ui.data(|d| d.get_temp(drag_id));
+    let mut active_idx: Option<usize> = if editable {
+        ui.data(|d| d.get_temp(drag_id))
+    } else {
+        None
+    };
 
-    if response.drag_started() || response.clicked() {
-        if let Some(pos) = response.interact_pointer_pos() {
-            let mut best = None;
-            let mut best_dist = 28.0_f32;
-            for (i, &p) in pts.iter().enumerate() {
-                let d = p.distance(pos);
-                if d < best_dist {
-                    best_dist = d;
-                    best = Some(i);
+    if editable {
+        if response.drag_started() || response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let mut best = None;
+                let mut best_dist = 28.0_f32;
+                for (i, &p) in pts.iter().enumerate() {
+                    let d = p.distance(pos);
+                    if d < best_dist {
+                        best_dist = d;
+                        best = Some(i);
+                    }
                 }
+                active_idx = best;
+                ui.data_mut(|d| d.insert_temp(drag_id, active_idx));
             }
-            active_idx = best;
-            ui.data_mut(|d| d.insert_temp(drag_id, active_idx));
+        }
+
+        if (response.dragged() || response.clicked()) && active_idx.is_some() {
+            if let (Some(idx), Some(pos)) = (active_idx, response.interact_pointer_pos()) {
+                let norm_y = ((plot.bottom() - pos.y) / plot.height()).clamp(0.0, 1.0);
+                let raw_rpm = (norm_y * max_rpm).round() as u16;
+                curve.rpm_points[idx] = raw_rpm;
+                curve.sanitize_after_drag(idx);
+            }
+        }
+
+        if response.drag_stopped() {
+            ui.data_mut(|d| d.remove::<Option<usize>>(drag_id));
         }
     }
 
-    if (response.dragged() || response.clicked()) && active_idx.is_some() {
-        if let (Some(idx), Some(pos)) = (active_idx, response.interact_pointer_pos()) {
-            let norm_y = ((plot.bottom() - pos.y) / plot.height()).clamp(0.0, 1.0);
-            let raw_rpm = (norm_y * max_rpm).round() as u16;
-            curve.rpm_points[idx] = raw_rpm;
-            curve.sanitize_after_drag(idx);
-        }
-    }
-
-    if response.drag_stopped() {
-        ui.data_mut(|d| d.remove::<Option<usize>>(drag_id));
-    }
-
-    // Determine focused point for crosshair & callout
+    // Hover crosshair & point inspection works in BOTH read-only and editable modes
     let hover_pos = response.hover_pos();
     let hovered_idx = hover_pos.and_then(|h| {
         pts.iter()
             .enumerate()
             .filter_map(|(i, &p)| {
                 let d = h.distance(p);
-                (d < 18.0).then_some((i, d))
+                (d < 20.0).then_some((i, d))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
@@ -441,28 +556,34 @@ fn draw_draggable_fan_curve(ui: &mut Ui, curve: &mut FanCurve, live_cpu_temp: u3
 
     if let Some(idx) = focus_idx {
         let p = pts[idx];
-        ui.ctx().set_cursor_icon(if active_idx.is_some() {
-            egui::CursorIcon::Grabbing
-        } else {
-            egui::CursorIcon::Grab
-        });
+        if editable {
+            ui.ctx().set_cursor_icon(if active_idx.is_some() {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Grab
+            });
+        }
 
         let guide = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(150, 163, 184, 70));
         painter.line_segment([Pos2::new(p.x, plot.top()), Pos2::new(p.x, plot.bottom())], guide);
         painter.line_segment([Pos2::new(plot.left(), p.y), Pos2::new(plot.right(), p.y)], guide);
     }
 
-    // Draw interactive control points
+    // Draw control points
     for (i, &p) in pts.iter().enumerate() {
         let is_active = active_idx == Some(i);
         let is_hovered = hovered_idx == Some(i);
-        let radius = if is_active || is_hovered { 7.0 } else { 5.0 };
-        let fill = if is_active {
-            ACCENT_CUSTOM
-        } else if is_hovered {
+        let radius = if is_active || is_hovered {
+            6.5
+        } else if editable {
+            5.0
+        } else {
+            4.2
+        };
+        let fill = if is_active || is_hovered {
             TEXT_PRIMARY
         } else {
-            ACCENT_QUIET
+            accent
         };
 
         painter.circle_filled(p, radius, fill);
