@@ -88,6 +88,8 @@ pub struct UiSettings {
     pub start_minimized: bool,
     #[serde(default)]
     pub startup_power_mode: Option<PowerMode>,
+    #[serde(default = "default_cool_shutdown_mins")]
+    pub cool_shutdown_minutes: u64,
     #[serde(default = "default_dashboard_cards")]
     pub dashboard_cards: Vec<DashboardCardSlot>,
     #[serde(default = "default_active_interval_ms")]
@@ -97,6 +99,11 @@ pub struct UiSettings {
 }
 
 impl UiSettings {
+    /// Returns the configured Cool Shutdown duration clamped to a safe range (1..=60 minutes).
+    pub fn cool_shutdown_minutes_clamped(&self) -> u64 {
+        self.cool_shutdown_minutes.clamp(1, 60)
+    }
+
     /// Ensures every known `DashboardCardId` is present in `dashboard_cards` (backwards-compat with older config.toml).
     pub fn ensure_all_cards(&mut self) {
         for id in DashboardCardId::ALL {
@@ -146,6 +153,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_cool_shutdown_mins() -> u64 {
+    3
+}
+
 fn default_active_interval_ms() -> u64 {
     1000
 }
@@ -182,6 +193,7 @@ impl Default for UiSettings {
             close_to_tray: true,
             start_minimized: false,
             startup_power_mode: None,
+            cool_shutdown_minutes: default_cool_shutdown_mins(),
             dashboard_cards: default_dashboard_cards(),
             telemetry_interval_ms: default_active_interval_ms(),
             tray_telemetry_interval_ms: default_tray_interval_ms(),
