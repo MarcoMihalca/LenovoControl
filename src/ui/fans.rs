@@ -18,6 +18,7 @@ use crate::ui::theme::{
 #[derive(Debug, Clone)]
 pub enum FanUiAction {
     SetFullSpeed(bool),
+    SetFanCoolingBoost(bool),
     ApplyCurve(FanCurve),
     SavePreset { name: String, rpm: [u16; 10] },
     ResetToBiosDefault,
@@ -115,6 +116,31 @@ pub fn render_fans_tab(
                         TEXT_DISABLED
                     },
                 );
+
+                // Optional GameZone SetFanCooling boost (if BIOS reports IsSupportFanCooling)
+                if hw.gamezone_caps.fan_cooling_supported {
+                    ui.add_space(12.0);
+                    let boost = hw.gamezone_state.fan_cooling_boost;
+                    let b_enabled = on_ac || boost;
+                    let sw = toggle_switch(ui, boost, b_enabled).on_hover_text(
+                        "LENOVO_GAMEZONE_DATA::SetFanCooling — mod hardware de răcire maximă / degajare praf (independent de 0x04020000)",
+                    );
+                    if sw.clicked() && b_enabled {
+                        actions.push(FanUiAction::SetFanCoolingBoost(!boost));
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Max Boost (BIOS)")
+                            .size(12.0)
+                            .color(if boost {
+                                ACCENT_PERFORMANCE
+                            } else if b_enabled {
+                                TEXT_MUTED
+                            } else {
+                                TEXT_DISABLED
+                            }),
+                    );
+                }
             });
         });
     });
@@ -185,7 +211,7 @@ pub fn render_fans_tab(
         if is_custom_view {
             ui.label(
                 RichText::new(
-                    "Trage orice punct vertical (0–5200 RPM). Validare automată: curbă crescătoare + protecție termică la 97–100 °C.",
+                    "Trage orice punct vertical (trepte BIOS 1..10, 0–5200 RPM). Validare automată: curbă crescătoare + protecție termică la 97–100 °C.",
                 )
                 .size(11.5)
                 .color(TEXT_MUTED),

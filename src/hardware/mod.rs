@@ -283,15 +283,22 @@ impl HardwareController {
         }
         let custom_code = *self.custom_mode_code.lock().unwrap();
         self.with_wmi(move |wmi| {
-            // Lenovo Gen 8 (LOQ 15APH8): FanFullSpeed (0x04020000) works in Custom mode via LENOVO_OTHER_METHOD
+            // Lenovo Gen 8 (LOQ 15APH8): FanFullSpeed (0x04020000) requires Custom mode via LENOVO_OTHER_METHOD
             if enabled {
                 if let Ok(gz) = GameZone::open(wmi) {
                     if gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) != Some(PowerMode::Custom) {
                         gz.set_power_mode(PowerMode::Custom, custom_code)?;
+                        std::thread::sleep(std::time::Duration::from_millis(150));
                     }
                 }
             }
             if power_limits::set_fan_full_speed_other(wmi, enabled).is_ok() {
+                if !enabled {
+                    // Also release GameZone FanCooling boost if it was active
+                    if let Ok(gz) = GameZone::open(wmi) {
+                        let _ = gz.set_fan_full_speed(false);
+                    }
+                }
                 let actual = power_limits::get_fan_full_speed_other(wmi).unwrap_or(enabled);
                 return Ok(actual);
             }
@@ -302,18 +309,53 @@ impl HardwareController {
         })
     }
 
-    pub fn apply_custom_fan_curve(&self, curve: &FanCurve) -> Result<(), HardwareError> {
+    /// Toggles `LENOVO_GAMEZONE_DATA::SetFanCooling` (Extreme / Dust Cooling boost, independent of 0x04020000).
+    pub fn set_fan_cooling_boost(&self, enabled: bool) -> Result<bool, HardwareError> {
+        if enabled && !telemetry::read_ac_online() {
+            return Err(HardwareError::RequiresAc("Fan Cooling Boost"));
+        }
+        self.with_wmi(move |wmi| {
+            let gz = GameZone::open(wmi)?;
+            gz.set_fan_full_speed(enabled)?;
+            Ok(gz.get_fan_cooling_status().unwrap_or(enabled))
+        })
+    }
+
+    /// Enables or disables Lenovo AI Engine (`LENOVO_GAMEZONE_DATA::SetIntelligentSubMode`) on Balanced mode.
+    pub fn set_ai_engine(&self, enabled: bool) -> Result<u32, HardwareError> {
+        let custom_code = *self.custom_mode_code.lock().unwrap();
+        self.with_wmi(move |wmi| {
+            let gz = GameZone::open(wmi)?;
+            if enabled && gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) != Some(PowerMode::Balanced) {
+                gz.set_power_mode(PowerMode::Balanced, custom_code)?;
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+            let target = if enabled { 1u32 } else { 0u32 };
+            gz.set_intelligent_submode(target)?;
+            Ok(gz.get_intelligent_submode().unwrap_or(target))
+        })
+    }
+
+    pub fn apply_custom_fan_curve(
+        &self,
+        curve: &FanCurve,
+        bios_ladder: &[u16; 10],
+    ) -> Result<(), HardwareError> {
         if !telemetry::read_ac_online() {
             return Err(HardwareError::RequiresAc("Custom Fan Curve"));
         }
         let custom_code = *self.custom_mode_code.lock().unwrap();
         let curve = curve.clone();
+        let ladder = *bios_ladder;
         self.with_wmi(move |wmi| {
             let gz = GameZone::open(wmi)?;
             if gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) != Some(PowerMode::Custom) {
                 gz.set_power_mode(PowerMode::Custom, custom_code)?;
+                std::thread::sleep(std::time::Duration::from_millis(150));
             }
-            fan::apply_fan_curve(wmi, &curve)?;
+            // Match LenovoLegionToolkit GodModeControllerV2: make sure FanFullSpeed is off before writing FanTable
+            let _ = power_limits::set_fan_full_speed_other(wmi, false);
+            fan::apply_fan_curve(wmi, &curve, &ladder)?;
             Ok(())
         })
     }
@@ -476,10 +518,12 @@ impl HardwareController {
 
         out.push_str("\n--- GameZone Current State ---\n");
         out.push_str(&format!(
-            "PowerMode: {:?} (raw={}) | FullSpeed: {}\n",
+            "PowerMode: {:?} (raw={}) | FullSpeed(0x0402): {} | FanCoolingBoost: {} | AI SubMode: {}\n",
             snap.gamezone_state.power_mode,
             snap.gamezone_state.raw_smart_fan_mode,
-            snap.gamezone_state.fan_full_speed
+            snap.gamezone_state.fan_full_speed,
+            snap.gamezone_state.fan_cooling_boost,
+            snap.gamezone_state.intelligent_submode
         ));
         out.push_str(&format!(
             "CPU Temp: {} C | GPU Temp: {} C | Fan1: {} RPM | Fan2: {} RPM\n",

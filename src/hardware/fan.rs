@@ -206,24 +206,39 @@ impl FanCurve {
         }
     }
 
-    /// Encode the Lenovo WMI `Fan_Set_Table` 64-byte payload (matches LenovoLegionToolkit `FanTable.GetBytes()`):
+    /// Encode the Lenovo WMI `Fan_Set_Table` 64-byte payload for Gen 8 EC 0x8227 (`LOQ 15APH8` / `LYCN`):
     /// - Byte 0: `FSTM` = 1 (enable custom table)
     /// - Byte 1: `FSID` = 0 (all fans / table selector)
     /// - Bytes 2..5: `FSTL` (u32 LE = 0)
-    /// - Bytes 6..25: 10 x `u16 LE` fan speed values divided by 100 (e.g. 1400 RPM -> 14)
+    /// - Bytes 6..25: 10 x `u16 LE` 1-based fan **level indices** (`1..=10`) mapped to the BIOS Custom RPM ladder
+    ///   (matches `LenovoLegionToolkit` `FanTable([1..10])` & `LenovoLegionLinux` `FAN_SPEED_UNIT_LEVEL`)
     /// - Bytes 26..63: zero-padded to 64 bytes as expected by Lenovo Gen 8 ACPI firmware
-    pub fn to_wmi_bytes_rpm100(&self) -> Vec<u8> {
+    pub fn to_wmi_bytes_levels(&self, bios_ladder: &[u16; 10]) -> Vec<u8> {
         let mut buf = Vec::with_capacity(64);
         buf.push(1u8); // FSTM
         buf.push(0u8); // FSID
         buf.extend_from_slice(&0u32.to_le_bytes()); // FSTL
         for &rpm in &self.rpm_points {
-            let scaled = rpm / 100;
-            buf.extend_from_slice(&scaled.to_le_bytes());
+            let level = nearest_level_index(rpm, bios_ladder);
+            buf.extend_from_slice(&level.to_le_bytes());
         }
         buf.resize(64, 0);
         buf
     }
+}
+
+/// Maps a target RPM to the closest 1-based BIOS fan ladder level (`1..=10`).
+pub fn nearest_level_index(rpm: u16, ladder: &[u16; 10]) -> u16 {
+    let mut best_idx = 0usize;
+    let mut best_diff = u16::MAX;
+    for (i, &step_rpm) in ladder.iter().enumerate() {
+        let diff = rpm.abs_diff(step_rpm);
+        if diff < best_diff {
+            best_diff = diff;
+            best_idx = i;
+        }
+    }
+    (best_idx + 1) as u16
 }
 
 pub fn read_fan_table_data(wmi: &WmiClient) -> Result<Vec<FanTableRow>, WmiError> {
@@ -267,10 +282,14 @@ pub fn get_current_fan_table(
     Ok((fans, sensors))
 }
 
-pub fn apply_fan_curve(wmi: &WmiClient, curve: &FanCurve) -> Result<(), FanError> {
+pub fn apply_fan_curve(
+    wmi: &WmiClient,
+    curve: &FanCurve,
+    bios_ladder: &[u16; 10],
+) -> Result<(), FanError> {
     curve.validate()?;
     let path = wmi.first_instance_path(CLASS_FAN_METHOD)?;
-    let payload = curve.to_wmi_bytes_rpm100();
+    let payload = curve.to_wmi_bytes_levels(bios_ladder);
     wmi.exec_method(
         CLASS_FAN_METHOD,
         &path,
@@ -288,14 +307,13 @@ mod tests {
     fn default_curve_validates_and_serializes() {
         let curve = FanCurve::default();
         assert!(curve.validate().is_ok());
-        let bytes = curve.to_wmi_bytes_rpm100();
+        let bytes = curve.to_wmi_bytes_levels(&curve.rpm_points);
         assert_eq!(bytes.len(), 64);
         assert_eq!(bytes[0], 1); // FSTM
         assert_eq!(bytes[1], 0); // FSID
-        // Step 0 = 1400 RPM => 14 (0x000E)
-        assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 14);
-        // Step 9 = 5200 RPM => 52 (0x0034)
-        assert_eq!(u16::from_le_bytes([bytes[24], bytes[25]]), 52);
+        // Default BIOS ladder maps 1-to-1 to levels 1..=10
+        assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 1);
+        assert_eq!(u16::from_le_bytes([bytes[24], bytes[25]]), 10);
     }
 
     #[test]

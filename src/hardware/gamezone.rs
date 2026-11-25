@@ -91,6 +91,7 @@ pub struct GameZoneCapabilities {
     pub gpu_oc_supported: bool,
     pub cpu_oc_supported: bool,
     pub bios_oc_supported: bool,
+    pub ai_mode_supported: bool,
     pub keyboard_feature_list: u32,
     pub dgpu_hw_id: String,
 }
@@ -100,6 +101,7 @@ pub struct GameZoneState {
     pub power_mode: Option<PowerMode>,
     pub raw_smart_fan_mode: u32,
     pub fan_full_speed: bool,
+    pub fan_cooling_boost: bool,
     pub fan1_rpm: u32,
     pub fan2_rpm: u32,
     pub cpu_temp_c: u32,
@@ -159,6 +161,7 @@ impl<'a> GameZone<'a> {
         caps.gpu_oc_supported = self.call_get_u32("IsSupportGpuOC").unwrap_or(0) > 0;
         caps.cpu_oc_supported = self.call_get_u32("IsSupportCpuOC").unwrap_or(0) > 0;
         caps.bios_oc_supported = self.call_get_u32("IsBIOSSupportOC").unwrap_or(0) > 0;
+        caps.ai_mode_supported = self.call_get_u32("GetIntelligentSubMode").is_ok();
         caps.keyboard_feature_list = self.call_get_u32("GetKeyboardfeaturelist").unwrap_or(0);
 
         if let Ok(out) = self
@@ -190,10 +193,12 @@ impl<'a> GameZone<'a> {
             _ => None,
         };
 
+        let fan_cooling = self.call_get_u32("GetFanCoolingStatus").unwrap_or(0) > 0;
         GameZoneState {
             power_mode: PowerMode::from_wmi(raw_mode),
             raw_smart_fan_mode: raw_mode,
-            fan_full_speed: self.call_get_u32("GetFanCoolingStatus").unwrap_or(0) > 0,
+            fan_full_speed: fan_cooling,
+            fan_cooling_boost: fan_cooling,
             fan1_rpm: self.call_get_u32("GetFan1Speed").unwrap_or(0),
             fan2_rpm: self.call_get_u32("GetFan2Speed").unwrap_or(0),
             cpu_temp_c: self.call_get_u32("GetCPUTemp").unwrap_or(0),
@@ -217,6 +222,18 @@ impl<'a> GameZone<'a> {
 
     pub fn set_fan_full_speed(&self, enabled: bool) -> Result<(), WmiError> {
         self.call_set_u32("SetFanCooling", u32::from(enabled))
+    }
+
+    pub fn get_fan_cooling_status(&self) -> Result<bool, WmiError> {
+        Ok(self.call_get_u32("GetFanCoolingStatus")? > 0)
+    }
+
+    pub fn get_intelligent_submode(&self) -> Result<u32, WmiError> {
+        self.call_get_u32("GetIntelligentSubMode")
+    }
+
+    pub fn set_intelligent_submode(&self, submode: u32) -> Result<(), WmiError> {
+        self.call_set_u32("SetIntelligentSubMode", submode)
     }
 
     pub fn get_telemetry_fast(&self) -> (u32, u32, u32, u32) {
