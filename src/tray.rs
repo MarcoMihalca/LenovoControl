@@ -1,22 +1,30 @@
+use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::Sender;
+use crossbeam_channel::{unbounded, Sender};
 use egui::ViewportCommand;
-use muda::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use muda::{ContextMenu, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use parking_lot::RwLock;
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_TIP, NIM_MODIFY, NOTIFYICONDATAW};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, DispatchMessageW, EnumThreadWindows, FindWindowW, GetClassNameW,
-    GetWindowLongPtrW, IsIconic, IsWindowVisible, PeekMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, TranslateMessage, GWL_EXSTYLE, MSG,
+    BringWindowToTop, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetWindowLongPtrW, IsIconic,
+    IsWindowVisible, PeekMessageW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, TrackPopupMenu,
+    TranslateMessage, CW_USEDEFAULT, GWL_EXSTYLE, GWL_USERDATA, HICON, HMENU, ICONINFO, MSG,
     PM_REMOVE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED,
 };
 
 use crate::hardware::energy_drv::BatteryChargeMode;
@@ -28,16 +36,18 @@ use crate::ui::dashboard::preferred_low_refresh_rate;
 pub const MAIN_WINDOW_TITLE: &str = "LOQControl — Lenovo LOQ 15APH8";
 pub const COOL_SHUTDOWN_PRESET_MINS: [u64; 6] = [1, 2, 3, 5, 10, 15];
 
+/// Full Windows 2000–11 `NOTIFYICONDATAW.szTip` capacity (127 UTF-16 code units + trailing NUL).
+/// Using native `Shell_NotifyIconW` with `cbSize = size_of::<NOTIFYICONDATAW>()` on `NIM_ADD` and
+/// `NIM_MODIFY` unlocks the full 127 characters (avoiding `tray-icon 0.19`'s zeroed-cbSize 64-char cap).
+const TRAY_TOOLTIP_MAX_CHARS: usize = 127;
+const WM_LOQ_TRAY: u32 = 0x8000 + 42;
+const TRAY_ICON_UID: u32 = 1;
+
 #[derive(Debug, Clone, Copy)]
 pub struct CoolShutdownState {
     pub deadline: Instant,
     pub total: Duration,
 }
-
-/// Windows `NOTIFYICONDATAW.szTip` full capacity (127 UTF-16 code units + trailing NUL).
-/// Note: `tray-icon 0.19` leaves `NOTIFYICONDATAW.cbSize == 0`, causing Windows to truncate at 63
-/// chars; we update `szTip` directly with full `cbSize` so all 127 characters display cleanly.
-const TRAY_TOOLTIP_MAX_CHARS: usize = 127;
 
 #[derive(Debug, Clone)]
 pub enum TrayUiNotification {
@@ -120,8 +130,9 @@ fn format_battery_badge(bat: &crate::hardware::telemetry::BatteryTelemetry) -> S
     }
 }
 
-/// Formats a rich, clearly labeled 4-line Windows tray hover tooltip guaranteed to stay within
-/// the 127-character Win32 `NOTIFYICONDATAW.szTip` capacity.
+/// Formats an aesthetic, cleanly structured 4-line Windows 11 tray tooltip guaranteed to fit inside
+/// the full 127-character `NOTIFYICONDATAW.szTip` buffer (including Mode, Battery, CPU, active iGPU/dGPU,
+/// RAM usage, SSD temp, and live Fan speeds).
 pub fn format_tray_tooltip(
     mode: Option<PowerMode>,
     tel: &TelemetrySnapshot,
@@ -129,16 +140,31 @@ pub fn format_tray_tooltip(
 ) -> String {
     let bat_str = format_battery_badge(&tel.battery);
 
-    let gpu_temp = tel.dgpu.temp_c.unwrap_or(tel.gpu_temp_c);
-    let gpu_str = if gpu_temp > 0 {
-        format!("{gpu_temp}°C")
+    // Show dGPU metrics when NVIDIA is awake, otherwise show live AMD iGPU metrics cleanly
+    let gpu_str = if tel.dgpu.active {
+        let t = tel.dgpu.temp_c.unwrap_or(tel.gpu_temp_c);
+        match (t > 0, tel.dgpu.utilization_pct) {
+            (true, Some(u)) => format!("dGPU {t}°C ({u}%)"),
+            (true, None) => format!("dGPU {t}°C"),
+            (false, Some(u)) => format!("dGPU {u}%"),
+            (false, None) => "dGPU Idle".to_string(),
+        }
     } else {
-        "Sleep".to_string()
+        let t = tel.igpu.temp_c.unwrap_or(tel.gpu_temp_c);
+        match (t > 0, tel.igpu.utilization_pct) {
+            (true, Some(u)) => format!("iGPU {t}°C ({u:.0}%)"),
+            (true, None) => format!("iGPU {t}°C"),
+            (false, Some(u)) => format!("iGPU {u:.0}%"),
+            (false, None) => "iGPU Activ".to_string(),
+        }
     };
 
     let ram_str = if tel.ram_total_gb > 0.0 {
         let pct = ((tel.ram_used_gb / tel.ram_total_gb) * 100.0).clamp(0.0, 100.0);
-        format!("RAM {:.1}/{:.1} GB ({:.0}%)", tel.ram_used_gb, tel.ram_total_gb, pct)
+        format!(
+            "RAM {:.1}/{:.1} GB ({:.0}%)",
+            tel.ram_used_gb, tel.ram_total_gb, pct
+        )
     } else {
         "RAM —".to_string()
     };
@@ -150,7 +176,7 @@ pub fn format_tray_tooltip(
 
     let header = if let Some(rem) = cool_remaining {
         let secs = rem.as_secs();
-        format!("COOL SHUTDOWN {:02}:{:02} | {bat_str}", secs / 60, secs % 60)
+        format!("COOL SHUTDOWN {:02}:{:02} · {bat_str}", secs / 60, secs % 60)
     } else {
         let mode_lbl = match mode {
             Some(PowerMode::Quiet) => "Quiet",
@@ -159,11 +185,11 @@ pub fn format_tray_tooltip(
             Some(PowerMode::Custom) => "Custom",
             None => "Auto",
         };
-        format!("LOQ · {mode_lbl} | {bat_str}")
+        format!("LOQ · {mode_lbl} · {bat_str}")
     };
 
     let full = format!(
-        "{header}\nCPU {}°C ({:.0}%) | GPU {gpu_str}\n{ram_str} | {disk_str}\nFan {} / {} RPM",
+        "{header}\nCPU {}°C ({:.0}%) · {gpu_str}\n{ram_str} · {disk_str}\nFans {} / {} RPM",
         tel.cpu_temp_c, tel.cpu_usage_pct, tel.fan1_rpm, tel.fan2_rpm
     );
     clamp_tooltip(&full)
@@ -187,64 +213,224 @@ fn clamp_tooltip(s: &str) -> String {
     }
 }
 
-/// Finds the hidden `"tray_icon_app"` HWND created by `tray-icon` on the current `loq-tray` thread.
-fn find_current_thread_tray_hwnd() -> Option<HWND> {
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let mut class_buf = [0u16; 64];
-        let len = GetClassNameW(hwnd, &mut class_buf);
-        if len > 0 {
-            let name = String::from_utf16_lossy(&class_buf[..len as usize]);
-            if name == "tray_icon_app" {
-                let out = &mut *(lparam.0 as *mut Option<HWND>);
-                *out = Some(hwnd);
-                return BOOL(0);
-            }
-        }
-        BOOL(1)
-    }
-
-    let mut found: Option<HWND> = None;
-    unsafe {
-        let tid = GetCurrentThreadId();
-        let _ = EnumThreadWindows(
-            tid,
-            Some(enum_proc),
-            LPARAM(&mut found as *mut Option<HWND> as isize),
-        );
-    }
-    found
+#[derive(Debug, Clone, Copy)]
+enum NativeTrayEvent {
+    LeftClick,
+    RightClick,
+    TaskbarRecreated,
 }
 
-/// Sets the full 127-character tooltip using a proper `NOTIFYICONDATAW.cbSize`, working around
-/// `tray-icon 0.19`'s zeroed `cbSize` (which causes Windows to truncate tooltips at 63 chars).
-fn apply_tray_tooltip(tray: &tray_icon::TrayIcon, tray_hwnd: Option<HWND>, tooltip: &str) {
-    if let Some(hwnd) = tray_hwnd {
-        let mut sz_tip = [0u16; 128];
-        for (dst, unit) in sz_tip
+struct TrayWndState {
+    tx: Sender<NativeTrayEvent>,
+    taskbar_created_msg: u32,
+}
+
+unsafe extern "system" fn native_tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWL_USERDATA) as *const TrayWndState;
+    if !ptr.is_null() {
+        let st = &*ptr;
+        if msg == WM_LOQ_TRAY {
+            let mouse_msg = (lparam.0 as u32) & 0xFFFF;
+            if mouse_msg == WM_LBUTTONUP {
+                let _ = st.tx.send(NativeTrayEvent::LeftClick);
+                return LRESULT(0);
+            } else if mouse_msg == WM_RBUTTONUP {
+                let _ = st.tx.send(NativeTrayEvent::RightClick);
+                return LRESULT(0);
+            }
+        } else if st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg {
+            let _ = st.tx.send(NativeTrayEvent::TaskbarRecreated);
+            return LRESULT(0);
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Pure-Win32 System Tray wrapper that always supplies full `NOTIFYICONDATAW.cbSize`, unlocking
+/// the entire 127-character Windows 11 tooltip and guaranteeing strict left-click vs right-click separation.
+struct NativeTrayIcon {
+    hwnd: HWND,
+    hicon: HICON,
+    state_ptr: *mut TrayWndState,
+}
+
+impl NativeTrayIcon {
+    fn create(
+        mode: Option<PowerMode>,
+        initial_tooltip: &str,
+        tx: Sender<NativeTrayEvent>,
+    ) -> Option<Self> {
+        unsafe {
+            let hinstance = GetModuleHandleW(PCWSTR::null()).ok()?;
+            let class_name: Vec<u16> = "LOQControl_NativeTrayWnd\0".encode_utf16().collect();
+            let tb_msg_name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+            let taskbar_created_msg = RegisterWindowMessageW(PCWSTR(tb_msg_name.as_ptr()));
+
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(native_tray_wnd_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR::null(),
+                WS_OVERLAPPED,
+                CW_USEDEFAULT,
+                0,
+                CW_USEDEFAULT,
+                0,
+                None,
+                None,
+                hinstance,
+                None,
+            )
+            .ok()?;
+
+            let state_ptr = Box::into_raw(Box::new(TrayWndState {
+                tx,
+                taskbar_created_msg,
+            }));
+            let _ = SetWindowLongPtrW(hwnd, GWL_USERDATA, state_ptr as isize);
+
+            let hicon = create_mode_hicon(mode)?;
+            let tray = Self {
+                hwnd,
+                hicon,
+                state_ptr,
+            };
+            if !tray.register_icon(initial_tooltip) {
+                return None;
+            }
+            Some(tray)
+        }
+    }
+
+    fn build_nid(&self, flags: windows::Win32::UI::Shell::NOTIFY_ICON_DATA_FLAGS) -> NOTIFYICONDATAW {
+        NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_ICON_UID,
+            uFlags: flags,
+            uCallbackMessage: WM_LOQ_TRAY,
+            hIcon: self.hicon,
+            ..Default::default()
+        }
+    }
+
+    fn fill_tip(nid: &mut NOTIFYICONDATAW, tooltip: &str) {
+        nid.szTip.fill(0);
+        for (dst, unit) in nid
+            .szTip
             .iter_mut()
             .take(TRAY_TOOLTIP_MAX_CHARS)
             .zip(tooltip.encode_utf16())
         {
             *dst = unit;
         }
-        let nid = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: 1,
-            uFlags: NIF_TIP,
-            szTip: sz_tip,
-            ..Default::default()
-        };
-        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() } {
-            return;
+    }
+
+    fn register_icon(&self, tooltip: &str) -> bool {
+        let mut nid = self.build_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP);
+        Self::fill_tip(&mut nid, tooltip);
+        unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() }
+    }
+
+    fn set_tooltip(&self, tooltip: &str) {
+        let mut nid = self.build_nid(NIF_TIP);
+        Self::fill_tip(&mut nid, tooltip);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
     }
-    let _ = tray.set_tooltip(Some(tooltip));
+
+    fn set_mode_icon(&mut self, mode: Option<PowerMode>) {
+        if let Some(new_icon) = create_mode_hicon(mode) {
+            let old = self.hicon;
+            self.hicon = new_icon;
+            let nid = self.build_nid(NIF_ICON);
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                if !old.is_invalid() {
+                    let _ = DestroyIcon(old);
+                }
+            }
+        }
+    }
 }
 
-/// Spawns a dedicated Win32 message-pump thread that owns the `TrayIcon` and context menu.
-/// Running on its own message loop ensures tray clicks, Quit, Cool Shutdown countdown,
-/// quick toggles, and live hover tooltips continue working even while the GUI is hidden.
+impl Drop for NativeTrayIcon {
+    fn drop(&mut self) {
+        unsafe {
+            let nid = self.build_nid(NIF_ICON);
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            let _ = SetWindowLongPtrW(self.hwnd, GWL_USERDATA, 0);
+            let _ = DestroyWindow(self.hwnd);
+            if !self.hicon.is_invalid() {
+                let _ = DestroyIcon(self.hicon);
+            }
+            if !self.state_ptr.is_null() {
+                drop(Box::from_raw(self.state_ptr));
+                self.state_ptr = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Converts our 32x32 RGBA Power Mode ring directly into a native Win32 `HICON` with full alpha.
+fn create_mode_hicon(mode: Option<PowerMode>) -> Option<HICON> {
+    let (rgba, w, h) = generate_icon_rgba(mode);
+    let mut bgra = Vec::with_capacity(rgba.len());
+    for px in rgba.as_chunks::<4>().0 {
+        bgra.push(px[2]); // B
+        bgra.push(px[1]); // G
+        bgra.push(px[0]); // R
+        bgra.push(px[3]); // A
+    }
+    let mask_bytes = vec![0u8; ((w * h) / 8) as usize];
+
+    unsafe {
+        let color_bmp: HBITMAP =
+            CreateBitmap(w as i32, h as i32, 1, 32, Some(bgra.as_ptr() as *const _));
+        if color_bmp.is_invalid() {
+            return None;
+        }
+        let mask_bmp: HBITMAP = CreateBitmap(
+            w as i32,
+            h as i32,
+            1,
+            1,
+            Some(mask_bytes.as_ptr() as *const _),
+        );
+        if mask_bmp.is_invalid() {
+            let _ = DeleteObject(color_bmp);
+            return None;
+        }
+        let info = ICONINFO {
+            fIcon: true.into(),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let hicon = CreateIconIndirect(&info).ok();
+        let _ = DeleteObject(color_bmp);
+        let _ = DeleteObject(mask_bmp);
+        hicon
+    }
+}
+
+/// Spawns a dedicated Win32 message-pump thread that owns the native `Shell_NotifyIconW` icon
+/// and `muda` context menu. Supports full 127-char tooltips, instant Quit even while hidden,
+/// Cool Shutdown monitoring, and strict left-click (show/hide) vs right-click (menu) separation.
 pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("loq-tray".into())
@@ -262,7 +448,10 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
             let item_conservation = MenuItem::new("Comută Battery Conservation", true, None);
             let item_hz_low = MenuItem::new(format!("Refresh Rate: {low_hz} Hz"), true, None);
             let item_hz_max = MenuItem::new(format!("Refresh Rate: {max_hz} Hz"), true, None);
-            let init_cool_mins = cfg.cool_shutdown_default_mins.load(Ordering::Relaxed).clamp(1, 60);
+            let init_cool_mins = cfg
+                .cool_shutdown_default_mins
+                .load(Ordering::Relaxed)
+                .clamp(1, 60);
             let item_cool_shutdown = MenuItem::new(
                 format!("Cool Shutdown (Full Speed + Oprire {init_cool_mins} min)"),
                 true,
@@ -310,27 +499,19 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
             }
 
             let initial_mode = *cfg.current_mode.read();
-            let Ok(icon) = build_mode_icon(initial_mode) else {
-                tracing::warn!("Failed to build tray icon RGBA");
+            let (tray_evt_tx, tray_evt_rx) = unbounded();
+            let Some(mut tray) = NativeTrayIcon::create(initial_mode, "LOQControl", tray_evt_tx)
+            else {
+                tracing::warn!("Native Win32 tray init failed");
                 return;
             };
 
-            let tray = match TrayIconBuilder::new()
-                .with_menu(Box::new(menu))
-                .with_menu_on_left_click(false)
-                .with_tooltip("LOQControl")
-                .with_icon(icon)
-                .build()
-            {
-                Ok(t) => t,
-                Err(err) => {
-                    tracing::warn!("Tray init failed: {err}");
-                    return;
-                }
-            };
+            unsafe {
+                menu.attach_menu_subclass_for_hwnd(tray.hwnd.0 as isize);
+            }
 
-            let tray_hwnd = find_current_thread_tray_hwnd();
             let mut last_mode = initial_mode;
+            let mut last_tooltip = String::from("LOQControl");
             let mut last_tooltip_refresh = Instant::now() - Duration::from_secs(10);
             let mut last_toggle_click = Instant::now() - Duration::from_secs(5);
             let mut full_speed_cached = false;
@@ -339,7 +520,6 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
             let mut last_cool_mins = init_cool_mins;
 
             while !cfg.stop_flag.load(Ordering::Relaxed) {
-                // Pump Win32 messages for the tray icon & popup menu
                 unsafe {
                     let mut msg = MSG::default();
                     while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -367,8 +547,10 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                 };
 
                 let is_cool_active = cool_remaining.is_some();
-                let current_cool_mins =
-                    cfg.cool_shutdown_default_mins.load(Ordering::Relaxed).clamp(1, 60);
+                let current_cool_mins = cfg
+                    .cool_shutdown_default_mins
+                    .load(Ordering::Relaxed)
+                    .clamp(1, 60);
                 if is_cool_active != cool_label_active || current_cool_mins != last_cool_mins {
                     cool_label_active = is_cool_active;
                     last_cool_mins = current_cool_mins;
@@ -379,21 +561,38 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     });
                 }
 
-                // Handle tray icon left-click (debounced so rapid double-clicks never flicker open->hide)
+                // Handle tray mouse clicks & explorer taskbar restarts
                 let mut left_clicked = false;
-                while let Ok(evt) = TrayIconEvent::receiver().try_recv() {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = evt
-                    {
-                        left_clicked = true;
+                let mut right_clicked = false;
+                while let Ok(evt) = tray_evt_rx.try_recv() {
+                    match evt {
+                        NativeTrayEvent::LeftClick => left_clicked = true,
+                        NativeTrayEvent::RightClick => right_clicked = true,
+                        NativeTrayEvent::TaskbarRecreated => {
+                            let _ = tray.register_icon(&last_tooltip);
+                        }
                     }
                 }
                 if left_clicked && last_toggle_click.elapsed() >= Duration::from_millis(250) {
                     last_toggle_click = Instant::now();
                     toggle_main_window(&cfg);
+                }
+                if right_clicked {
+                    unsafe {
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        let _ = SetForegroundWindow(tray.hwnd);
+                        let _ = TrackPopupMenu(
+                            HMENU(menu.hpopupmenu() as *mut _),
+                            TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RIGHTBUTTON,
+                            pt.x,
+                            pt.y,
+                            0,
+                            tray.hwnd,
+                            None,
+                        );
+                        let _ = PostMessageW(tray.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+                    }
                 }
 
                 // Handle tray menu selections immediately (works even while window is hidden!)
@@ -401,6 +600,9 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     let id = evt.id;
                     if id == ids.quit {
                         cfg.stop_flag.store(true, Ordering::Relaxed);
+                        unsafe {
+                            menu.detach_menu_subclass_from_hwnd(tray.hwnd.0 as isize);
+                        }
                         drop(tray);
                         cfg.ctx.send_viewport_cmd(ViewportCommand::Close);
                         cfg.ctx.request_repaint();
@@ -487,7 +689,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     }
                 }
 
-                // Refresh live hover tooltip & mode-colored icon every 1s (faster during Cool Shutdown)
+                // Refresh live 127-char hover tooltip & mode-colored icon
                 let refresh_period = if is_cool_active {
                     Duration::from_millis(900)
                 } else {
@@ -498,17 +700,22 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     let mode = *cfg.current_mode.read();
                     let tel = cfg.telemetry.read().latest.clone();
                     let tooltip = format_tray_tooltip(mode, &tel, cool_remaining);
-                    apply_tray_tooltip(&tray, tray_hwnd, &tooltip);
+                    if tooltip != last_tooltip {
+                        tray.set_tooltip(&tooltip);
+                        last_tooltip = tooltip;
+                    }
 
                     if mode != last_mode {
-                        if let Ok(new_icon) = build_mode_icon(mode) {
-                            let _ = tray.set_icon(Some(new_icon));
-                            last_mode = mode;
-                        }
+                        tray.set_mode_icon(mode);
+                        last_mode = mode;
                     }
                 }
 
                 std::thread::sleep(Duration::from_millis(35));
+            }
+
+            unsafe {
+                menu.detach_menu_subclass_from_hwnd(tray.hwnd.0 as isize);
             }
         })
         .expect("spawn tray thread")
@@ -693,14 +900,10 @@ pub fn generate_icon_rgba(mode: Option<PowerMode>) -> (Vec<u8>, u32, u32) {
     (rgba, size, size)
 }
 
-fn build_mode_icon(mode: Option<PowerMode>) -> Result<Icon, Box<dyn std::error::Error>> {
-    let (rgba, w, h) = generate_icon_rgba(mode);
-    Ok(Icon::from_rgba(rgba, w, h)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hardware::igpu::IgpuTelemetry;
     use crate::hardware::telemetry::{BatteryTelemetry, DiskTelemetry, GpuTelemetry};
 
     #[test]
@@ -724,7 +927,18 @@ mod tests {
                 power_watts: Some(112.4),
                 ..Default::default()
             },
-            dgpu: GpuTelemetry::default(),
+            igpu: IgpuTelemetry {
+                available: true,
+                temp_c: Some(40),
+                utilization_pct: Some(24.0),
+                ..Default::default()
+            },
+            dgpu: GpuTelemetry {
+                active: true,
+                temp_c: Some(87),
+                utilization_pct: Some(99),
+                ..Default::default()
+            },
             ..Default::default()
         };
         for mode in [
@@ -741,18 +955,21 @@ mod tests {
             );
             assert!(tip.contains("Bat 100% (+112W)"));
             assert!(tip.contains("CPU 98°C (100%)"));
-            assert!(tip.contains("GPU 87°C"));
+            assert!(tip.contains("dGPU 87°C (99%)"));
             assert!(tip.contains("RAM 15.2/15.2 GB (100%)"));
             assert!(tip.contains("SSD 68°C"));
-            assert!(tip.contains("Fan 5200 / 5200 RPM"));
+            assert!(tip.contains("Fans 5200 / 5200 RPM"));
         }
 
-        // Plugged in at 100% with 0W must display clean "(AC)" instead of confusing "+0W"
-        let mut idle_ac = snap.clone();
-        idle_ac.battery.power_watts = Some(0.0);
-        let idle_tip = format_tray_tooltip(Some(PowerMode::Balanced), &idle_ac, None);
-        assert!(idle_tip.contains("Bat 100% (AC)"));
-        assert!(!idle_tip.contains("+0W"));
+        // When on iGPU (dGPU off) and plugged in at 100% (0W): shows iGPU + clean "(AC)"
+        let mut igpu_snap = snap.clone();
+        igpu_snap.dgpu = GpuTelemetry::default();
+        igpu_snap.battery.power_watts = Some(0.0);
+        let igpu_tip = format_tray_tooltip(Some(PowerMode::Quiet), &igpu_snap, None);
+        assert!(igpu_tip.contains("Bat 100% (AC)"));
+        assert!(!igpu_tip.contains("+0W"));
+        assert!(igpu_tip.contains("iGPU 40°C (24%)"));
+        assert!(igpu_tip.contains("Fans 5200 / 5200 RPM"));
 
         let cool_tip = format_tray_tooltip(
             Some(PowerMode::Custom),

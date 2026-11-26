@@ -37,6 +37,7 @@ pub struct AppConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DashboardCardId {
     Cpu,
+    IGpu,
     Gpu,
     Fans,
     Battery,
@@ -45,8 +46,9 @@ pub enum DashboardCardId {
 }
 
 impl DashboardCardId {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Cpu,
+        Self::IGpu,
         Self::Gpu,
         Self::Fans,
         Self::Battery,
@@ -57,7 +59,8 @@ impl DashboardCardId {
     pub fn label(self) -> &'static str {
         match self {
             Self::Cpu => "Procesor (CPU)",
-            Self::Gpu => "Placă Video (GPU)",
+            Self::IGpu => "Placă Video Integrată (iGPU)",
+            Self::Gpu => "Placă Video Dedicată (dGPU)",
             Self::Fans => "Ventilatoare",
             Self::Battery => "Baterie & Alimentare",
             Self::Ram => "Memorie RAM",
@@ -106,6 +109,24 @@ impl UiSettings {
 
     /// Ensures every known `DashboardCardId` is present in `dashboard_cards` (backwards-compat with older config.toml).
     pub fn ensure_all_cards(&mut self) {
+        if !self
+            .dashboard_cards
+            .iter()
+            .any(|c| c.id == DashboardCardId::IGpu)
+        {
+            let pos = self
+                .dashboard_cards
+                .iter()
+                .position(|c| c.id == DashboardCardId::Gpu)
+                .unwrap_or(self.dashboard_cards.len());
+            self.dashboard_cards.insert(
+                pos,
+                DashboardCardSlot {
+                    id: DashboardCardId::IGpu,
+                    visible: true,
+                },
+            );
+        }
         for id in DashboardCardId::ALL {
             if !self.dashboard_cards.iter().any(|c| c.id == id) {
                 self.dashboard_cards
