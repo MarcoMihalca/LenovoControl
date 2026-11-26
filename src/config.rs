@@ -67,6 +67,31 @@ impl DashboardCardId {
             Self::Disk => "Disk & Stocare",
         }
     }
+
+    /// Short labels for the primary and secondary time-series lines available on this card.
+    pub fn graph_series_labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Cpu => ("CPU %", "Temp"),
+            Self::IGpu => ("GPU %", "VRAM %"),
+            Self::Gpu => ("GPU %", "VRAM %"),
+            Self::Fans => ("Fan CPU", "Fan GPU"),
+            Self::Battery => ("Nivel %", "Putere W"),
+            Self::Ram => ("RAM %", "Swap %"),
+            Self::Disk => ("I/O %", "Temp"),
+        }
+    }
+}
+
+/// Which data series a Dashboard card plots when its graph is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum CardGraphMode {
+    /// Both primary and secondary series on a dual-line chart.
+    #[default]
+    Both,
+    /// Primary series only.
+    PrimaryOnly,
+    /// Secondary series only.
+    SecondaryOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,12 +99,37 @@ pub struct DashboardCardSlot {
     pub id: DashboardCardId,
     #[serde(default = "default_true")]
     pub visible: bool,
+    /// Optional 4px horizontal progress bar (OFF by default for a clean graph-first look).
+    #[serde(default)]
+    pub show_bar: bool,
+    /// Live sparkline chart (ON by default).
+    #[serde(default = "default_true")]
+    pub show_graph: bool,
+    /// Selects primary line, secondary line, or dual-line chart when `show_graph` is enabled.
+    #[serde(default)]
+    pub graph_mode: CardGraphMode,
+}
+
+impl DashboardCardSlot {
+    pub fn default_for(id: DashboardCardId) -> Self {
+        let graph_mode = match id {
+            DashboardCardId::Ram | DashboardCardId::Disk => CardGraphMode::PrimaryOnly,
+            _ => CardGraphMode::Both,
+        };
+        Self {
+            id,
+            visible: true,
+            show_bar: false,
+            show_graph: true,
+            graph_mode,
+        }
+    }
 }
 
 pub fn default_dashboard_cards() -> Vec<DashboardCardSlot> {
     DashboardCardId::ALL
         .into_iter()
-        .map(|id| DashboardCardSlot { id, visible: true })
+        .map(DashboardCardSlot::default_for)
         .collect()
 }
 
@@ -119,18 +169,13 @@ impl UiSettings {
                 .iter()
                 .position(|c| c.id == DashboardCardId::Gpu)
                 .unwrap_or(self.dashboard_cards.len());
-            self.dashboard_cards.insert(
-                pos,
-                DashboardCardSlot {
-                    id: DashboardCardId::IGpu,
-                    visible: true,
-                },
-            );
+            self.dashboard_cards
+                .insert(pos, DashboardCardSlot::default_for(DashboardCardId::IGpu));
         }
         for id in DashboardCardId::ALL {
             if !self.dashboard_cards.iter().any(|c| c.id == id) {
                 self.dashboard_cards
-                    .push(DashboardCardSlot { id, visible: true });
+                    .push(DashboardCardSlot::default_for(id));
             }
         }
     }
@@ -416,5 +461,19 @@ mod tests {
         assert!(cfg.delete_custom_preset("gaming 45w"));
         assert_eq!(cfg.custom_presets.len(), 3);
         assert_eq!(cfg.active_preset, None);
+    }
+
+    #[test]
+    fn dashboard_card_slot_legacy_toml_defaults_cleanly() {
+        let legacy = r#"
+id = "Gpu"
+visible = true
+"#;
+        let slot: DashboardCardSlot = toml::from_str(legacy).expect("parse legacy card slot");
+        assert_eq!(slot.id, DashboardCardId::Gpu);
+        assert!(slot.visible);
+        assert!(!slot.show_bar);
+        assert!(slot.show_graph);
+        assert_eq!(slot.graph_mode, CardGraphMode::Both);
     }
 }
