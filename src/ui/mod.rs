@@ -67,6 +67,10 @@ pub struct LoqApp {
     snap: FullHardwareSnapshot,
     telemetry: Arc<RwLock<TelemetryStore>>,
     telemetry_interval_ms: Arc<AtomicU64>,
+    dgpu_force_refresh: Arc<AtomicBool>,
+    dgpu_restarting: Arc<AtomicBool>,
+    dgpu_action_tx: Sender<(String, bool)>,
+    dgpu_action_rx: Receiver<(String, bool)>,
     event_rx: Receiver<HardwareEvent>,
     tray_rx: Receiver<TrayUiNotification>,
     refresh_tx: Sender<FullHardwareSnapshot>,
@@ -97,11 +101,13 @@ pub struct LoqApp {
 }
 
 impl LoqApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         hw: Arc<HardwareController>,
         telemetry: Arc<RwLock<TelemetryStore>>,
         telemetry_interval_ms: Arc<AtomicU64>,
+        dgpu_force_refresh: Arc<AtomicBool>,
         event_rx: Receiver<HardwareEvent>,
         stop_flag: Arc<AtomicBool>,
         start_minimized: bool,
@@ -139,6 +145,8 @@ impl LoqApp {
         let (tray_tx, tray_rx) = unbounded();
         let (refresh_tx, refresh_rx) = unbounded();
         let refresh_in_flight = Arc::new(AtomicBool::new(false));
+        let dgpu_restarting = Arc::new(AtomicBool::new(false));
+        let (dgpu_action_tx, dgpu_action_rx) = unbounded();
 
         let _tray_thread = spawn_tray_thread(TraySpawnConfig {
             ctx: cc.egui_ctx.clone(),
@@ -177,6 +185,10 @@ impl LoqApp {
             snap,
             telemetry,
             telemetry_interval_ms,
+            dgpu_force_refresh,
+            dgpu_restarting,
+            dgpu_action_tx,
+            dgpu_action_rx,
             event_rx,
             tray_rx,
             refresh_tx,
@@ -245,6 +257,83 @@ impl LoqApp {
         let msg = cancel_cool_shutdown(&self.hw, &self.cool_shutdown_state);
         self.snap.gamezone_state.fan_full_speed = false;
         self.notify(msg, false);
+    }
+
+    fn kill_all_dgpu_apps(&mut self) {
+        let procs = self.telemetry.read().latest.dgpu.processes.clone();
+        let (killed, skipped_sys, errors) = crate::hardware::dgpu::kill_all_dgpu_processes(&procs);
+        self.dgpu_force_refresh.store(true, Ordering::Release);
+        if killed == 0 && errors.is_empty() {
+            if skipped_sys > 0 {
+                self.notify(
+                    format!(
+                        "Nu există aplicații utilizator de oprit ({skipped_sys} procese critice Windows protejate)."
+                    ),
+                    false,
+                );
+            } else {
+                self.notify("Nicio aplicație nu rulează pe dGPU.", false);
+            }
+        } else if errors.is_empty() {
+            self.notify(
+                format!(
+                    "Oprite {killed} aplicații dGPU — placa video poate intra acum în D3 Sleep."
+                ),
+                false,
+            );
+        } else {
+            self.notify(
+                format!(
+                    "Oprite {killed} aplicații dGPU; erori: {}",
+                    errors.join("; ")
+                ),
+                true,
+            );
+        }
+    }
+
+    fn kill_single_dgpu_app(&mut self, pid: u32, name: &str) {
+        match crate::hardware::dgpu::kill_process_by_pid(pid, name) {
+            Ok(()) => {
+                self.dgpu_force_refresh.store(true, Ordering::Release);
+                self.notify(format!("Proces oprit: {name} (PID {pid})"), false);
+            }
+            Err(e) => self.notify(e, true),
+        }
+    }
+
+    fn trigger_restart_dgpu(&mut self, ctx: &egui::Context) {
+        if self.snap.gamezone_state.gpu_mode == Some(GpuWorkingMode::DGpuOnly) {
+            self.notify(
+                "Restart dGPU este dezactivat în modul dGPU Only (MUX).",
+                true,
+            );
+            return;
+        }
+        if self.dgpu_restarting.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.notify("Se repornește placa video NVIDIA (dGPU)...", false);
+        let flag = Arc::clone(&self.dgpu_restarting);
+        let force_ref = Arc::clone(&self.dgpu_force_refresh);
+        let tx = self.dgpu_action_tx.clone();
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("loq-dgpu-restart".into())
+            .spawn(move || {
+                let res = crate::hardware::dgpu::restart_nvidia_dgpu();
+                force_ref.store(true, Ordering::Release);
+                flag.store(false, Ordering::Release);
+                match res {
+                    Ok(msg) => {
+                        let _ = tx.send((msg, false));
+                    }
+                    Err(err) => {
+                        let _ = tx.send((err, true));
+                    }
+                }
+                ctx.request_repaint();
+            });
     }
 
     fn notify(&mut self, msg: impl Into<String>, is_err: bool) {
@@ -347,6 +436,11 @@ impl LoqApp {
         }
         if let Some(snap) = latest_snap {
             self.apply_hardware_snapshot(snap);
+        }
+
+        // 0b. Completed background dGPU actions (Restart dGPU)
+        while let Ok((msg, is_err)) = self.dgpu_action_rx.try_recv() {
+            self.notify(msg, is_err);
         }
 
         // 1. Hardware events (Fn+Q & AC/DC transition)
@@ -886,11 +980,13 @@ impl eframe::App for LoqApp {
                             let ai_status = self.ai_engine.status();
                             self.config.ai_engine_balanced = ai_status.enabled;
                             self.snap.gamezone_state.intelligent_submode = ai_status.active_submode;
+                            let dgpu_busy = self.dgpu_restarting.load(Ordering::Acquire);
                             render_dashboard(
                                 ui,
                                 &self.snap,
                                 &tel_snapshot,
                                 &ai_status,
+                                dgpu_busy,
                                 &mut self.customize_dashboard,
                                 &mut self.config.ui.dashboard_cards,
                                 &mut actions,
@@ -1008,6 +1104,15 @@ impl eframe::App for LoqApp {
                                                 true,
                                             ),
                                         }
+                                    }
+                                    DashboardAction::KillAllDgpuApps => {
+                                        self.kill_all_dgpu_apps();
+                                    }
+                                    DashboardAction::KillDgpuProcess { pid, name } => {
+                                        self.kill_single_dgpu_app(pid, &name);
+                                    }
+                                    DashboardAction::RestartDgpu => {
+                                        self.trigger_restart_dgpu(ctx);
                                     }
                                     DashboardAction::SaveDashboardLayout => {
                                         if let Err(e) = self.config.save() {
@@ -1314,7 +1419,14 @@ impl eframe::App for LoqApp {
 
                         Tab::Hardware => {
                             let mut actions = Vec::new();
-                            render_hardware_tab(ui, &self.snap, &tel_snapshot, &mut actions);
+                            let dgpu_busy = self.dgpu_restarting.load(Ordering::Acquire);
+                            render_hardware_tab(
+                                ui,
+                                &self.snap,
+                                &tel_snapshot,
+                                dgpu_busy,
+                                &mut actions,
+                            );
                             for act in actions {
                                 match act {
                                     HardwareUiAction::SetBatteryMode(m) => {
@@ -1481,7 +1593,10 @@ impl eframe::App for LoqApp {
                                         } else {
                                             match self.hw.set_gpu_mode(target) {
                                                 Ok(()) => {
-                                                    self.snap.gamezone_state.gpu_mode = Some(target);
+                                                    self.snap.gamezone_state.gpu_mode =
+                                                        Some(target);
+                                                    self.dgpu_force_refresh
+                                                        .store(true, Ordering::Release);
                                                     self.notify(
                                                         format!("Mod GPU -> {}", target.label()),
                                                         false,
@@ -1491,6 +1606,15 @@ impl eframe::App for LoqApp {
                                                     .notify(format!("Eroare Mod GPU: {e}"), true),
                                             }
                                         }
+                                    }
+                                    HardwareUiAction::KillAllDgpuApps => {
+                                        self.kill_all_dgpu_apps();
+                                    }
+                                    HardwareUiAction::KillDgpuProcess { pid, name } => {
+                                        self.kill_single_dgpu_app(pid, &name);
+                                    }
+                                    HardwareUiAction::RestartDgpu => {
+                                        self.trigger_restart_dgpu(ctx);
                                     }
                                 }
                             }

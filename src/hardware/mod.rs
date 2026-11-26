@@ -1,3 +1,4 @@
+pub mod dgpu;
 pub mod display;
 pub mod energy_drv;
 pub mod events;
@@ -667,10 +668,13 @@ impl HardwareController {
         ));
 
         let dgpu = telemetry::probe_nvml_once();
-        out.push_str("\n--- NVIDIA dGPU (NVML) ---\n");
+        out.push_str("\n--- NVIDIA dGPU (PnP + NVML) ---\n");
         out.push_str(&format!(
-            "Active: {} | Name: {:?} | Temp: {:?} C | Power: {:?} W (limit {:?} W) | Load: {:?}%\n",
+            "State: {:?} | PnP Present: {} | Active: {} | Processes: {} | Name: {:?} | Temp: {:?} C | Power: {:?} W (limit {:?} W) | Load: {:?}%\n",
+            dgpu.state,
+            dgpu.pnp_present,
             dgpu.active,
+            dgpu.processes.len(),
             dgpu.name,
             dgpu.temp_c,
             dgpu.power_watts,
