@@ -17,7 +17,7 @@ use loq_control::config::AppConfig;
 use loq_control::hardware::events::spawn_event_watchers;
 use loq_control::hardware::telemetry::{spawn_telemetry_thread, TelemetryStore};
 use loq_control::hardware::{build_probe_report, HardwareController};
-use loq_control::tray::generate_icon_rgba;
+use loq_control::tray::{generate_icon_rgba, uncloak_window_for_show};
 use loq_control::ui::LoqApp;
 
 struct SingleInstanceGuard(HANDLE);
@@ -45,6 +45,7 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
                 .encode_utf16()
                 .collect();
             if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+                uncloak_window_for_show(hwnd);
                 let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_SHOW);
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);

@@ -34,8 +34,9 @@ use crate::hardware::specs::SystemSpecs;
 use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::{relaunch_as_admin, FullHardwareSnapshot, HardwareController};
 use crate::tray::{
-    cancel_cool_shutdown, find_main_window_hwnd, is_window_shown_on_os, spawn_tray_thread,
-    start_cool_shutdown, CoolShutdownState, TraySpawnConfig, TrayUiNotification,
+    cancel_cool_shutdown, cloak_window_for_hidden_startup, find_main_window_hwnd,
+    is_window_shown_on_os, spawn_tray_thread, start_cool_shutdown, uncloak_window_for_show,
+    CoolShutdownState, TraySpawnConfig, TrayUiNotification,
 };
 use crate::ui::automation_tab::{render_automation_tab, AutomationUiAction};
 use crate::ui::custom_limits::{render_custom_limits_tab, PowerLimitUiAction};
@@ -72,6 +73,7 @@ pub struct LoqApp {
     refresh_rx: Receiver<FullHardwareSnapshot>,
     refresh_in_flight: Arc<AtomicBool>,
     dark_surface_applied: bool,
+    pending_start_minimized: bool,
     shared_power_mode: Arc<RwLock<Option<PowerMode>>>,
     cool_shutdown_state: Arc<RwLock<Option<CoolShutdownState>>>,
     cool_shutdown_default_mins: Arc<AtomicU64>,
@@ -159,6 +161,9 @@ impl LoqApp {
 
         let viewed_fan_mode = snap.gamezone_state.power_mode.unwrap_or(PowerMode::Balanced);
         let fan_curve = snap.active_fan_curve.clone();
+        if snap.is_elevated {
+            autostart::upgrade_legacy_task_if_needed();
+        }
         let autostart_mode = autostart::current_autostart_mode();
         let diagnostic_text = hw.build_probe_report();
 
@@ -178,6 +183,7 @@ impl LoqApp {
             refresh_rx,
             refresh_in_flight,
             dark_surface_applied: false,
+            pending_start_minimized: start_minimized,
             shared_power_mode,
             cool_shutdown_state,
             cool_shutdown_default_mins,
@@ -200,6 +206,11 @@ impl LoqApp {
             status_toast: None,
         };
         app.ensure_dark_win32_surface();
+        if start_minimized {
+            if let Some(hwnd) = find_main_window_hwnd() {
+                cloak_window_for_hidden_startup(hwnd);
+            }
+        }
         app
     }
 
@@ -507,6 +518,17 @@ impl eframe::App for LoqApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.ensure_dark_win32_surface();
 
+        // eframe 0.31 unconditionally calls window.set_visible(true) inside
+        // epi_integration::post_rendering() on Frame 1 right BEFORE flushing viewport commands.
+        // Cloak keeps Frame 1 100% invisible & off-taskbar, and emitting Visible(false) here
+        // guarantees eframe consumes it immediately at the end of Frame 1 and stays hidden in Tray.
+        if self.pending_start_minimized {
+            self.pending_start_minimized = false;
+            self.window_visible.store(false, Ordering::SeqCst);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            return;
+        }
+
         // Intercept window close button (X) to minimize to tray
         if ctx.input(|i| i.viewport().close_requested())
             && !self.allow_close
@@ -522,6 +544,9 @@ impl eframe::App for LoqApp {
         if !self.window_visible.load(Ordering::SeqCst) {
             let os_shown = find_main_window_hwnd().is_some_and(is_window_shown_on_os);
             if os_shown {
+                if let Some(hwnd) = find_main_window_hwnd() {
+                    uncloak_window_for_show(hwnd);
+                }
                 self.window_visible.store(true, Ordering::SeqCst);
                 self.telemetry_interval_ms
                     .store(self.config.ui.telemetry_interval_ms, Ordering::Relaxed);
