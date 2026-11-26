@@ -3,7 +3,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crossbeam_channel::unbounded;
 use parking_lot::RwLock;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
@@ -14,7 +13,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use loq_control::config::AppConfig;
-use loq_control::hardware::events::spawn_event_watchers;
 use loq_control::hardware::telemetry::{spawn_telemetry_thread, TelemetryStore};
 use loq_control::hardware::{build_probe_report, HardwareController};
 use loq_control::tray::{generate_icon_rgba, uncloak_window_for_show};
@@ -131,7 +129,6 @@ fn main() -> eframe::Result<()> {
     let window_visible = Arc::new(AtomicBool::new(!start_min));
     let dgpu_force_refresh = Arc::new(AtomicBool::new(false));
     let dgpu_nvml_paused = Arc::new(AtomicBool::new(false));
-    let (evt_tx, evt_rx) = unbounded();
 
     let _tel_handle = spawn_telemetry_thread(
         Arc::clone(&telemetry),
@@ -141,7 +138,6 @@ fn main() -> eframe::Result<()> {
         Arc::clone(&dgpu_nvml_paused),
         Arc::clone(&stop_flag),
     );
-    let _evt_handles = spawn_event_watchers(evt_tx, Arc::clone(&stop_flag));
 
     let (rgba, w, h) = generate_icon_rgba(None);
     let icon = egui::IconData {
@@ -173,7 +169,6 @@ fn main() -> eframe::Result<()> {
                 window_visible,
                 dgpu_force_refresh,
                 dgpu_nvml_paused,
-                evt_rx,
                 stop_flag,
                 start_min,
             )))

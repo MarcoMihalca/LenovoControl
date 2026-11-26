@@ -81,7 +81,7 @@ impl AlwaysOnUsbMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EnergyDrvState {
     pub available: bool,
     pub raw_battery_bits: u32,
