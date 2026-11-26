@@ -1,5 +1,8 @@
+use std::collections::BTreeMap;
+
 use thiserror::Error;
 
+use crate::hardware::gamezone::PowerMode;
 use crate::hardware::wmi_client::{WmiClient, WmiError, WmiValue};
 
 pub const CLASS_CAPABILITY_00: &str = "LENOVO_CAPABILITY_DATA_00";
@@ -111,10 +114,107 @@ pub fn read_capabilities_00(wmi: &WmiClient) -> Result<Vec<CapabilityFlag>, WmiE
     Ok(out)
 }
 
+/// Per-mode factory BIOS default power/thermal limits read directly from
+/// `LENOVO_CAPABILITY_DATA_01` (exact Lenovo Legion Toolkit `GodModeControllerV2` parity).
+/// Each map keys by the Custom-mode capability ID (e.g. `0x0102FF00`) -> BIOS default value
+/// snapped to the tunable `[min..=max]` range of Custom mode.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BiosModePresets {
+    pub quiet: BTreeMap<u32, u32>,
+    pub balanced: BTreeMap<u32, u32>,
+    pub performance: BTreeMap<u32, u32>,
+}
+
+impl BiosModePresets {
+    pub fn for_mode(&self, mode: PowerMode) -> Option<&BTreeMap<u32, u32>> {
+        match mode {
+            PowerMode::Quiet => Some(&self.quiet),
+            PowerMode::Balanced => Some(&self.balanced),
+            PowerMode::Performance => Some(&self.performance),
+            PowerMode::Custom => None,
+        }
+    }
+
+    pub fn has_any_for_mode(&self, mode: PowerMode) -> bool {
+        self.for_mode(mode).is_some_and(|m| !m.is_empty())
+    }
+}
+
+/// Replaces the `ModeID` byte (`bits 8..15`) of a Lenovo Gen 8 `LENOVO_CAPABILITY_DATA_01` ID,
+/// matching `GodModeControllerV2.AdjustCapabilityIdForPowerMode`:
+/// - `Quiet`       -> `0x01`
+/// - `Balanced`    -> `0x02`
+/// - `Performance` -> `0x03`
+/// - `Custom`      -> `0xFF`
+pub fn adjust_capability_id_for_mode(capability_id: u32, mode: PowerMode) -> u32 {
+    let mode_byte: u32 = match mode {
+        PowerMode::Quiet => 0x01,
+        PowerMode::Balanced => 0x02,
+        PowerMode::Performance => 0x03,
+        PowerMode::Custom => 0xFF,
+    };
+    (capability_id & 0xFFFF_00FF) | (mode_byte << 8)
+}
+
+/// Returns `true` for GPU capability IDs (`DeviceID == 0x02`) whose WMI writes are allowed to
+/// fail gracefully when the discrete GPU is sleeping or disconnected (`Hybrid-iGPU Only`).
+pub fn is_gpu_capability_id(id: u32) -> bool {
+    ((id >> 24) & 0xFF) == 0x02
+}
+
+/// Pure helper extracting per-mode BIOS preset defaults (`Quiet`, `Balanced`, `Performance`)
+/// from a raw `(IDs -> DefaultValue)` map read out of `LENOVO_CAPABILITY_DATA_01`.
+pub fn extract_bios_mode_presets(
+    specs: &[PowerLimitSpec],
+    raw_defaults: &BTreeMap<u32, u32>,
+) -> BiosModePresets {
+    let mut presets = BiosModePresets::default();
+    for spec in specs {
+        for mode in [PowerMode::Quiet, PowerMode::Balanced, PowerMode::Performance] {
+            let mode_id = adjust_capability_id_for_mode(spec.id, mode);
+            if let Some(&raw_val) = raw_defaults.get(&mode_id) {
+                let snapped = spec.snap_value(raw_val);
+                match mode {
+                    PowerMode::Quiet => {
+                        presets.quiet.insert(spec.id, snapped);
+                    }
+                    PowerMode::Balanced => {
+                        presets.balanced.insert(spec.id, snapped);
+                    }
+                    PowerMode::Performance => {
+                        presets.performance.insert(spec.id, snapped);
+                    }
+                    PowerMode::Custom => {}
+                }
+            }
+        }
+    }
+    presets
+}
+
 pub fn read_power_limits(wmi: &WmiClient) -> Result<Vec<PowerLimitSpec>, WmiError> {
+    Ok(read_power_limits_and_presets(wmi)?.0)
+}
+
+/// Reads both the Custom-mode tunable power/temperature limits AND the real BIOS default values
+/// for Quiet (`0x01`), Balanced (`0x02`), and Performance (`0x03`) in a single WMI pass.
+pub fn read_power_limits_and_presets(
+    wmi: &WmiClient,
+) -> Result<(Vec<PowerLimitSpec>, BiosModePresets), WmiError> {
     let rows = wmi.query_class(CLASS_CAPABILITY_01)?;
     let other_path = wmi.first_instance_path(CLASS_OTHER_METHOD).ok();
     let mut specs = Vec::new();
+    let mut raw_defaults = BTreeMap::new();
+
+    for r in &rows {
+        let id = r.get_u32("IDs").unwrap_or(0);
+        if id == 0 {
+            continue;
+        }
+        if let Ok(def_val) = r.get_u32("DefaultValue") {
+            raw_defaults.insert(id, def_val);
+        }
+    }
 
     for r in rows {
         let id = r.get_u32("IDs").unwrap_or(0);
@@ -160,7 +260,8 @@ pub fn read_power_limits(wmi: &WmiClient) -> Result<Vec<PowerLimitSpec>, WmiErro
     }
 
     specs.sort_by_key(|s| s.id);
-    Ok(specs)
+    let presets = extract_bios_mode_presets(&specs, &raw_defaults);
+    Ok((specs, presets))
 }
 
 pub fn get_feature_value(wmi: &WmiClient, instance_path: &str, id: u32) -> Result<u32, WmiError> {
@@ -311,5 +412,50 @@ mod tests {
         assert_eq!(spec.validate(48).unwrap(), 50);
         assert!(spec.validate(20).is_err());
         assert!(spec.validate(70).is_err());
+    }
+
+    #[test]
+    fn extracts_bios_quiet_balanced_performance_defaults() {
+        let spl = PowerLimitSpec {
+            id: 0x0102_FF00,
+            name: "CPU SPL".into(),
+            unit: "W",
+            min: 25,
+            max: 75,
+            step: 5,
+            default_value: 65,
+            current_value: 65,
+        };
+        let gpu_tgp = PowerLimitSpec {
+            id: 0x0202_FF00,
+            name: "GPU cTGP".into(),
+            unit: "W",
+            min: 55,
+            max: 115,
+            step: 5,
+            default_value: 95,
+            current_value: 95,
+        };
+        assert_eq!(adjust_capability_id_for_mode(0x0102_FF00, PowerMode::Quiet), 0x0102_0100);
+        assert_eq!(adjust_capability_id_for_mode(0x0102_FF00, PowerMode::Balanced), 0x0102_0200);
+        assert_eq!(adjust_capability_id_for_mode(0x0102_FF00, PowerMode::Performance), 0x0102_0300);
+        assert!(is_gpu_capability_id(0x0202_FF00));
+        assert!(!is_gpu_capability_id(0x0102_FF00));
+
+        let mut raw = BTreeMap::new();
+        raw.insert(0x0102_0100, 30);
+        raw.insert(0x0102_0200, 48); // snaps to 50
+        raw.insert(0x0102_0300, 65);
+        raw.insert(0x0202_0100, 60);
+        raw.insert(0x0202_0200, 85);
+        raw.insert(0x0202_0300, 115);
+
+        let presets = extract_bios_mode_presets(&[spl, gpu_tgp], &raw);
+        assert_eq!(presets.quiet.get(&0x0102_FF00), Some(&30));
+        assert_eq!(presets.balanced.get(&0x0102_FF00), Some(&50));
+        assert_eq!(presets.performance.get(&0x0102_FF00), Some(&65));
+        assert_eq!(presets.quiet.get(&0x0202_FF00), Some(&60));
+        assert_eq!(presets.balanced.get(&0x0202_FF00), Some(&85));
+        assert_eq!(presets.performance.get(&0x0202_FF00), Some(&115));
     }
 }

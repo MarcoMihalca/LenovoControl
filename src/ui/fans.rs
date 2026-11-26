@@ -126,7 +126,11 @@ pub enum FanUiAction {
     SetCoolShutdownMinutes(u64),
     StartCoolShutdownMinutes(u64),
     ApplyCurve(FanCurve),
+    OpenCustomLimitsEditor,
+    LoadBiosModePreset(PowerMode),
+    LoadSavedPreset { name: String },
     SavePreset { name: String, rpm: [u16; 10] },
+    DeleteSavedPreset { name: String },
     ResetToBiosDefault,
 }
 
@@ -470,7 +474,7 @@ pub fn render_fans_tab(
         ui.add_space(12.0);
 
         if let Some(ref ro_curve) = bios_preview {
-            // Read-only BIOS mode footer: offer 1-click copy into Custom editor
+            // Read-only BIOS mode footer: offer 1-click copy into Custom editor (fan curve + BIOS limits)
             ui.horizontal_wrapped(|ui| {
                 if icon_button(
                     ui,
@@ -479,10 +483,16 @@ pub fn render_fans_tab(
                     Some(ACCENT_CUSTOM),
                     true,
                 )
+                .on_hover_text(format!(
+                    "Copiază atât curba de ventilatoare cât și limitele de putere BIOS din '{}' în editorul Custom Mode.",
+                    viewed_mode.label()
+                ))
                 .clicked()
                 {
+                    let src_mode = *viewed_mode;
                     custom_curve.rpm_points = ro_curve.rpm_points;
                     custom_curve.sanitize_after_drag(9);
+                    actions.push(FanUiAction::LoadBiosModePreset(src_mode));
                     *viewed_mode = PowerMode::Custom;
                 }
                 if icon_button(ui, IconKind::Sliders, "Deschide Editor Custom", None, true)
@@ -492,7 +502,7 @@ pub fn render_fans_tab(
                 }
             });
         } else {
-            // Custom Mode Action Bar + Presets
+            // Custom Mode Action Bar + BIOS Mode Loader + Saved Presets
             ui.horizontal_wrapped(|ui| {
                 if icon_button(
                     ui,
@@ -510,20 +520,82 @@ pub fn render_fans_tab(
                     actions.push(FanUiAction::ResetToBiosDefault);
                 }
 
+                if active_mode == Some(PowerMode::Custom)
+                    && icon_button(
+                        ui,
+                        IconKind::Sliders,
+                        "Limite Putere & Profiluri",
+                        Some(ACCENT_CUSTOM),
+                        true,
+                    )
+                    .on_hover_text(
+                        "Deschide editorul de limite putere, preseturi BIOS și profiluri salvate pentru Custom Mode.",
+                    )
+                    .clicked()
+                {
+                    actions.push(FanUiAction::OpenCustomLimitsEditor);
+                }
+
                 ui.separator();
-                ui.label(RichText::new("Preseturi:").size(12.0).color(TEXT_MUTED));
-                for preset in &config.custom_presets {
-                    if ui.button(&preset.name).clicked() {
-                        custom_curve.rpm_points = preset.fan_rpm;
-                        custom_curve.sanitize_after_drag(9);
+                ui.label(RichText::new("Bază BIOS:").size(12.0).color(TEXT_MUTED));
+                for mode in [PowerMode::Quiet, PowerMode::Balanced, PowerMode::Performance] {
+                    if icon_button(ui, IconKind::Copy, mode.label(), Some(mode_color(mode)), true)
+                        .on_hover_text(format!(
+                            "Încarcă în Custom Mode curba de ventilatoare și limitele BIOS din '{}'.",
+                            mode.label()
+                        ))
+                        .clicked()
+                    {
+                        actions.push(FanUiAction::LoadBiosModePreset(mode));
                     }
                 }
             });
 
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Profiluri salvate:").size(12.0).color(TEXT_MUTED));
+                for preset in &config.custom_presets {
+                    let is_active = config
+                        .active_preset
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(&preset.name));
+                    let btn_text = if is_active {
+                        RichText::new(&preset.name).strong().color(ACCENT_CUSTOM)
+                    } else {
+                        RichText::new(&preset.name).color(TEXT_PRIMARY)
+                    };
+                    if ui
+                        .button(btn_text)
+                        .on_hover_text(
+                            "Încarcă curba de ventilatoare (și limitele de putere salvate, dacă există) din acest profil.",
+                        )
+                        .clicked()
+                    {
+                        actions.push(FanUiAction::LoadSavedPreset {
+                            name: preset.name.clone(),
+                        });
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("×").size(11.5).color(ACCENT_PERFORMANCE),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text(format!("Șterge profilul '{}'", preset.name))
+                        .clicked()
+                    {
+                        actions.push(FanUiAction::DeleteSavedPreset {
+                            name: preset.name.clone(),
+                        });
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new("Salvează curba ca preset:")
+                    RichText::new("Salvează profil custom (curbă + limite):")
                         .size(12.0)
                         .color(TEXT_MUTED),
                 );
@@ -533,12 +605,30 @@ pub fn render_fans_tab(
                         .desired_width(180.0),
                 );
                 let can_save = !new_preset_name.trim().is_empty();
-                if icon_button(ui, IconKind::Save, "Salvează", None, can_save).clicked() {
+                if icon_button(ui, IconKind::Save, "Salvează", Some(ACCENT_QUIET), can_save)
+                    .clicked()
+                {
                     actions.push(FanUiAction::SavePreset {
                         name: new_preset_name.trim().to_string(),
                         rpm: custom_curve.rpm_points,
                     });
                     new_preset_name.clear();
+                }
+                if let Some(ref active) = config.active_preset {
+                    if icon_button(
+                        ui,
+                        IconKind::Check,
+                        &format!("Actualizează '{active}'"),
+                        Some(ACCENT_CUSTOM),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.push(FanUiAction::SavePreset {
+                            name: active.clone(),
+                            rpm: custom_curve.rpm_points,
+                        });
+                    }
                 }
             });
 

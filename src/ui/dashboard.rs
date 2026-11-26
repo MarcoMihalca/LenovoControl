@@ -585,14 +585,15 @@ fn render_cpu_card(ui: &mut Ui, telemetry: &TelemetryStore) {
                     .color(TEXT_PRIMARY),
             );
             ui.add_space(6.0);
+            let cpu_meta = match latest.cpu_power_watts {
+                Some(w) => format!("{} MHz   ·   {:.1} W", latest.cpu_freq_mhz, w),
+                None => format!("{} MHz", latest.cpu_freq_mhz),
+            };
             ui.label(
-                RichText::new(format!(
-                    "{} MHz   ·   RAM {:.1}/{:.1} GB",
-                    latest.cpu_freq_mhz, latest.ram_used_gb, latest.ram_total_gb
-                ))
-                .monospace()
-                .size(11.5)
-                .color(TEXT_MUTED),
+                RichText::new(cpu_meta)
+                    .monospace()
+                    .size(11.5)
+                    .color(TEXT_MUTED),
             );
         },
     );

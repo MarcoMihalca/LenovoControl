@@ -37,6 +37,12 @@ const MAX_HISTORY: usize = 180;
 
 /// Standard Windows GUID_DEVICE_BATTERY: {72631E54-78A4-11D0-BCF7-00AA00B7B32A}
 const GUID_DEVICE_BATTERY: GUID = GUID::from_u128(0x7263_1e54_78a4_11d0_bcf7_00aa_00b7_b32a);
+/// Standard Windows GUID_DEVICE_ENERGY_METER: {45BD8344-7ED6-49CF-A440-C276C933B053}
+const GUID_DEVICE_ENERGY_METER: GUID = GUID::from_u128(0x45bd_8344_7ed6_49cf_a440_c276_c933_b053);
+const IOCTL_EMI_GET_VERSION: u32 = 0x0022_4000;
+const IOCTL_EMI_GET_METADATA_SIZE: u32 = 0x0022_4004;
+const IOCTL_EMI_GET_METADATA: u32 = 0x0022_4008;
+const IOCTL_EMI_GET_MEASUREMENT: u32 = 0x0022_400C;
 const IOCTL_DISK_PERFORMANCE: u32 = 0x0007_0020;
 const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
 const STORAGE_DEVICE_TEMPERATURE_PROPERTY: u32 = 51;
@@ -107,6 +113,7 @@ pub struct TelemetrySnapshot {
     pub fan2_rpm: u32,
     pub cpu_usage_pct: f32,
     pub cpu_freq_mhz: u64,
+    pub cpu_power_watts: Option<f32>,
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
     pub ram_available_gb: f32,
@@ -405,6 +412,344 @@ fn compute_cpu_usage_pct(prev: (u64, u64, u64), curr: (u64, u64, u64)) -> f32 {
     ((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
 }
 
+/// Parses a Windows `EMI_METADATA_V2` buffer (returned by `IOCTL_EMI_GET_METADATA` on
+/// `GUID_DEVICE_ENERGY_METER`, e.g. inbox Microsoft `amdppm.sys` / `intelppm.sys` RAPL)
+/// and returns `(channel_count, package_channel_index)` for the CPU package energy counter
+/// (`RAPL_Package0_PKG` or equivalent `*PKG*` picowatt-hour channel).
+pub fn parse_emi_v2_package_channel(meta: &[u8]) -> Option<(usize, usize)> {
+    // EMI_METADATA_V2 header: HardwareOEM[16] (32B) + HardwareModel[16] (32B) +
+    // HardwareRevision (2B) + ChannelCount (2B) = 68 bytes.
+    if meta.len() < 68 {
+        return None;
+    }
+    let channel_count = u16::from_le_bytes([meta[66], meta[67]]) as usize;
+    if channel_count == 0 || channel_count > 64 {
+        return None;
+    }
+
+    let mut off = 68usize;
+    let mut fallback: Option<usize> = None;
+
+    for idx in 0..channel_count {
+        if off + 6 > meta.len() {
+            break;
+        }
+        let unit = u32::from_le_bytes([meta[off], meta[off + 1], meta[off + 2], meta[off + 3]]);
+        let name_size = u16::from_le_bytes([meta[off + 4], meta[off + 5]]) as usize;
+        let name_start = off + 6;
+        let name_end = name_start.saturating_add(name_size);
+        if name_end > meta.len() {
+            break;
+        }
+
+        // EmiMeasurementUnitPicowattHours == 0
+        if unit == 0 && name_size >= 2 {
+            let utf16: Vec<u16> = meta[name_start..name_end]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&u| u != 0)
+                .collect();
+            let name = String::from_utf16_lossy(&utf16);
+            let upper = name.to_ascii_uppercase();
+            if upper.ends_with("_PKG") || upper == "PKG" || upper == "PACKAGE" {
+                return Some((channel_count, idx));
+            }
+            if fallback.is_none()
+                && (upper.contains("PKG") || upper.contains("PACKAGE"))
+                && !upper.contains("CORE")
+            {
+                fallback = Some(idx);
+            }
+        }
+        off = name_end;
+    }
+
+    fallback.map(|idx| (channel_count, idx))
+}
+
+/// Converts two consecutive Windows EMI `AbsoluteEnergy` (picowatt-hours) and `AbsoluteTime`
+/// (100-nanosecond ticks) samples into average CPU package power draw in Watts.
+pub fn compute_emi_watts(
+    prev_pwh: u64,
+    prev_time_100ns: u64,
+    curr_pwh: u64,
+    curr_time_100ns: u64,
+) -> Option<f32> {
+    let d_energy = curr_pwh.checked_sub(prev_pwh)?;
+    let d_time_100ns = curr_time_100ns.checked_sub(prev_time_100ns)?;
+    let dt_sec = d_time_100ns as f64 / 10_000_000.0;
+    if dt_sec < 0.05 {
+        return None;
+    }
+    // 1 W = 1 J/s = (1 / 3600) Wh = (1e12 / 3600) pWh/s
+    let watts = (d_energy as f64 * 3_600.0 / 1_000_000_000_000.0) / dt_sec;
+    if !watts.is_finite() || !(0.0..=300.0).contains(&watts) {
+        return None;
+    }
+    Some(watts as f32)
+}
+
+/// Pure-Win32 zero-driver CPU package power monitor backed by Microsoft's inbox
+/// Energy Meter Interface (`GUID_DEVICE_ENERGY_METER` / `amdppm.sys` hardware RAPL).
+struct CpuPowerMonitor {
+    handle: Option<windows::Win32::Foundation::HANDLE>,
+    channel_count: usize,
+    pkg_channel: usize,
+    prev_sample: Option<(u64, u64)>,
+    last_watts: Option<f32>,
+    last_probe_attempt: Option<Instant>,
+}
+
+impl Drop for CpuPowerMonitor {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl CpuPowerMonitor {
+    fn new() -> Self {
+        let mut mon = Self {
+            handle: None,
+            channel_count: 0,
+            pkg_channel: 0,
+            prev_sample: None,
+            last_watts: None,
+            last_probe_attempt: None,
+        };
+        mon.try_open();
+        mon
+    }
+
+    fn close(&mut self) {
+        if let Some(h) = self.handle.take() {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+        self.channel_count = 0;
+        self.pkg_channel = 0;
+        self.prev_sample = None;
+    }
+
+    fn try_open(&mut self) {
+        self.last_probe_attempt = Some(Instant::now());
+        if let Some((handle, channel_count, pkg_channel)) = open_emi_package_device() {
+            self.handle = Some(handle);
+            self.channel_count = channel_count;
+            self.pkg_channel = pkg_channel;
+            self.prev_sample = read_emi_channel_raw(handle, channel_count, pkg_channel);
+        }
+    }
+
+    fn sample(&mut self) -> Option<f32> {
+        if self.handle.is_none() {
+            let can_retry = self
+                .last_probe_attempt
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
+            if can_retry {
+                self.try_open();
+            }
+            return None;
+        }
+
+        let handle = self.handle?;
+        let Some((curr_e, curr_t)) =
+            read_emi_channel_raw(handle, self.channel_count, self.pkg_channel)
+        else {
+            self.close();
+            self.last_watts = None;
+            return None;
+        };
+
+        let Some((prev_e, prev_t)) = self.prev_sample else {
+            self.prev_sample = Some((curr_e, curr_t));
+            return self.last_watts;
+        };
+
+        // Wait until at least 50 ms of hardware EMI ticks elapsed before updating baseline
+        let dt_100ns = curr_t.saturating_sub(prev_t);
+        if curr_t >= prev_t && dt_100ns < 500_000 {
+            return self.last_watts;
+        }
+
+        self.prev_sample = Some((curr_e, curr_t));
+        match compute_emi_watts(prev_e, prev_t, curr_e, curr_t) {
+            Some(w) => {
+                self.last_watts = Some(w);
+                Some(w)
+            }
+            None => {
+                self.last_watts = None;
+                None
+            }
+        }
+    }
+}
+
+fn open_emi_package_device() -> Option<(windows::Win32::Foundation::HANDLE, usize, usize)> {
+    unsafe {
+        let hdev = SetupDiGetClassDevsW(
+            Some(&GUID_DEVICE_ENERGY_METER),
+            PCWSTR::null(),
+            None,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+        .ok()?;
+
+        struct DevInfoGuard(windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO);
+        impl Drop for DevInfoGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = SetupDiDestroyDeviceInfoList(self.0);
+                }
+            }
+        }
+        let _guard = DevInfoGuard(hdev);
+
+        for idx in 0..64u32 {
+            let mut iface = SP_DEVICE_INTERFACE_DATA {
+                cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+                ..Default::default()
+            };
+            if SetupDiEnumDeviceInterfaces(
+                hdev,
+                None,
+                &GUID_DEVICE_ENERGY_METER,
+                idx,
+                &mut iface,
+            )
+            .is_err()
+            {
+                break;
+            }
+
+            let mut needed = 0u32;
+            let _ =
+                SetupDiGetDeviceInterfaceDetailW(hdev, &iface, None, 0, Some(&mut needed), None);
+            if needed < size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32 {
+                continue;
+            }
+
+            let mut buf = vec![0u8; needed as usize];
+            let detail_ptr = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+            (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+            if SetupDiGetDeviceInterfaceDetailW(
+                hdev,
+                &iface,
+                Some(detail_ptr),
+                needed,
+                None,
+                None,
+            )
+            .is_err()
+            {
+                continue;
+            }
+
+            let path_ptr = &(*detail_ptr).DevicePath as *const u16;
+            let Ok(handle) = CreateFileW(
+                PCWSTR(path_ptr),
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            ) else {
+                continue;
+            };
+
+            let mut ver = 0u16;
+            let mut returned = 0u32;
+            let ver_ok = DeviceIoControl(
+                handle,
+                IOCTL_EMI_GET_VERSION,
+                None,
+                0,
+                Some(&mut ver as *mut u16 as *mut _),
+                size_of::<u16>() as u32,
+                Some(&mut returned),
+                None,
+            )
+            .is_ok();
+            if !ver_ok || ver != 2 {
+                let _ = CloseHandle(handle);
+                continue;
+            }
+
+            let mut meta_size = 0u32;
+            let sz_ok = DeviceIoControl(
+                handle,
+                IOCTL_EMI_GET_METADATA_SIZE,
+                None,
+                0,
+                Some(&mut meta_size as *mut u32 as *mut _),
+                size_of::<u32>() as u32,
+                Some(&mut returned),
+                None,
+            )
+            .is_ok();
+            if !sz_ok || !(68..=65_536).contains(&meta_size) {
+                let _ = CloseHandle(handle);
+                continue;
+            }
+
+            let mut meta = vec![0u8; meta_size as usize];
+            let meta_ok = DeviceIoControl(
+                handle,
+                IOCTL_EMI_GET_METADATA,
+                None,
+                0,
+                Some(meta.as_mut_ptr() as *mut _),
+                meta_size,
+                Some(&mut returned),
+                None,
+            )
+            .is_ok();
+            if meta_ok {
+                if let Some((ch_count, pkg_ch)) =
+                    parse_emi_v2_package_channel(&meta[..returned as usize])
+                {
+                    return Some((handle, ch_count, pkg_ch));
+                }
+            }
+            let _ = CloseHandle(handle);
+        }
+        None
+    }
+}
+
+fn read_emi_channel_raw(
+    handle: windows::Win32::Foundation::HANDLE,
+    channel_count: usize,
+    pkg_channel: usize,
+) -> Option<(u64, u64)> {
+    let mut buf = vec![0u8; channel_count * 16];
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_EMI_GET_MEASUREMENT,
+            None,
+            0,
+            Some(buf.as_mut_ptr() as *mut _),
+            buf.len() as u32,
+            Some(&mut returned),
+            None,
+        )
+        .is_ok()
+    };
+    let off = pkg_channel * 16;
+    if !ok || (returned as usize) < off + 16 {
+        return None;
+    }
+    let energy = u64::from_le_bytes(buf[off..off + 8].try_into().ok()?);
+    let abs_time = u64::from_le_bytes(buf[off + 8..off + 16].try_into().ok()?);
+    Some((energy, abs_time))
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct DiskPerfRaw {
@@ -668,6 +1013,7 @@ pub fn spawn_telemetry_thread(
                 .as_ref()
                 .and_then(|c| c.first_instance_path(CLASS_OTHER_METHOD).ok());
             let mut igpu_monitor = IgpuMonitor::new();
+            let mut cpu_power_monitor = CpuPowerMonitor::new();
             let mut pnp_monitor = DgpuPnpMonitor::new();
             let mut nvml: Option<Nvml> = None;
             let mut cached_dgpu_name: Option<String> = None;
@@ -843,6 +1189,8 @@ pub fn spawn_telemetry_thread(
 
                 // Integrated GPU (AMD Radeon 760M) live utilization & VRAM via passive DXGI + PDH
                 let igpu_tel = igpu_monitor.sample(None);
+                // Native CPU Package power draw (W) via Windows inbox EMI / RAPL (`amdppm.sys`)
+                let cpu_power_watts = cpu_power_monitor.sample();
 
                 let snap = TelemetrySnapshot {
                     cpu_temp_c: cpu_temp,
@@ -851,6 +1199,7 @@ pub fn spawn_telemetry_thread(
                     fan2_rpm: fan2,
                     cpu_usage_pct: cpu_usage,
                     cpu_freq_mhz: cpu_freq,
+                    cpu_power_watts,
                     ram_used_gb,
                     ram_total_gb,
                     ram_available_gb,
@@ -888,6 +1237,36 @@ mod tests {
         // kernel includes idle: delta_idle=750, delta_kernel=850 (100 busy kernel), delta_user=150 => total=1000, busy=250 => 25%
         let pct = compute_cpu_usage_pct((1000, 2000, 500), (1750, 2850, 650));
         assert!((pct - 25.0).abs() < 0.01, "expected ~25%, got {pct}");
+    }
+
+    #[test]
+    fn emi_v2_metadata_parses_amd_rapl_package_channel_and_watts() {
+        // Exact EMI_METADATA_V2 structure captured from AMD Ryzen 5 7640HS (amdppm.sys)
+        let mut meta = vec![0u8; 68];
+        meta[64..66].copy_from_slice(&1u16.to_le_bytes()); // HardwareRevision = 1
+        meta[66..68].copy_from_slice(&2u16.to_le_bytes()); // ChannelCount = 2
+
+        for name in ["RAPL_Package0_Core0_CORE", "RAPL_Package0_PKG"] {
+            meta.extend_from_slice(&0u32.to_le_bytes()); // EmiMeasurementUnitPicowattHours
+            let mut utf16 = Vec::with_capacity(100);
+            for u in name.encode_utf16() {
+                utf16.extend_from_slice(&u.to_le_bytes());
+            }
+            utf16.resize(100, 0);
+            meta.extend_from_slice(&(utf16.len() as u16).to_le_bytes());
+            meta.extend_from_slice(&utf16);
+        }
+
+        // Must pick index 1 (`RAPL_Package0_PKG`), never index 0 (`Core0_CORE`)
+        assert_eq!(parse_emi_v2_package_channel(&meta), Some((2, 1)));
+
+        // 1 second elapsed (10_000_000 ticks), 25 W => 25 * 1e12 / 3600 = 6_944_444_444 pWh
+        let w = compute_emi_watts(1_000_000, 5_000_000, 1_000_000 + 6_944_444_444, 15_000_000)
+            .expect("valid watts");
+        assert!((w - 25.0).abs() < 0.01, "expected 25.0 W, got {w}");
+        // Counter wrap / backwards time must safely return None
+        assert_eq!(compute_emi_watts(200, 10_000_000, 100, 20_000_000), None);
+        assert_eq!(compute_emi_watts(100, 10_000_000, 200, 10_100_000), None); // <50ms
     }
 
     #[test]
