@@ -28,7 +28,9 @@ use crate::hardware::energy_drv::{AlwaysOnUsbMode, BatteryChargeMode, EnergyDrvE
 use crate::hardware::fan::{FanCurve, FanError, FanTableRow};
 use crate::hardware::gamezone::{GameZone, GameZoneCapabilities, GameZoneState, GpuWorkingMode, PowerMode};
 use crate::hardware::lighting::{KeyboardBacklightInfo, WhiteKeyboardBacklight};
-use crate::hardware::power_limits::{CapabilityFlag, PowerLimitError, PowerLimitSpec};
+use crate::hardware::power_limits::{
+    BiosModePresets, CapabilityFlag, PowerLimitError, PowerLimitSpec,
+};
 use crate::hardware::wmi_client::{WmiClient, WmiError};
 
 #[derive(Debug, Error)]
@@ -48,6 +50,13 @@ pub enum HardwareError {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct CustomProfileApplyResult {
+    pub applied_limits: Vec<(u32, u32)>,
+    pub fan_full_speed: Option<bool>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct FullHardwareSnapshot {
     pub is_elevated: bool,
     pub on_ac: bool,
@@ -58,6 +67,7 @@ pub struct FullHardwareSnapshot {
     pub bios_default_curve: FanCurve,
     pub capability_flags: Vec<CapabilityFlag>,
     pub power_limits: Vec<PowerLimitSpec>,
+    pub bios_mode_presets: BiosModePresets,
     pub energy_state: EnergyDrvState,
     pub keyboard_backlight: KeyboardBacklightInfo,
     pub display: DisplayInfo,
@@ -204,6 +214,7 @@ impl HardwareController {
             default_curve,
             cap_flags,
             power_limits,
+            bios_mode_presets,
             keyboard_backlight,
         )) = self.with_wmi(move |wmi| {
             let (mut gz_caps, mut gz_state) = if let Ok(gz) = GameZone::open(wmi) {
@@ -244,7 +255,8 @@ impl HardwareController {
                 };
 
             let cap_flags = power_limits::read_capabilities_00(wmi).unwrap_or_default();
-            let power_limits = power_limits::read_power_limits(wmi).unwrap_or_default();
+            let (power_limits, bios_mode_presets) =
+                power_limits::read_power_limits_and_presets(wmi).unwrap_or_default();
             let keyboard_backlight = lighting::read_keyboard_backlight(wmi);
             Ok((
                 gz_caps,
@@ -254,6 +266,7 @@ impl HardwareController {
                 default_curve,
                 cap_flags,
                 power_limits,
+                bios_mode_presets,
                 keyboard_backlight,
             ))
         }) {
@@ -265,6 +278,7 @@ impl HardwareController {
             snap.active_fan_curve = default_curve;
             snap.capability_flags = cap_flags;
             snap.power_limits = power_limits;
+            snap.bios_mode_presets = bios_mode_presets;
             snap.keyboard_backlight = keyboard_backlight;
         }
 
@@ -399,6 +413,80 @@ impl HardwareController {
             }
             let applied = power_limits::set_power_limit(wmi, &spec, value)?;
             Ok(applied)
+        })
+    }
+
+    /// Atomically applies a complete Custom Mode profile (matching LLT `GodModeControllerV2`):
+    /// switches to Custom Mode once, applies all power/temperature limits (gracefully tolerating
+    /// GPU limit failures when dGPU is sleeping/disconnected), and optionally applies either
+    /// Fan Full Speed or the 10-step custom fan curve.
+    pub fn apply_custom_profile(
+        &self,
+        limits: &[(PowerLimitSpec, u32)],
+        curve: Option<&FanCurve>,
+        bios_ladder: &[u16; 10],
+        fan_full_speed: Option<bool>,
+    ) -> Result<CustomProfileApplyResult, HardwareError> {
+        if !telemetry::read_ac_online() {
+            return Err(HardwareError::RequiresAc("Profilul Custom Mode"));
+        }
+        let custom_code = *self.custom_mode_code.lock().unwrap();
+        let limits = limits.to_vec();
+        let curve = curve.cloned();
+        let ladder = *bios_ladder;
+
+        self.with_wmi(move |wmi| {
+            let gz = GameZone::open(wmi)?;
+            if gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) != Some(PowerMode::Custom) {
+                gz.set_power_mode(PowerMode::Custom, custom_code)?;
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+
+            let mut applied_limits = Vec::with_capacity(limits.len());
+            let mut warnings = Vec::new();
+            for (spec, val) in limits {
+                match power_limits::set_power_limit(wmi, &spec, val) {
+                    Ok(actual) => applied_limits.push((spec.id, actual)),
+                    Err(err) => {
+                        if power_limits::is_gpu_capability_id(spec.id) {
+                            warnings.push(format!("{} (dGPU inactiv): {}", spec.name, err));
+                        } else {
+                            warnings.push(format!("{}: {}", spec.name, err));
+                        }
+                    }
+                }
+            }
+
+            let mut final_full_speed = None;
+            if let Some(fs) = fan_full_speed {
+                if fs {
+                    if let Err(err) = power_limits::set_fan_full_speed_other(wmi, true) {
+                        warnings.push(format!("Fan Full Speed: {err}"));
+                    } else {
+                        final_full_speed = Some(true);
+                    }
+                } else {
+                    let _ = power_limits::set_fan_full_speed_other(wmi, false);
+                    final_full_speed = Some(false);
+                    if let Some(ref c) = curve {
+                        if let Err(err) = fan::apply_fan_curve(wmi, c, &ladder) {
+                            warnings.push(format!("Curbă ventilatoare: {err}"));
+                        }
+                    }
+                }
+            } else if let Some(ref c) = curve {
+                let _ = power_limits::set_fan_full_speed_other(wmi, false);
+                final_full_speed = Some(false);
+                if let Err(err) = fan::apply_fan_curve(wmi, c, &ladder) {
+                    warnings.push(format!("Curbă ventilatoare: {err}"));
+                }
+            }
+
+            Ok(CustomProfileApplyResult {
+                applied_limits,
+                fan_full_speed: final_full_speed,
+                warnings,
+            })
         })
     }
 
@@ -650,9 +738,27 @@ impl HardwareController {
             snap.power_limits.len()
         ));
         for p in &snap.power_limits {
+            let q = snap
+                .bios_mode_presets
+                .quiet
+                .get(&p.id)
+                .map(|v| format!("{v}{}", p.unit))
+                .unwrap_or_else(|| "-".into());
+            let b = snap
+                .bios_mode_presets
+                .balanced
+                .get(&p.id)
+                .map(|v| format!("{v}{}", p.unit))
+                .unwrap_or_else(|| "-".into());
+            let pf = snap
+                .bios_mode_presets
+                .performance
+                .get(&p.id)
+                .map(|v| format!("{v}{}", p.unit))
+                .unwrap_or_else(|| "-".into());
             out.push_str(&format!(
-                "  [0x{:08X}] {}: current={}{} (min={}, max={}, step={}, default={})\n",
-                p.id, p.name, p.current_value, p.unit, p.min, p.max, p.step, p.default_value
+                "  [0x{:08X}] {}: current={}{} (min={}, max={}, step={}, def={} | BIOS Q={}, B={}, P={})\n",
+                p.id, p.name, p.current_value, p.unit, p.min, p.max, p.step, p.default_value, q, b, pf
             ));
         }
 

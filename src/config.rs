@@ -168,6 +168,41 @@ pub struct CustomPreset {
     pub fan_rpm: [u16; 10],
     #[serde(default)]
     pub power_limits: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub fan_full_speed: bool,
+}
+
+impl CustomPreset {
+    /// Encodes numeric capability IDs (e.g. `0x0102FF00`) as readable canonical hex strings for TOML.
+    pub fn encode_limit_id(id: u32) -> String {
+        format!("0x{id:08X}")
+    }
+
+    /// Parses a stored capability ID key (`"0x0102FF00"` or decimal) back into its `u32` ID.
+    pub fn decode_limit_id(key: &str) -> Option<u32> {
+        let trimmed = key.trim();
+        if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            u32::from_str_radix(hex, 16).ok()
+        } else {
+            trimmed.parse::<u32>().ok()
+        }
+    }
+
+    pub fn limits_from_id_map(map: &BTreeMap<u32, u32>) -> BTreeMap<String, u32> {
+        map.iter()
+            .map(|(&id, &val)| (Self::encode_limit_id(id), val))
+            .collect()
+    }
+
+    pub fn limits_to_id_map(&self) -> BTreeMap<u32, u32> {
+        self.power_limits
+            .iter()
+            .filter_map(|(k, &v)| Self::decode_limit_id(k).map(|id| (id, v)))
+            .collect()
+    }
 }
 
 fn default_true() -> bool {
@@ -242,16 +277,19 @@ impl Default for AppConfig {
                     name: "Silent Custom".to_string(),
                     fan_rpm: [0, 1400, 1700, 1900, 2200, 2500, 2900, 3500, 4300, 5200],
                     power_limits: BTreeMap::new(),
+                    fan_full_speed: false,
                 },
                 CustomPreset {
                     name: "Balanced Cool".to_string(),
                     fan_rpm: [1400, 1700, 1900, 2500, 2700, 2900, 3100, 3500, 4500, 5200],
                     power_limits: BTreeMap::new(),
+                    fan_full_speed: false,
                 },
                 CustomPreset {
                     name: "Aggressive Gaming".to_string(),
                     fan_rpm: [1900, 2200, 2500, 2900, 3300, 3700, 4100, 4500, 5000, 5200],
                     power_limits: BTreeMap::new(),
+                    fan_full_speed: false,
                 },
             ],
             active_preset: Some("Balanced Cool".to_string()),
@@ -286,6 +324,43 @@ impl AppConfig {
         Ok(toml::from_str(&content)?)
     }
 
+    /// Inserts or updates a named Custom Mode preset (case-insensitive match) and marks it active.
+    pub fn upsert_custom_preset(&mut self, preset: CustomPreset) {
+        let target_name = preset.name.trim().to_string();
+        if target_name.is_empty() {
+            return;
+        }
+        let mut stored = preset;
+        stored.name = target_name.clone();
+        if let Some(existing) = self
+            .custom_presets
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&target_name))
+        {
+            *existing = stored;
+        } else {
+            self.custom_presets.push(stored);
+        }
+        self.active_preset = Some(target_name);
+    }
+
+    /// Removes a Custom Mode preset by name and clears `active_preset` if it matched.
+    pub fn delete_custom_preset(&mut self, name: &str) -> bool {
+        let before = self.custom_presets.len();
+        self.custom_presets
+            .retain(|p| !p.name.eq_ignore_ascii_case(name));
+        let removed = self.custom_presets.len() < before;
+        if removed
+            && self
+                .active_preset
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(name))
+        {
+            self.active_preset = None;
+        }
+        removed
+    }
+
     pub fn save(&self) -> Result<PathBuf, ConfigError> {
         let path = Self::config_path()?;
         if let Some(parent) = path.parent() {
@@ -310,5 +385,36 @@ mod tests {
         assert_eq!(parsed.automation.on_battery.power_mode, Some(PowerMode::Quiet));
         assert_eq!(parsed.automation.on_ac.refresh_rate_hz, Some(144));
         assert_eq!(parsed.custom_presets.len(), 3);
+    }
+
+    #[test]
+    fn custom_preset_limits_encoding_upsert_and_delete() {
+        let mut cfg = AppConfig::default();
+        let mut ids = BTreeMap::new();
+        ids.insert(0x0102_FF00, 45);
+        ids.insert(0x0202_FF00, 95);
+
+        let preset = CustomPreset {
+            name: "Gaming 45W".into(),
+            fan_rpm: [1400, 1700, 2000, 2400, 2800, 3200, 3600, 4200, 4700, 5200],
+            power_limits: CustomPreset::limits_from_id_map(&ids),
+            fan_full_speed: false,
+        };
+        assert_eq!(preset.limits_to_id_map(), ids);
+
+        cfg.upsert_custom_preset(preset.clone());
+        assert_eq!(cfg.custom_presets.len(), 4);
+        assert_eq!(cfg.active_preset.as_deref(), Some("Gaming 45W"));
+
+        // Case-insensitive overwrite updates in-place instead of duplicating
+        let mut updated = preset;
+        updated.fan_full_speed = true;
+        cfg.upsert_custom_preset(updated);
+        assert_eq!(cfg.custom_presets.len(), 4);
+        assert!(cfg.custom_presets[3].fan_full_speed);
+
+        assert!(cfg.delete_custom_preset("gaming 45w"));
+        assert_eq!(cfg.custom_presets.len(), 3);
+        assert_eq!(cfg.active_preset, None);
     }
 }
