@@ -1,5 +1,6 @@
 use egui::{RichText, Ui};
 
+use crate::hardware::dgpu::DgpuPowerState;
 use crate::hardware::energy_drv::{AlwaysOnUsbMode, BatteryChargeMode};
 use crate::hardware::gamezone::GpuWorkingMode;
 use crate::hardware::lighting::WhiteKeyboardBacklight;
@@ -7,9 +8,9 @@ use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::FullHardwareSnapshot;
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    card_frame, labeled_toggle, page_header, segmented_button, status_badge, toggle_switch,
-    well_frame, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN, TEXT_MUTED,
-    TEXT_PRIMARY,
+    card_frame, icon_button, labeled_toggle, page_header, segmented_button, status_badge,
+    toggle_switch, well_frame, ACCENT_CUSTOM, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET,
+    ACCENT_WARN, TEXT_MUTED, TEXT_PRIMARY,
 };
 
 #[derive(Debug, Clone)]
@@ -24,12 +25,16 @@ pub enum HardwareUiAction {
     SetRefreshRate(u32),
     SetOverdrive(bool),
     RequestGpuMode(GpuWorkingMode),
+    KillAllDgpuApps,
+    KillDgpuProcess { pid: u32, name: String },
+    RestartDgpu,
 }
 
 pub fn render_hardware_tab(
     ui: &mut Ui,
     hw: &FullHardwareSnapshot,
     telemetry: &TelemetryStore,
+    dgpu_restarting: bool,
     actions: &mut Vec<HardwareUiAction>,
 ) {
     page_header(
@@ -319,7 +324,201 @@ pub fn render_hardware_tab(
 
     ui.add_space(10.0);
 
-    // 4. White Keyboard Backlight (Off / Low / High) — only shown when hardware supports it
+    // 4. Dedicated GPU (dGPU) Live State, Running Apps & Restart / Kill Controls
+    let dgpu = &telemetry.latest.dgpu;
+    let is_mux_only = hw.gamezone_state.gpu_mode == Some(GpuWorkingMode::DGpuOnly);
+    let killable_count = dgpu.processes.iter().filter(|p| p.killable).count();
+    let (dgpu_badge, dgpu_col, dgpu_desc) = match dgpu.state {
+        DgpuPowerState::PoweredOff => {
+            if !dgpu.pnp_present {
+                (
+                    "Oprit (iGPU Only)".to_string(),
+                    ACCENT_OK,
+                    "Placa video dedicată NVIDIA este deconectată electric (0 W consum).",
+                )
+            } else {
+                (
+                    "Oprit (D3 Sleep)".to_string(),
+                    ACCENT_OK,
+                    "Placa video dedicată este în sleep D3Cold (0 W) — nicio aplicație activă.",
+                )
+            }
+        }
+        DgpuPowerState::Inactive => (
+            "Inactiv (Fără aplicații)".to_string(),
+            ACCENT_QUIET,
+            "dGPU este alimentat (D0), dar nicio aplicație nu îl folosește. Poți folosi Restart dGPU dacă rămâne treaz.",
+        ),
+        DgpuPowerState::Active => (
+            format!("Activ ({} aplicații)", dgpu.processes.len()),
+            ACCENT_CUSTOM,
+            "Placa video dedicată rulează aplicațiile de mai jos. Oprește-le sau dă Restart dGPU pentru a economisi baterie.",
+        ),
+        DgpuPowerState::MonitorConnected => (
+            "Monitor extern conectat".to_string(),
+            ACCENT_WARN,
+            "Un monitor extern este conectat direct la ieșirea dGPU, deci placa rămâne activă.",
+        ),
+    };
+
+    card_frame().show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            draw_icon(ui, IconKind::Power, 15.0, dgpu_col);
+            ui.label(
+                RichText::new(format!(
+                    "Control dGPU — {}",
+                    dgpu.name.as_deref().unwrap_or("NVIDIA GeForce RTX")
+                ))
+                .size(13.5)
+                .strong()
+                .color(TEXT_PRIMARY),
+            );
+            status_badge(ui, &dgpu_badge, dgpu_col);
+            if dgpu.active {
+                if let Some(t) = dgpu.temp_c {
+                    status_badge(ui, &format!("{t} °C"), TEXT_MUTED);
+                }
+                if let Some(w) = dgpu.power_watts {
+                    status_badge(ui, &format!("{w:.1} W"), TEXT_MUTED);
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.label(RichText::new(dgpu_desc).size(11.5).color(TEXT_MUTED));
+        ui.add_space(8.0);
+
+        ui.horizontal_wrapped(|ui| {
+            let kill_lbl = if killable_count > 0 {
+                format!("Oprește aplicații dGPU ({killable_count})")
+            } else {
+                "Oprește aplicații dGPU".to_string()
+            };
+            if icon_button(
+                ui,
+                IconKind::Power,
+                &kill_lbl,
+                if killable_count > 0 {
+                    Some(ACCENT_PERFORMANCE)
+                } else {
+                    None
+                },
+                killable_count > 0 && !dgpu_restarting,
+            )
+            .on_hover_text(
+                "Închide toate aplicațiile utilizator care folosesc dGPU (procesele critice de sistem Windows sunt protejate).",
+            )
+            .clicked()
+            {
+                actions.push(HardwareUiAction::KillAllDgpuApps);
+            }
+
+            let can_restart = dgpu.pnp_present && !is_mux_only && !dgpu_restarting;
+            let restart_lbl = if dgpu_restarting {
+                "Se repornește dGPU..."
+            } else {
+                "Restart dGPU"
+            };
+            if icon_button(
+                ui,
+                IconKind::Refresh,
+                restart_lbl,
+                if can_restart { Some(ACCENT_QUIET) } else { None },
+                can_restart,
+            )
+            .on_hover_text(if is_mux_only {
+                "Indisponibil în modul dGPU Only (MUX) — placa NVIDIA controlează ecranul principal."
+            } else if !dgpu.pnp_present {
+                "dGPU este deja oprit electric (Hybrid-iGPU Only)."
+            } else {
+                "Dezactivează și reactivează placa NVIDIA (exact ca Legion Toolkit) pentru a elibera procesele blocate și a intra în D3 Sleep."
+            })
+            .clicked()
+            {
+                actions.push(HardwareUiAction::RestartDgpu);
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        if dgpu.processes.is_empty() {
+            ui.label(
+                RichText::new("Nicio aplicație nu rulează momentan pe placa video dedicată.")
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+            );
+        } else {
+            ui.label(
+                RichText::new("Aplicații active pe dGPU:")
+                    .size(12.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(4.0);
+            egui::Grid::new("dgpu_processes_grid")
+                .striped(true)
+                .num_columns(4)
+                .spacing([14.0, 5.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Aplicație").size(11.0).color(TEXT_MUTED));
+                    ui.label(RichText::new("PID").size(11.0).color(TEXT_MUTED));
+                    ui.label(RichText::new("VRAM").size(11.0).color(TEXT_MUTED));
+                    ui.label(RichText::new("Acțiune").size(11.0).color(TEXT_MUTED));
+                    ui.end_row();
+
+                    for proc in &dgpu.processes {
+                        ui.label(
+                            RichText::new(&proc.name)
+                                .size(12.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(proc.pid.to_string())
+                                .monospace()
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        );
+                        let vram_str = proc
+                            .vram_mb
+                            .map(|m| format!("{m} MB"))
+                            .unwrap_or_else(|| "—".into());
+                        ui.label(
+                            RichText::new(vram_str)
+                                .monospace()
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        );
+                        if proc.killable {
+                            if ui
+                                .add_enabled(
+                                    !dgpu_restarting,
+                                    egui::Button::new(
+                                        RichText::new("Oprește").color(ACCENT_PERFORMANCE),
+                                    )
+                                    .small(),
+                                )
+                                .clicked()
+                            {
+                                actions.push(HardwareUiAction::KillDgpuProcess {
+                                    pid: proc.pid,
+                                    name: proc.name.clone(),
+                                });
+                            }
+                        } else {
+                            status_badge(ui, "Sistem", TEXT_MUTED);
+                        }
+                        ui.end_row();
+                    }
+                });
+        }
+    });
+
+    ui.add_space(10.0);
+
+    // 5. White Keyboard Backlight (Off / Low / High) — only shown when hardware supports it
     if hw.keyboard_backlight.supported {
         card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {

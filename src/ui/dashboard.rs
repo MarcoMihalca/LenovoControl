@@ -5,8 +5,9 @@ use egui::{
 
 use crate::automation::ai_engine::AiEngineStatus;
 use crate::config::{default_dashboard_cards, DashboardCardId, DashboardCardSlot};
+use crate::hardware::dgpu::DgpuPowerState;
 use crate::hardware::energy_drv::BatteryChargeMode;
-use crate::hardware::gamezone::PowerMode;
+use crate::hardware::gamezone::{GpuWorkingMode, PowerMode};
 use crate::hardware::lighting::WhiteKeyboardBacklight;
 use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::FullHardwareSnapshot;
@@ -29,6 +30,9 @@ pub enum DashboardAction {
     SetRefreshRate(u32),
     SetWinKeyLock(bool),
     SetKeyboardBacklight(WhiteKeyboardBacklight),
+    KillAllDgpuApps,
+    KillDgpuProcess { pid: u32, name: String },
+    RestartDgpu,
     SaveDashboardLayout,
 }
 
@@ -46,6 +50,7 @@ pub fn render_dashboard(
     hw: &FullHardwareSnapshot,
     telemetry: &TelemetryStore,
     ai_status: &AiEngineStatus,
+    dgpu_restarting: bool,
     customize_cards: &mut bool,
     dashboard_cards: &mut Vec<DashboardCardSlot>,
     actions: &mut Vec<DashboardAction>,
@@ -219,10 +224,12 @@ pub fn render_dashboard(
                             card_id,
                             hw,
                             telemetry,
+                            dgpu_restarting,
                             *customize_cards,
                             vis_pos > 0,
                             vis_pos + 1 < total_vis,
                             dragged_slot == Some(slot_idx),
+                            actions,
                         );
                         card_rects.push((slot_idx, rect));
                         if started_drag {
@@ -247,10 +254,12 @@ pub fn render_dashboard(
                     card_id,
                     hw,
                     telemetry,
+                    dgpu_restarting,
                     *customize_cards,
                     vis_pos > 0,
                     false,
                     dragged_slot == Some(slot_idx),
+                    actions,
                 );
                 card_rects.push((slot_idx, rect));
                 if started_drag {
@@ -459,10 +468,12 @@ fn render_card_slot(
     card_id: DashboardCardId,
     hw: &FullHardwareSnapshot,
     telemetry: &TelemetryStore,
+    dgpu_restarting: bool,
     customize: bool,
     can_move_prev: bool,
     can_move_next: bool,
     is_dragging: bool,
+    actions: &mut Vec<DashboardAction>,
 ) -> (Rect, Option<i32>, bool) {
     let mut move_dir = None;
     let mut started_drag = false;
@@ -527,7 +538,7 @@ fn render_card_slot(
 
         match card_id {
             DashboardCardId::Cpu => render_cpu_card(ui, telemetry),
-            DashboardCardId::Gpu => render_gpu_card(ui, hw, telemetry),
+            DashboardCardId::Gpu => render_gpu_card(ui, hw, telemetry, dgpu_restarting, actions),
             DashboardCardId::Fans => render_fans_card(ui, hw, telemetry),
             DashboardCardId::Battery => render_battery_card(ui, hw, telemetry),
             DashboardCardId::Ram => render_ram_card(ui, telemetry),
@@ -591,45 +602,59 @@ fn render_cpu_card(ui: &mut Ui, telemetry: &TelemetryStore) {
     sparkline(ui, &cpu_temps, 30.0, 100.0, temp_color, 34.0);
 }
 
-fn render_gpu_card(ui: &mut Ui, hw: &FullHardwareSnapshot, telemetry: &TelemetryStore) {
+fn render_gpu_card(
+    ui: &mut Ui,
+    hw: &FullHardwareSnapshot,
+    telemetry: &TelemetryStore,
+    dgpu_restarting: bool,
+    actions: &mut Vec<DashboardAction>,
+) {
     let latest = &telemetry.latest;
+    let dgpu = &latest.dgpu;
     let gpu_temps: Vec<f32> = telemetry
         .history
         .iter()
         .map(|s| s.gpu_temp_c as f32)
         .collect();
-    let gpu_label = latest
-        .dgpu
-        .name
-        .as_deref()
-        .unwrap_or("GPU (Hybrid / iGPU)");
-    let gpu_temp = latest.dgpu.temp_c.unwrap_or(latest.gpu_temp_c);
-    let temp_color = if latest.dgpu.active || gpu_temp > 0 {
-        temp_badge_color(gpu_temp)
-    } else {
-        TEXT_MUTED
+    let gpu_label = dgpu.name.as_deref().unwrap_or("GPU (NVIDIA RTX 4060)");
+    let gpu_temp = dgpu.temp_c.unwrap_or(latest.gpu_temp_c);
+    let killable_count = dgpu.processes.iter().filter(|p| p.killable).count();
+    let is_mux_only = hw.gamezone_state.gpu_mode == Some(GpuWorkingMode::DGpuOnly);
+
+    let (state_text, state_col) = match dgpu.state {
+        DgpuPowerState::PoweredOff => {
+            if !dgpu.pnp_present {
+                ("Oprit (iGPU Only)".to_string(), ACCENT_OK)
+            } else {
+                ("Oprit (D3 Sleep)".to_string(), ACCENT_OK)
+            }
+        }
+        DgpuPowerState::Inactive => ("Inactiv (0 apl.)".to_string(), ACCENT_QUIET),
+        DgpuPowerState::Active => (
+            format!("Activ ({} apl.)", dgpu.processes.len()),
+            ACCENT_CUSTOM,
+        ),
+        DgpuPowerState::MonitorConnected => ("Monitor extern".to_string(), ACCENT_WARN),
     };
 
     ui.horizontal(|ui| {
         ui.label(RichText::new(gpu_label).size(13.0).strong().color(TEXT_PRIMARY));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if latest.dgpu.active || gpu_temp > 0 {
-                status_badge(ui, &format!("{gpu_temp} °C"), temp_color);
-            } else {
-                status_badge(ui, "dGPU Sleep", TEXT_MUTED);
+            if dgpu.active && gpu_temp > 0 {
+                status_badge(ui, &format!("{gpu_temp} °C"), temp_badge_color(gpu_temp));
             }
+            status_badge(ui, &state_text, state_col);
         });
     });
 
     ui.add_space(6.0);
-    if latest.dgpu.active {
-        let pwr = latest
-            .dgpu
+    if dgpu.active {
+        let pwr = dgpu
             .power_watts
             .map(|w| format!("{w:.1} W"))
             .unwrap_or_else(|| "— W".into());
-        let load_u = latest.dgpu.utilization_pct.unwrap_or(0);
-        let vram = match (latest.dgpu.vram_used_mb, latest.dgpu.vram_total_mb) {
+        let load_u = dgpu.utilization_pct.unwrap_or(0);
+        let vram = match (dgpu.vram_used_mb, dgpu.vram_total_mb) {
             (Some(u), Some(t)) => format!("   ·   VRAM {u}/{t} MB"),
             _ => String::new(),
         };
@@ -653,8 +678,89 @@ fn render_gpu_card(ui: &mut Ui, hw: &FullHardwareSnapshot, telemetry: &Telemetry
                 );
             },
         );
-        ui.add_space(6.0);
+        ui.add_space(5.0);
         meter_bar(ui, (load_u as f32 / 100.0).clamp(0.0, 1.0), ACCENT_CUSTOM);
+
+        // Quick dGPU app preview + Kill Apps / Restart dGPU inline controls
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+            if !dgpu.processes.is_empty() {
+                let preview: String = dgpu
+                    .processes
+                    .iter()
+                    .take(2)
+                    .map(|p| p.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let more = if dgpu.processes.len() > 2 {
+                    format!(" +{}", dgpu.processes.len() - 2)
+                } else {
+                    String::new()
+                };
+                let full_tip: String = dgpu
+                    .processes
+                    .iter()
+                    .map(|p| {
+                        let mem = p
+                            .vram_mb
+                            .map(|m| format!(" ({m} MB)"))
+                            .unwrap_or_default();
+                        format!("• {} [PID {}]{mem}", p.name, p.pid)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ui.label(
+                    RichText::new(format!("{preview}{more}"))
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                )
+                .on_hover_text(full_tip);
+            } else {
+                ui.label(
+                    RichText::new("Fără aplicații active")
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                );
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_restart = dgpu.pnp_present && !is_mux_only && !dgpu_restarting;
+                let restart_lbl = if dgpu_restarting {
+                    "Repornește..."
+                } else {
+                    "Restart dGPU"
+                };
+                if ui
+                    .add_enabled(can_restart, egui::Button::new(restart_lbl).small())
+                    .on_hover_text(if is_mux_only {
+                        "Indisponibil în modul dGPU Only (MUX)."
+                    } else {
+                        "Dezactivează și reactivează placa NVIDIA pentru a o readuce în sleep D3."
+                    })
+                    .clicked()
+                {
+                    actions.push(DashboardAction::RestartDgpu);
+                }
+
+                if killable_count > 0
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("Oprește ({killable_count})"))
+                                    .color(ACCENT_PERFORMANCE),
+                            )
+                            .small(),
+                        )
+                        .on_hover_text(
+                            "Oprește toate aplicațiile utilizator care rulează pe placa video NVIDIA",
+                        )
+                        .clicked()
+                {
+                    actions.push(DashboardAction::KillAllDgpuApps);
+                }
+            });
+        });
     } else {
         let mode_str = hw
             .gamezone_state
@@ -666,14 +772,14 @@ fn render_gpu_card(ui: &mut Ui, hw: &FullHardwareSnapshot, telemetry: &Telemetry
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.label(
-                    RichText::new("iGPU Activ")
+                    RichText::new("dGPU Oprit")
                         .size(19.0)
                         .strong()
                         .color(ACCENT_OK),
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new(format!("dGPU oprit · {mode_str}"))
+                    RichText::new(format!("0 W · iGPU activ · {mode_str}"))
                         .size(11.5)
                         .color(TEXT_MUTED),
                 );
@@ -681,10 +787,9 @@ fn render_gpu_card(ui: &mut Ui, hw: &FullHardwareSnapshot, telemetry: &Telemetry
         );
         ui.add_space(6.0);
         meter_bar(ui, 0.0, ACCENT_OK);
+        ui.add_space(6.0);
+        sparkline(ui, &gpu_temps, 30.0, 95.0, ACCENT_CUSTOM, 28.0);
     }
-
-    ui.add_space(6.0);
-    sparkline(ui, &gpu_temps, 30.0, 95.0, ACCENT_CUSTOM, 34.0);
 }
 
 fn render_fans_card(ui: &mut Ui, hw: &FullHardwareSnapshot, telemetry: &TelemetryStore) {

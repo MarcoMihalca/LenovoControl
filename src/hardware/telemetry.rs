@@ -27,6 +27,7 @@ use windows::Win32::System::Power::{
 };
 use windows::Win32::System::Threading::GetSystemTimes;
 
+use crate::hardware::dgpu::{self, DgpuPnpPower, DgpuPowerState, DgpuProcess};
 use crate::hardware::gamezone::GameZone;
 use crate::hardware::power_limits;
 use crate::hardware::wmi_client::WmiClient;
@@ -85,6 +86,8 @@ pub struct BatteryTelemetry {
 #[derive(Debug, Clone, Default)]
 pub struct GpuTelemetry {
     pub active: bool,
+    pub state: DgpuPowerState,
+    pub pnp_present: bool,
     pub name: Option<String>,
     pub temp_c: Option<u32>,
     pub power_watts: Option<f32>,
@@ -92,6 +95,7 @@ pub struct GpuTelemetry {
     pub utilization_pct: Option<u32>,
     pub vram_used_mb: Option<u64>,
     pub vram_total_mb: Option<u64>,
+    pub processes: Vec<DgpuProcess>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -304,19 +308,64 @@ fn query_win32_battery_ioctl() -> Option<(BATTERY_INFORMATION, BATTERY_STATUS)> 
 }
 
 pub fn probe_nvml_once() -> GpuTelemetry {
-    let mut tel = GpuTelemetry::default();
+    let pnp = dgpu::probe_nvidia_pnp();
+    let Some(info) = pnp else {
+        return GpuTelemetry {
+            state: DgpuPowerState::PoweredOff,
+            pnp_present: false,
+            ..Default::default()
+        };
+    };
+    if info.power != DgpuPnpPower::AwakeD0 {
+        return GpuTelemetry {
+            state: DgpuPowerState::PoweredOff,
+            pnp_present: true,
+            ..Default::default()
+        };
+    }
     let Ok(nvml) = Nvml::init() else {
-        return tel;
+        return GpuTelemetry {
+            state: DgpuPowerState::Inactive,
+            pnp_present: true,
+            ..Default::default()
+        };
     };
+    query_nvml_snapshot(&nvml, true)
+}
+
+fn query_nvml_snapshot(nvml: &Nvml, pnp_present: bool) -> GpuTelemetry {
     let Ok(dev) = nvml.device_by_index(0) else {
-        return tel;
+        return GpuTelemetry {
+            state: DgpuPowerState::PoweredOff,
+            pnp_present,
+            ..Default::default()
+        };
     };
-    tel.active = true;
-    tel.name = dev.name().ok();
-    tel.temp_c = dev.temperature(TemperatureSensor::Gpu).ok();
-    tel.power_watts = dev.power_usage().ok().map(|mw| mw as f32 / 1000.0);
-    tel.power_limit_watts = dev.enforced_power_limit().ok().map(|mw| mw as f32 / 1000.0);
-    tel.utilization_pct = dev.utilization_rates().ok().map(|u| u.gpu);
+    let processes = dgpu::collect_nvml_processes(&dev);
+    let display_active = dev.is_display_active().unwrap_or(false);
+    let state = if !processes.is_empty() {
+        DgpuPowerState::Active
+    } else if display_active {
+        DgpuPowerState::MonitorConnected
+    } else {
+        DgpuPowerState::Inactive
+    };
+    let mut tel = GpuTelemetry {
+        active: true,
+        state,
+        pnp_present,
+        name: dev.name().ok(),
+        temp_c: dev.temperature(TemperatureSensor::Gpu).ok(),
+        power_watts: dev.power_usage().ok().map(|mw| mw as f32 / 1000.0),
+        power_limit_watts: dev
+            .enforced_power_limit()
+            .ok()
+            .map(|mw| mw as f32 / 1000.0),
+        utilization_pct: dev.utilization_rates().ok().map(|u| u.gpu),
+        vram_used_mb: None,
+        vram_total_mb: None,
+        processes,
+    };
     if let Ok(mem) = dev.memory_info() {
         tel.vram_used_mb = Some(mem.used / (1024 * 1024));
         tel.vram_total_mb = Some(mem.total / (1024 * 1024));
@@ -547,6 +596,7 @@ fn compute_disk_delta(prev: DiskPerfRaw, curr: DiskPerfRaw) -> (f32, f32, f32) {
 pub fn spawn_telemetry_thread(
     store: Arc<RwLock<TelemetryStore>>,
     interval_ms: Arc<AtomicU64>,
+    dgpu_force_refresh: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
@@ -563,9 +613,8 @@ pub fn spawn_telemetry_thread(
             let mut cached_drives = read_drives_space();
             let mut cached_disk_temp = read_nvme_temperature_c();
             let wmi = WmiClient::connect_root_wmi().ok();
-            let nvml = Nvml::init().ok();
-            let mut last_nvml_check = Instant::now() - Duration::from_secs(60);
-            let mut cached_nvml = GpuTelemetry::default();
+            let mut nvml: Option<Nvml> = None;
+            let mut cached_dgpu_name: Option<String> = None;
 
             while !stop.load(Ordering::Relaxed) {
                 sys.refresh_cpu_frequency();
@@ -642,40 +691,58 @@ pub fn spawn_telemetry_thread(
                 let fan1 = gen8.fan1_rpm.filter(|&v| v > 0).unwrap_or(gz_fan1);
                 let fan2 = gen8.fan2_rpm.filter(|&v| v > 0).unwrap_or(gz_fan2);
 
-                // Only poll NVML when GameZone reports non-zero GPU temp (dGPU awake) or every 15s
-                let should_poll_nvml = gpu_temp > 0 || last_nvml_check.elapsed() >= Duration::from_secs(15);
-                if should_poll_nvml {
-                    last_nvml_check = Instant::now();
-                    if let Some(ref nvml_ctx) = nvml {
-                        if let Ok(dev) = nvml_ctx.device_by_index(0) {
-                            let mut g = GpuTelemetry {
-                                active: true,
-                                name: dev.name().ok(),
-                                temp_c: dev.temperature(TemperatureSensor::Gpu).ok(),
-                                power_watts: dev.power_usage().ok().map(|mw| mw as f32 / 1000.0),
-                                power_limit_watts: dev
-                                    .enforced_power_limit()
-                                    .ok()
-                                    .map(|mw| mw as f32 / 1000.0),
-                                utilization_pct: dev.utilization_rates().ok().map(|u| u.gpu),
-                                vram_used_mb: None,
-                                vram_total_mb: None,
-                            };
-                            if let Ok(mem) = dev.memory_info() {
-                                g.vram_used_mb = Some(mem.used / (1024 * 1024));
-                                g.vram_total_mb = Some(mem.total / (1024 * 1024));
+                // Sleep-safe dGPU detection: check passive Win32 PnP power state FIRST so we NEVER
+                // wake a sleeping D3Cold / iGPU-Only RTX 4060 via NVML!
+                let force_reinit = dgpu_force_refresh.swap(false, Ordering::AcqRel);
+                if force_reinit {
+                    nvml = None;
+                }
+                let dgpu_tel = match dgpu::probe_nvidia_pnp() {
+                    None => {
+                        nvml = None;
+                        GpuTelemetry {
+                            active: false,
+                            state: DgpuPowerState::PoweredOff,
+                            pnp_present: false,
+                            name: cached_dgpu_name.clone(),
+                            ..Default::default()
+                        }
+                    }
+                    Some(info) if info.power != DgpuPnpPower::AwakeD0 => GpuTelemetry {
+                        active: false,
+                        state: DgpuPowerState::PoweredOff,
+                        pnp_present: true,
+                        name: cached_dgpu_name.clone(),
+                        ..Default::default()
+                    },
+                    Some(_) => {
+                        if nvml.is_none() {
+                            nvml = Nvml::init().ok();
+                        }
+                        if let Some(ref nvml_ctx) = nvml {
+                            let mut g = query_nvml_snapshot(nvml_ctx, true);
+                            if g.name.is_some() {
+                                cached_dgpu_name = g.name.clone();
+                            } else {
+                                g.name = cached_dgpu_name.clone();
                             }
                             if gpu_temp == 0 {
                                 if let Some(t) = g.temp_c {
                                     gpu_temp = t;
                                 }
                             }
-                            cached_nvml = g;
+                            g
                         } else {
-                            cached_nvml = GpuTelemetry::default();
+                            GpuTelemetry {
+                                active: true,
+                                state: DgpuPowerState::Inactive,
+                                pnp_present: true,
+                                name: cached_dgpu_name.clone(),
+                                ..Default::default()
+                            }
                         }
                     }
-                }
+                };
 
                 let snap = TelemetrySnapshot {
                     cpu_temp_c: cpu_temp,
@@ -691,14 +758,17 @@ pub fn spawn_telemetry_thread(
                     swap_total_gb,
                     disk: disk_tel,
                     battery: read_battery_telemetry(),
-                    dgpu: cached_nvml.clone(),
+                    dgpu: dgpu_tel,
                 };
 
                 store.write().push(snap);
 
                 let sleep_ms = interval_ms.load(Ordering::Relaxed).clamp(500, 15_000);
                 let mut elapsed = 0u64;
-                while elapsed < sleep_ms && !stop.load(Ordering::Relaxed) {
+                while elapsed < sleep_ms
+                    && !stop.load(Ordering::Relaxed)
+                    && !dgpu_force_refresh.load(Ordering::Acquire)
+                {
                     let chunk = 200.min(sleep_ms - elapsed);
                     std::thread::sleep(Duration::from_millis(chunk));
                     elapsed += chunk;

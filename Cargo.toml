@@ -45,6 +45,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Wmi",
     "Win32_Storage_FileSystem",
     "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_UI_Shell",
