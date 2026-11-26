@@ -240,15 +240,17 @@ pub fn render_hardware_tab(
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let od = hw.gamezone_state.overdrive;
-                if toggle_switch(ui, od, true).clicked() {
+                let od_tip = "Overdrive Ecran (LCD Response Time): reduce timpul de răspuns al pixelilor ecranului pentru mai puțin ghosting/blur în jocuri rapide. Este o setare hardware a display-ului, nu deschide un panou nou.";
+                if toggle_switch(ui, od, true).on_hover_text(od_tip).clicked() {
                     actions.push(HardwareUiAction::SetOverdrive(!od));
                 }
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("Panel Overdrive")
+                    RichText::new("Overdrive Ecran")
                         .size(12.0)
                         .color(if od { TEXT_PRIMARY } else { TEXT_MUTED }),
-                );
+                )
+                .on_hover_text(od_tip);
             });
         });
 

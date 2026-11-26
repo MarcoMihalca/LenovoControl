@@ -8,13 +8,15 @@ use muda::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use parking_lot::RwLock;
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_TIP, NIM_MODIFY, NOTIFYICONDATAW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, DispatchMessageW, FindWindowW, GetWindowLongPtrW, IsIconic, IsWindowVisible,
-    PeekMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync,
-    TranslateMessage, GWL_EXSTYLE, MSG, PM_REMOVE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    BringWindowToTop, DispatchMessageW, EnumThreadWindows, FindWindowW, GetClassNameW,
+    GetWindowLongPtrW, IsIconic, IsWindowVisible, PeekMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, TranslateMessage, GWL_EXSTYLE, MSG,
+    PM_REMOVE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use crate::hardware::energy_drv::BatteryChargeMode;
@@ -32,9 +34,10 @@ pub struct CoolShutdownState {
     pub total: Duration,
 }
 
-/// Legacy Win32 `NOTIFYICONDATAW.szTip` safe length (63 UTF-16 code units before NUL)
-/// enforced by `tray-icon` on Windows so tooltips are never truncated mid-line.
-const TRAY_TOOLTIP_MAX_CHARS: usize = 63;
+/// Windows `NOTIFYICONDATAW.szTip` full capacity (127 UTF-16 code units + trailing NUL).
+/// Note: `tray-icon 0.19` leaves `NOTIFYICONDATAW.cbSize == 0`, causing Windows to truncate at 63
+/// chars; we update `szTip` directly with full `cbSize` so all 127 characters display cleanly.
+const TRAY_TOOLTIP_MAX_CHARS: usize = 127;
 
 #[derive(Debug, Clone)]
 pub enum TrayUiNotification {
@@ -102,64 +105,141 @@ pub fn cancel_cool_shutdown(
     "Cool Shutdown anulat — ventilatoarele au revenit la normal.".into()
 }
 
-/// Formats a compact, multi-line Windows tray hover tooltip guaranteed to stay within
-/// the 63-character limit used by `tray-icon` on Windows so every metric stays intact.
+fn format_battery_badge(bat: &crate::hardware::telemetry::BatteryTelemetry) -> String {
+    if bat.on_ac {
+        match bat.power_watts {
+            Some(w) if w >= 0.5 => format!("Bat {}% (+{:.0}W)", bat.percent, w),
+            Some(w) if w <= -0.5 => format!("Bat {}% ({:.0}W)", bat.percent, w),
+            _ => format!("Bat {}% (AC)", bat.percent),
+        }
+    } else {
+        match bat.power_watts {
+            Some(w) if w.abs() >= 0.5 => format!("Bat {}% ({:+.0}W)", bat.percent, w),
+            _ => format!("Bat {}% (DC)", bat.percent),
+        }
+    }
+}
+
+/// Formats a rich, clearly labeled 4-line Windows tray hover tooltip guaranteed to stay within
+/// the 127-character Win32 `NOTIFYICONDATAW.szTip` capacity.
 pub fn format_tray_tooltip(
     mode: Option<PowerMode>,
     tel: &TelemetrySnapshot,
     cool_remaining: Option<Duration>,
 ) -> String {
-    if let Some(rem) = cool_remaining {
-        let secs = rem.as_secs();
-        let mm = secs / 60;
-        let ss = secs % 60;
-        let gpu_temp = tel.dgpu.temp_c.unwrap_or(tel.gpu_temp_c);
-        let gpu_str = if gpu_temp > 0 {
-            format!("{gpu_temp}°")
-        } else {
-            "Off".to_string()
-        };
-        let tip = format!(
-            "COOL SHUTDOWN {mm:02}:{ss:02}\nCPU {}° | GPU {gpu_str}\nFan {}/{}",
-            tel.cpu_temp_c, tel.fan1_rpm, tel.fan2_rpm
-        );
-        return clamp_tooltip(&tip);
-    }
-
-    let mode_lbl = match mode {
-        Some(PowerMode::Quiet) => "Quiet",
-        Some(PowerMode::Balanced) => "Balanced",
-        Some(PowerMode::Performance) => "Perf",
-        Some(PowerMode::Custom) => "Custom",
-        None => "LOQ",
-    };
+    let bat_str = format_battery_badge(&tel.battery);
 
     let gpu_temp = tel.dgpu.temp_c.unwrap_or(tel.gpu_temp_c);
     let gpu_str = if gpu_temp > 0 {
-        format!("{gpu_temp}°")
+        format!("{gpu_temp}°C")
     } else {
         "Sleep".to_string()
     };
 
-    let bat = &tel.battery;
-    let bat_str = match bat.power_watts {
-        Some(w) => format!("{}% {:+.0}W", bat.percent, w),
-        None => format!("{}% {}", bat.percent, if bat.on_ac { "AC" } else { "DC" }),
+    let ram_str = if tel.ram_total_gb > 0.0 {
+        let pct = ((tel.ram_used_gb / tel.ram_total_gb) * 100.0).clamp(0.0, 100.0);
+        format!("RAM {:.1}/{:.1} GB ({:.0}%)", tel.ram_used_gb, tel.ram_total_gb, pct)
+    } else {
+        "RAM —".to_string()
+    };
+
+    let disk_str = match tel.disk.temp_c {
+        Some(t) => format!("SSD {t}°C"),
+        None => format!("Disk {:.0}%", tel.disk.utilization_pct),
+    };
+
+    let header = if let Some(rem) = cool_remaining {
+        let secs = rem.as_secs();
+        format!("COOL SHUTDOWN {:02}:{:02} | {bat_str}", secs / 60, secs % 60)
+    } else {
+        let mode_lbl = match mode {
+            Some(PowerMode::Quiet) => "Quiet",
+            Some(PowerMode::Balanced) => "Balanced",
+            Some(PowerMode::Performance) => "Performance",
+            Some(PowerMode::Custom) => "Custom",
+            None => "Auto",
+        };
+        format!("LOQ · {mode_lbl} | {bat_str}")
     };
 
     let full = format!(
-        "{mode_lbl} · {bat_str}\nCPU {}° {:.0}% | GPU {gpu_str}\nFan {}/{}",
+        "{header}\nCPU {}°C ({:.0}%) | GPU {gpu_str}\n{ram_str} | {disk_str}\nFan {} / {} RPM",
         tel.cpu_temp_c, tel.cpu_usage_pct, tel.fan1_rpm, tel.fan2_rpm
     );
     clamp_tooltip(&full)
 }
 
 fn clamp_tooltip(s: &str) -> String {
-    if s.chars().count() <= TRAY_TOOLTIP_MAX_CHARS {
+    if s.encode_utf16().count() <= TRAY_TOOLTIP_MAX_CHARS {
         s.to_string()
     } else {
-        s.chars().take(TRAY_TOOLTIP_MAX_CHARS).collect()
+        let mut out = String::new();
+        let mut units = 0usize;
+        for ch in s.chars() {
+            let n = ch.len_utf16();
+            if units + n > TRAY_TOOLTIP_MAX_CHARS {
+                break;
+            }
+            out.push(ch);
+            units += n;
+        }
+        out
     }
+}
+
+/// Finds the hidden `"tray_icon_app"` HWND created by `tray-icon` on the current `loq-tray` thread.
+fn find_current_thread_tray_hwnd() -> Option<HWND> {
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut class_buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut class_buf);
+        if len > 0 {
+            let name = String::from_utf16_lossy(&class_buf[..len as usize]);
+            if name == "tray_icon_app" {
+                let out = &mut *(lparam.0 as *mut Option<HWND>);
+                *out = Some(hwnd);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut found: Option<HWND> = None;
+    unsafe {
+        let tid = GetCurrentThreadId();
+        let _ = EnumThreadWindows(
+            tid,
+            Some(enum_proc),
+            LPARAM(&mut found as *mut Option<HWND> as isize),
+        );
+    }
+    found
+}
+
+/// Sets the full 127-character tooltip using a proper `NOTIFYICONDATAW.cbSize`, working around
+/// `tray-icon 0.19`'s zeroed `cbSize` (which causes Windows to truncate tooltips at 63 chars).
+fn apply_tray_tooltip(tray: &tray_icon::TrayIcon, tray_hwnd: Option<HWND>, tooltip: &str) {
+    if let Some(hwnd) = tray_hwnd {
+        let mut sz_tip = [0u16; 128];
+        for (dst, unit) in sz_tip
+            .iter_mut()
+            .take(TRAY_TOOLTIP_MAX_CHARS)
+            .zip(tooltip.encode_utf16())
+        {
+            *dst = unit;
+        }
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_TIP,
+            szTip: sz_tip,
+            ..Default::default()
+        };
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() } {
+            return;
+        }
+    }
+    let _ = tray.set_tooltip(Some(tooltip));
 }
 
 /// Spawns a dedicated Win32 message-pump thread that owns the `TrayIcon` and context menu.
@@ -249,6 +329,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                 }
             };
 
+            let tray_hwnd = find_current_thread_tray_hwnd();
             let mut last_mode = initial_mode;
             let mut last_tooltip_refresh = Instant::now() - Duration::from_secs(10);
             let mut last_toggle_click = Instant::now() - Duration::from_secs(5);
@@ -417,7 +498,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     let mode = *cfg.current_mode.read();
                     let tel = cfg.telemetry.read().latest.clone();
                     let tooltip = format_tray_tooltip(mode, &tel, cool_remaining);
-                    let _ = tray.set_tooltip(Some(&tooltip));
+                    apply_tray_tooltip(&tray, tray_hwnd, &tooltip);
 
                     if mode != last_mode {
                         if let Ok(new_icon) = build_mode_icon(mode) {
@@ -620,7 +701,7 @@ fn build_mode_icon(mode: Option<PowerMode>) -> Result<Icon, Box<dyn std::error::
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hardware::telemetry::{BatteryTelemetry, GpuTelemetry};
+    use crate::hardware::telemetry::{BatteryTelemetry, DiskTelemetry, GpuTelemetry};
 
     #[test]
     fn tray_tooltip_contains_metrics_and_fits_win32_limit() {
@@ -630,6 +711,13 @@ mod tests {
             fan1_rpm: 5200,
             fan2_rpm: 5200,
             cpu_usage_pct: 100.0,
+            ram_used_gb: 15.2,
+            ram_total_gb: 15.2,
+            disk: DiskTelemetry {
+                temp_c: Some(68),
+                utilization_pct: 100.0,
+                ..Default::default()
+            },
             battery: BatteryTelemetry {
                 on_ac: true,
                 percent: 100,
@@ -647,22 +735,31 @@ mod tests {
         ] {
             let tip = format_tray_tooltip(mode, &snap, None);
             assert!(
-                tip.chars().count() <= TRAY_TOOLTIP_MAX_CHARS,
-                "tooltip exceeds 63 chars ({}): {tip:?}",
-                tip.chars().count()
+                tip.encode_utf16().count() <= TRAY_TOOLTIP_MAX_CHARS,
+                "tooltip exceeds 127 UTF-16 units ({}): {tip:?}",
+                tip.encode_utf16().count()
             );
-            assert!(tip.contains("98°"));
-            assert!(tip.contains("87°"));
-            assert!(tip.contains("5200/5200"));
-            assert!(tip.contains("100%"));
+            assert!(tip.contains("Bat 100% (+112W)"));
+            assert!(tip.contains("CPU 98°C (100%)"));
+            assert!(tip.contains("GPU 87°C"));
+            assert!(tip.contains("RAM 15.2/15.2 GB (100%)"));
+            assert!(tip.contains("SSD 68°C"));
+            assert!(tip.contains("Fan 5200 / 5200 RPM"));
         }
+
+        // Plugged in at 100% with 0W must display clean "(AC)" instead of confusing "+0W"
+        let mut idle_ac = snap.clone();
+        idle_ac.battery.power_watts = Some(0.0);
+        let idle_tip = format_tray_tooltip(Some(PowerMode::Balanced), &idle_ac, None);
+        assert!(idle_tip.contains("Bat 100% (AC)"));
+        assert!(!idle_tip.contains("+0W"));
 
         let cool_tip = format_tray_tooltip(
             Some(PowerMode::Custom),
             &snap,
             Some(Duration::from_secs(165)),
         );
-        assert!(cool_tip.chars().count() <= TRAY_TOOLTIP_MAX_CHARS);
-        assert!(cool_tip.contains("02:45"));
+        assert!(cool_tip.encode_utf16().count() <= TRAY_TOOLTIP_MAX_CHARS);
+        assert!(cool_tip.contains("COOL SHUTDOWN 02:45"));
     }
 }

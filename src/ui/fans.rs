@@ -154,102 +154,107 @@ pub fn render_fans_tab(
         telemetry.latest.battery.on_ac
     };
 
-    // 1. Live Fan & Thermal Strip + Full Speed Switch
+    // 1. Live Fan & Thermal Strip (Row 1) + Fan Speed & Cool Shutdown Controls (Row 2)
+    // Kept on two clean rows so controls can never overlap the telemetry chips at any window width.
     card_frame().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             metric_chip(
                 ui,
                 "Fan 1",
-                &format!("{:4} RPM", telemetry.latest.fan1_rpm),
+                &format!("{} RPM", telemetry.latest.fan1_rpm),
                 ACCENT_QUIET,
             );
-            ui.add_space(6.0);
             metric_chip(
                 ui,
                 "Fan 2",
-                &format!("{:4} RPM", telemetry.latest.fan2_rpm),
+                &format!("{} RPM", telemetry.latest.fan2_rpm),
                 ACCENT_QUIET,
             );
-            ui.add_space(6.0);
             metric_chip(
                 ui,
                 "CPU",
-                &format!("{:2} °C", telemetry.latest.cpu_temp_c),
+                &format!("{} °C", telemetry.latest.cpu_temp_c),
                 ACCENT_WARN,
             );
-            ui.add_space(6.0);
             metric_chip(
                 ui,
                 "GPU",
-                &format!("{:2} °C", telemetry.latest.gpu_temp_c),
+                &format!("{} °C", telemetry.latest.gpu_temp_c),
                 ACCENT_CUSTOM,
             );
+            if let Some(ssd_temp) = telemetry.latest.disk.temp_c {
+                metric_chip(ui, "SSD", &format!("{ssd_temp} °C"), ACCENT_OK);
+            }
+        });
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let fs = hw.gamezone_state.fan_full_speed;
-                let enabled = on_ac || fs;
-                if toggle_switch(ui, fs, enabled).clicked() && enabled {
-                    actions.push(FanUiAction::SetFullSpeed(!fs));
-                }
-                ui.add_space(4.0);
-                let label = if fs {
-                    "Full Speed (100%)"
-                } else if !on_ac {
-                    "Full Speed (Necesită AC)"
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        ui.horizontal_wrapped(|ui| {
+            let fs = hw.gamezone_state.fan_full_speed;
+            let enabled = on_ac || fs;
+            draw_icon(
+                ui,
+                IconKind::Fan,
+                14.0,
+                if fs {
+                    ACCENT_PERFORMANCE
+                } else if enabled {
+                    ACCENT_QUIET
                 } else {
-                    "Full Speed"
-                };
+                    TEXT_DISABLED
+                },
+            );
+            let label = if fs {
+                "Full Speed (100%)"
+            } else if !on_ac {
+                "Full Speed (Necesită AC)"
+            } else {
+                "Full Speed"
+            };
+            ui.label(
+                RichText::new(label)
+                    .size(12.5)
+                    .strong()
+                    .color(if fs {
+                        ACCENT_PERFORMANCE
+                    } else if enabled {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_DISABLED
+                    }),
+            );
+            if toggle_switch(ui, fs, enabled).clicked() && enabled {
+                actions.push(FanUiAction::SetFullSpeed(!fs));
+            }
+
+            // Optional GameZone SetFanCooling boost (if BIOS reports IsSupportFanCooling)
+            if hw.gamezone_caps.fan_cooling_supported {
+                ui.add_space(12.0);
+                let boost = hw.gamezone_state.fan_cooling_boost;
+                let b_enabled = on_ac || boost;
                 ui.label(
-                    RichText::new(label)
-                        .size(12.5)
-                        .strong()
-                        .color(if fs {
+                    RichText::new("Max Boost (BIOS)")
+                        .size(12.0)
+                        .color(if boost {
                             ACCENT_PERFORMANCE
-                        } else if enabled {
-                            TEXT_PRIMARY
+                        } else if b_enabled {
+                            TEXT_MUTED
                         } else {
                             TEXT_DISABLED
                         }),
                 );
-                draw_icon(
-                    ui,
-                    IconKind::Fan,
-                    14.0,
-                    if fs {
-                        ACCENT_PERFORMANCE
-                    } else if enabled {
-                        ACCENT_QUIET
-                    } else {
-                        TEXT_DISABLED
-                    },
+                let sw = toggle_switch(ui, boost, b_enabled).on_hover_text(
+                    "LENOVO_GAMEZONE_DATA::SetFanCooling — mod hardware de răcire maximă / degajare praf (independent de 0x04020000)",
                 );
-
-                // Optional GameZone SetFanCooling boost (if BIOS reports IsSupportFanCooling)
-                if hw.gamezone_caps.fan_cooling_supported {
-                    ui.add_space(12.0);
-                    let boost = hw.gamezone_state.fan_cooling_boost;
-                    let b_enabled = on_ac || boost;
-                    let sw = toggle_switch(ui, boost, b_enabled).on_hover_text(
-                        "LENOVO_GAMEZONE_DATA::SetFanCooling — mod hardware de răcire maximă / degajare praf (independent de 0x04020000)",
-                    );
-                    if sw.clicked() && b_enabled {
-                        actions.push(FanUiAction::SetFanCoolingBoost(!boost));
-                    }
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Max Boost (BIOS)")
-                            .size(12.0)
-                            .color(if boost {
-                                ACCENT_PERFORMANCE
-                            } else if b_enabled {
-                                TEXT_MUTED
-                            } else {
-                                TEXT_DISABLED
-                            }),
-                    );
+                if sw.clicked() && b_enabled {
+                    actions.push(FanUiAction::SetFanCoolingBoost(!boost));
                 }
+            }
 
-                ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let cool_mins = config.ui.cool_shutdown_minutes_clamped();
                 let cool_btn_label = if cool_shutdown_active {
                     "Anulează Cool Shutdown".to_string()
@@ -428,6 +433,12 @@ pub fn render_fans_tab(
                 }
                 ui.end_row();
 
+                ui.label(RichText::new("IC / VRM (°C)").size(11.5).color(ACCENT_OK));
+                for t in displayed_curve.ic_temps {
+                    ui.label(RichText::new(format!("{t:3}°")).monospace().size(11.5));
+                }
+                ui.end_row();
+
                 ui.label(
                     RichText::new("Țintă RPM")
                         .size(11.5)
@@ -445,6 +456,16 @@ pub fn render_fans_tab(
                 }
                 ui.end_row();
             });
+
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!(
+                "Valori citite direct din tabela BIOS LENOVO_FAN_TABLE_DATA. EC-ul folosește cel mai cald dintre cei 3 senzori (CPU, GPU, IC/VRM) — ex. când IC/VRM depășește {} °C, ventilatoarele urcă în treapta #2 ({} RPM).",
+                displayed_curve.ic_temps[0], displayed_curve.rpm_points[1]
+            ))
+            .size(11.0)
+            .color(TEXT_MUTED),
+        );
 
         ui.add_space(12.0);
 
@@ -543,8 +564,8 @@ pub fn render_fans_tab(
     });
 }
 
-/// Renders a sub-pixel vertically centered telemetry pill so dot, proportional label,
-/// and monospace value share the exact same horizontal midline (fixes mixed-font baseline shift).
+/// Renders an optically centered telemetry pill using `galley.mesh_bounds` so dot, proportional
+/// Segoe UI label, and monospace Consolas reading share the exact same visual vertical center.
 fn metric_chip(ui: &mut Ui, label: &str, value: &str, dot_color: Color32) {
     let painter = ui.painter();
     let label_galley =
@@ -577,12 +598,24 @@ fn metric_chip(ui: &mut Ui, label: &str, value: &str, dot_color: Color32) {
         x += dot_d + gap1;
 
         let lbl_w = label_galley.size().x;
-        let lbl_h = label_galley.size().y;
-        p.galley(Pos2::new(x, cy - lbl_h * 0.5), label_galley, TEXT_MUTED);
+        let lbl_cy = if label_galley.mesh_bounds.is_finite() {
+            label_galley.mesh_bounds.center().y
+        } else {
+            label_galley.size().y * 0.5
+        };
+        p.galley(Pos2::new(x, (cy - lbl_cy).round()), label_galley, TEXT_MUTED);
         x += lbl_w + gap2;
 
-        let val_h = value_galley.size().y;
-        p.galley(Pos2::new(x, cy - val_h * 0.5), value_galley, TEXT_PRIMARY);
+        let val_cy = if value_galley.mesh_bounds.is_finite() {
+            value_galley.mesh_bounds.center().y
+        } else {
+            value_galley.size().y * 0.5
+        };
+        p.galley(
+            Pos2::new(x, (cy - val_cy).round()),
+            value_galley,
+            TEXT_PRIMARY,
+        );
     }
 }
 
@@ -789,11 +822,12 @@ fn draw_fan_curve_plot(
     if let Some(idx) = focus_idx {
         let p = pts[idx];
         let text = format!(
-            "#{} · {} RPM · CPU {}° / GPU {}°",
+            "#{} · {} RPM · CPU {}° / GPU {}° / IC {}°",
             idx + 1,
             curve.rpm_points[idx],
             curve.cpu_temps[idx],
-            curve.gpu_temps[idx]
+            curve.gpu_temps[idx],
+            curve.ic_temps[idx]
         );
         let galley = painter.layout_no_wrap(text, FontId::monospace(11.0), TEXT_PRIMARY);
         let box_size = galley.size() + Vec2::new(14.0, 8.0);
