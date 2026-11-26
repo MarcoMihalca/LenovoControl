@@ -29,6 +29,7 @@ use windows::Win32::System::Threading::GetSystemTimes;
 
 use crate::hardware::dgpu::{self, DgpuPnpPower, DgpuPowerState, DgpuProcess};
 use crate::hardware::gamezone::GameZone;
+use crate::hardware::igpu::{IgpuMonitor, IgpuTelemetry};
 use crate::hardware::power_limits;
 use crate::hardware::wmi_client::WmiClient;
 
@@ -113,6 +114,7 @@ pub struct TelemetrySnapshot {
     pub swap_total_gb: f32,
     pub disk: DiskTelemetry,
     pub battery: BatteryTelemetry,
+    pub igpu: IgpuTelemetry,
     pub dgpu: GpuTelemetry,
 }
 
@@ -613,6 +615,7 @@ pub fn spawn_telemetry_thread(
             let mut cached_drives = read_drives_space();
             let mut cached_disk_temp = read_nvme_temperature_c();
             let wmi = WmiClient::connect_root_wmi().ok();
+            let mut igpu_monitor = IgpuMonitor::new();
             let mut nvml: Option<Nvml> = None;
             let mut cached_dgpu_name: Option<String> = None;
 
@@ -744,6 +747,15 @@ pub fn spawn_telemetry_thread(
                     }
                 };
 
+                // Integrated GPU (AMD Radeon 760M) live utilization & VRAM via DXGI + PDH;
+                // when dGPU is sleeping/off, BIOS gpu_temp_c tracks the APU/iGPU package temp.
+                let igpu_temp = if !dgpu_tel.active && gpu_temp > 0 {
+                    Some(gpu_temp)
+                } else {
+                    None
+                };
+                let igpu_tel = igpu_monitor.sample(igpu_temp);
+
                 let snap = TelemetrySnapshot {
                     cpu_temp_c: cpu_temp,
                     gpu_temp_c: gpu_temp,
@@ -758,6 +770,7 @@ pub fn spawn_telemetry_thread(
                     swap_total_gb,
                     disk: disk_tel,
                     battery: read_battery_telemetry(),
+                    igpu: igpu_tel,
                     dgpu: dgpu_tel,
                 };
 

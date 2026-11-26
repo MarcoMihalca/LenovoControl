@@ -4,6 +4,7 @@ pub mod energy_drv;
 pub mod events;
 pub mod fan;
 pub mod gamezone;
+pub mod igpu;
 pub mod lighting;
 pub mod power_limits;
 pub mod specs;

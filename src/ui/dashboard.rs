@@ -538,6 +538,7 @@ fn render_card_slot(
 
         match card_id {
             DashboardCardId::Cpu => render_cpu_card(ui, telemetry),
+            DashboardCardId::IGpu => render_igpu_card(ui, hw, telemetry),
             DashboardCardId::Gpu => render_gpu_card(ui, hw, telemetry, dgpu_restarting, actions),
             DashboardCardId::Fans => render_fans_card(ui, hw, telemetry),
             DashboardCardId::Battery => render_battery_card(ui, hw, telemetry),
@@ -600,6 +601,99 @@ fn render_cpu_card(ui: &mut Ui, telemetry: &TelemetryStore) {
     meter_bar(ui, (latest.cpu_usage_pct / 100.0).clamp(0.0, 1.0), ACCENT_QUIET);
     ui.add_space(6.0);
     sparkline(ui, &cpu_temps, 30.0, 100.0, temp_color, 34.0);
+}
+
+fn render_igpu_card(ui: &mut Ui, hw: &FullHardwareSnapshot, telemetry: &TelemetryStore) {
+    let latest = &telemetry.latest;
+    let igpu = &latest.igpu;
+    let is_mux_only = hw.gamezone_state.gpu_mode == Some(GpuWorkingMode::DGpuOnly);
+    let igpu_name = igpu.name.as_deref().unwrap_or("AMD Radeon 760M (iGPU)");
+    let util_hist: Vec<f32> = telemetry
+        .history
+        .iter()
+        .map(|s| s.igpu.utilization_pct.unwrap_or(0.0))
+        .collect();
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(igpu_name)
+                .size(13.0)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(t) = igpu.temp_c {
+                status_badge(ui, &format!("{t} °C"), temp_badge_color(t));
+            }
+            if is_mux_only || !igpu.available {
+                status_badge(ui, "Inactiv (MUX)", TEXT_MUTED);
+            } else {
+                status_badge(ui, "iGPU Activ", ACCENT_OK);
+            }
+        });
+    });
+
+    ui.add_space(6.0);
+    if igpu.available && !is_mux_only {
+        let util = igpu.utilization_pct.unwrap_or(0.0);
+        let vram_str = match (igpu.dedicated_used_mb, igpu.dedicated_total_mb) {
+            (Some(u), Some(t)) if t > 0 => format!("VRAM {u}/{t} MB"),
+            (Some(u), _) => format!("VRAM {u} MB"),
+            _ => "VRAM —".into(),
+        };
+        let shared_str = igpu
+            .shared_used_mb
+            .map(|s| format!("   ·   Shared {s} MB"))
+            .unwrap_or_default();
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 26.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new(format!("{util:5.1}%"))
+                        .monospace()
+                        .size(21.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("{vram_str}{shared_str}"))
+                        .monospace()
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+            },
+        );
+        ui.add_space(6.0);
+        meter_bar(ui, (util / 100.0).clamp(0.0, 1.0), ACCENT_OK);
+        ui.add_space(6.0);
+        sparkline(ui, &util_hist, 0.0, 100.0, ACCENT_OK, 34.0);
+    } else {
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 26.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new("Oprit (dGPU MUX)")
+                        .size(18.0)
+                        .strong()
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Ecranul este conectat direct la RTX 4060")
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+            },
+        );
+        ui.add_space(6.0);
+        meter_bar(ui, 0.0, TEXT_MUTED);
+        ui.add_space(6.0);
+        sparkline(ui, &util_hist, 0.0, 100.0, TEXT_MUTED, 34.0);
+    }
 }
 
 fn render_gpu_card(
