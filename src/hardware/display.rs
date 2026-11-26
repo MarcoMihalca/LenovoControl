@@ -18,7 +18,7 @@ pub enum DisplayError {
     ApplyFailed { hz: u32, code: i32 },
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DisplayInfo {
     pub width: u32,
     pub height: u32,

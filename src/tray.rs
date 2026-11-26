@@ -26,8 +26,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_USERDATA, HDEVNOTIFY, HICON, HMENU, ICONINFO, MSG, PBT_APMRESUMEAUTOMATIC,
     PBT_APMRESUMESUSPEND, PM_REMOVE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_DEVICECHANGE, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST,
-    WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_NULL,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
 use crate::hardware::dgpu::GUID_DISPLAY_DEVICE_ARRIVAL;
@@ -56,6 +56,7 @@ pub struct CoolShutdownState {
 #[derive(Debug, Clone)]
 pub enum TrayUiNotification {
     RefreshHardware,
+    DisplaySettingsChanged,
     Toast { message: String, is_err: bool },
     VisibilityChanged(bool),
 }
@@ -224,6 +225,7 @@ enum NativeTrayEvent {
     RightClick,
     TaskbarRecreated,
     DisplayDeviceChanged,
+    DisplaySettingsChanged,
     SystemResumed,
 }
 
@@ -261,6 +263,8 @@ unsafe extern "system" fn native_tray_wnd_proc(
                     }
                 }
             }
+        } else if msg == WM_DISPLAYCHANGE {
+            let _ = st.tx.send(NativeTrayEvent::DisplaySettingsChanged);
         } else if msg == WM_POWERBROADCAST {
             let ev = wparam.0 as u32;
             if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
@@ -609,6 +613,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                 let mut left_clicked = false;
                 let mut right_clicked = false;
                 let mut display_changed = false;
+                let mut display_settings_changed = false;
                 let mut system_resumed = false;
                 while let Ok(evt) = tray_evt_rx.try_recv() {
                     match evt {
@@ -618,8 +623,13 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                             let _ = tray.register_icon(&last_tooltip);
                         }
                         NativeTrayEvent::DisplayDeviceChanged => display_changed = true,
+                        NativeTrayEvent::DisplaySettingsChanged => display_settings_changed = true,
                         NativeTrayEvent::SystemResumed => system_resumed = true,
                     }
+                }
+                if display_settings_changed {
+                    let _ = cfg.ui_tx.send(TrayUiNotification::DisplaySettingsChanged);
+                    cfg.ctx.request_repaint();
                 }
                 if display_changed {
                     let hw = Arc::clone(&cfg.hw);

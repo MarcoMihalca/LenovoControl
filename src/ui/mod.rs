@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::automation::ai_engine::{self, AiEngineHandle};
 use crate::automation::autostart::{self, AutostartMode};
 use crate::config::{AppConfig, CustomPreset};
-use crate::hardware::events::HardwareEvent;
+use crate::hardware::events::{spawn_event_watchers, HardwareEvent};
 use crate::hardware::fan::FanCurve;
 use crate::hardware::gamezone::{GpuWorkingMode, PowerMode};
 use crate::hardware::specs::SystemSpecs;
@@ -115,11 +115,18 @@ impl LoqApp {
         window_visible: Arc<AtomicBool>,
         dgpu_force_refresh: Arc<AtomicBool>,
         dgpu_nvml_paused: Arc<AtomicBool>,
-        event_rx: Receiver<HardwareEvent>,
         stop_flag: Arc<AtomicBool>,
         start_minimized: bool,
     ) -> Self {
         apply_loq_theme(&cc.egui_ctx);
+
+        let (evt_tx, event_rx) = unbounded();
+        let _evt_handles = spawn_event_watchers(
+            evt_tx,
+            cc.egui_ctx.clone(),
+            Arc::clone(&window_visible),
+            Arc::clone(&stop_flag),
+        );
 
         let mut config = AppConfig::load_or_default();
         config.ui.ensure_all_cards();
@@ -620,6 +627,45 @@ impl LoqApp {
                         }
                     }
                 }
+                HardwareEvent::KeyboardBacklightChanged(state) => {
+                    self.snap.keyboard_backlight.supported = true;
+                    self.snap.keyboard_backlight.state = Some(state);
+                }
+                HardwareEvent::KeyboardBacklightRefreshNeeded => {
+                    let info = self.hw.get_keyboard_backlight_live();
+                    if info.supported {
+                        self.snap.keyboard_backlight = info;
+                    }
+                }
+                HardwareEvent::FnLockChanged(locked) => {
+                    self.snap.energy_state.fn_lock = Some(locked);
+                }
+                HardwareEvent::TouchpadLockRefreshNeeded => {
+                    if let Some(locked) = self.hw.get_touchpad_lock_live() {
+                        self.snap.gamezone_state.touchpad_locked = locked;
+                    }
+                }
+                HardwareEvent::DisplaySettingsChanged => {
+                    if let Ok(info) = crate::hardware::display::get_display_info() {
+                        self.snap.display = info;
+                    }
+                }
+                HardwareEvent::LiveControlsSynced {
+                    energy,
+                    display,
+                    keyboard,
+                } => {
+                    if let Some(e) = energy {
+                        self.snap.energy_state = e;
+                    }
+                    if let Some(d) = display {
+                        self.snap.display = d;
+                    }
+                    if let Some(kb) = keyboard {
+                        self.snap.keyboard_backlight.supported = true;
+                        self.snap.keyboard_backlight.state = Some(kb);
+                    }
+                }
             }
         }
 
@@ -627,6 +673,11 @@ impl LoqApp {
         while let Ok(notif) = self.tray_rx.try_recv() {
             match notif {
                 TrayUiNotification::RefreshHardware => self.request_async_refresh(ctx),
+                TrayUiNotification::DisplaySettingsChanged => {
+                    if let Ok(info) = crate::hardware::display::get_display_info() {
+                        self.snap.display = info;
+                    }
+                }
                 TrayUiNotification::Toast { message, is_err } => self.notify(message, is_err),
                 TrayUiNotification::VisibilityChanged(visible) => {
                     if visible {

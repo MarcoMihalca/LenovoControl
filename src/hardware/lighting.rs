@@ -90,6 +90,37 @@ pub fn has_wmi_white_keyboard(wmi: &WmiClient) -> bool {
         .unwrap_or(false)
 }
 
+/// Resolves the `LENOVO_LIGHTING_METHOD` WMI instance path once when WMI white keyboard
+/// lighting is supported, avoiding repeated `LENOVO_LIGHTING_DATA` table scans during live sync.
+pub fn resolve_lighting_method_path(wmi: &WmiClient) -> Option<String> {
+    if !has_wmi_white_keyboard(wmi) {
+        return None;
+    }
+    wmi.first_instance_path(CLASS_LIGHTING_METHOD).ok()
+}
+
+/// Fast, dGPU-safe keyboard backlight state read for live UI synchronization:
+/// uses a cached `LENOVO_LIGHTING_METHOD` instance path (zero `LENOVO_GAMEZONE_DATA` touch)
+/// or falls back to the `\\.\EnergyDrv` EC IOCTL (`0x83102144`).
+pub fn read_keyboard_backlight_fast(
+    wmi: Option<&WmiClient>,
+    cached_method_path: Option<&str>,
+) -> Option<WhiteKeyboardBacklight> {
+    if let (Some(client), Some(path)) = (wmi, cached_method_path) {
+        if let Ok(out) = client.exec_method(
+            CLASS_LIGHTING_METHOD,
+            path,
+            "Get_Lighting_Current_Status",
+            &[("Lighting_ID", WmiValue::U8(0))],
+        ) {
+            let raw_level = out.get_u8("Current_Brightness_Level").unwrap_or(1);
+            return WhiteKeyboardBacklight::from_wmi_level(raw_level)
+                .or(Some(WhiteKeyboardBacklight::Off));
+        }
+    }
+    read_keyboard_backlight_driver()
+}
+
 pub fn read_keyboard_backlight(wmi: &WmiClient) -> KeyboardBacklightInfo {
     if has_wmi_white_keyboard(wmi) {
         if let Ok(path) = wmi.first_instance_path(CLASS_LIGHTING_METHOD) {

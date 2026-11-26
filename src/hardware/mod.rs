@@ -468,6 +468,19 @@ impl HardwareController {
         })
     }
 
+    pub fn get_keyboard_backlight_live(&self) -> KeyboardBacklightInfo {
+        self.with_wmi(|wmi| Ok(lighting::read_keyboard_backlight(wmi)))
+            .unwrap_or_default()
+    }
+
+    pub fn get_touchpad_lock_live(&self) -> Option<bool> {
+        self.with_wmi(|wmi| {
+            let gz = GameZone::open(wmi)?;
+            Ok(gz.read_state_passive(false).touchpad_locked)
+        })
+        .ok()
+    }
+
     pub fn set_battery_charge_mode(&self, mode: BatteryChargeMode) -> Result<(), HardwareError> {
         energy_drv::set_battery_charge_mode(mode)?;
         Ok(())
