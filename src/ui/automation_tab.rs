@@ -399,8 +399,9 @@ fn edit_power_rule(
                     });
                 ui.end_row();
 
-                // Panel Overdrive
-                ui.label(RichText::new("Panel Overdrive").size(12.0).color(TEXT_MUTED));
+                // Overdrive Ecran (LCD pixel response time)
+                ui.label(RichText::new("Overdrive Ecran").size(12.0).color(TEXT_MUTED))
+                    .on_hover_text("Reduce timpul de răspuns al ecranului LCD (mai puțin ghosting în jocuri).");
                 let od_label = match rule.overdrive {
                     None => "Neschimbat",
                     Some(true) => "Pornit",
