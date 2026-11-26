@@ -128,13 +128,17 @@ fn main() -> eframe::Result<()> {
         cfg.ui.telemetry_interval_ms
     }));
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let window_visible = Arc::new(AtomicBool::new(!start_min));
     let dgpu_force_refresh = Arc::new(AtomicBool::new(false));
+    let dgpu_nvml_paused = Arc::new(AtomicBool::new(false));
     let (evt_tx, evt_rx) = unbounded();
 
     let _tel_handle = spawn_telemetry_thread(
         Arc::clone(&telemetry),
         Arc::clone(&interval_ms),
+        Arc::clone(&window_visible),
         Arc::clone(&dgpu_force_refresh),
+        Arc::clone(&dgpu_nvml_paused),
         Arc::clone(&stop_flag),
     );
     let _evt_handles = spawn_event_watchers(evt_tx, Arc::clone(&stop_flag));
@@ -166,7 +170,9 @@ fn main() -> eframe::Result<()> {
                 hw,
                 telemetry,
                 interval_ms,
+                window_visible,
                 dgpu_force_refresh,
+                dgpu_nvml_paused,
                 evt_rx,
                 stop_flag,
                 start_min,

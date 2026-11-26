@@ -68,9 +68,14 @@ pub struct LoqApp {
     telemetry: Arc<RwLock<TelemetryStore>>,
     telemetry_interval_ms: Arc<AtomicU64>,
     dgpu_force_refresh: Arc<AtomicBool>,
+    dgpu_nvml_paused: Arc<AtomicBool>,
     dgpu_restarting: Arc<AtomicBool>,
+    gpu_mode_switching: Arc<AtomicBool>,
+    dgpu_eject_gen: Arc<AtomicU64>,
     dgpu_action_tx: Sender<(String, bool)>,
     dgpu_action_rx: Receiver<(String, bool)>,
+    gpu_mode_tx: Sender<GpuWorkingMode>,
+    gpu_mode_rx: Receiver<GpuWorkingMode>,
     event_rx: Receiver<HardwareEvent>,
     tray_rx: Receiver<TrayUiNotification>,
     refresh_tx: Sender<FullHardwareSnapshot>,
@@ -107,7 +112,9 @@ impl LoqApp {
         hw: Arc<HardwareController>,
         telemetry: Arc<RwLock<TelemetryStore>>,
         telemetry_interval_ms: Arc<AtomicU64>,
+        window_visible: Arc<AtomicBool>,
         dgpu_force_refresh: Arc<AtomicBool>,
+        dgpu_nvml_paused: Arc<AtomicBool>,
         event_rx: Receiver<HardwareEvent>,
         stop_flag: Arc<AtomicBool>,
         start_minimized: bool,
@@ -141,12 +148,15 @@ impl LoqApp {
             config.ai_engine_balanced,
             snap.gamezone_state.intelligent_submode,
         );
-        let window_visible = Arc::new(AtomicBool::new(!start_minimized));
+        window_visible.store(!start_minimized, Ordering::SeqCst);
         let (tray_tx, tray_rx) = unbounded();
         let (refresh_tx, refresh_rx) = unbounded();
         let refresh_in_flight = Arc::new(AtomicBool::new(false));
         let dgpu_restarting = Arc::new(AtomicBool::new(false));
+        let gpu_mode_switching = Arc::new(AtomicBool::new(false));
+        let dgpu_eject_gen = Arc::new(AtomicU64::new(0));
         let (dgpu_action_tx, dgpu_action_rx) = unbounded();
+        let (gpu_mode_tx, gpu_mode_rx) = unbounded();
 
         let _tray_thread = spawn_tray_thread(TraySpawnConfig {
             ctx: cc.egui_ctx.clone(),
@@ -157,6 +167,7 @@ impl LoqApp {
             cool_shutdown_default_mins: Arc::clone(&cool_shutdown_default_mins),
             supported_rates: snap.display.supported_rates.clone(),
             window_visible: Arc::clone(&window_visible),
+            dgpu_force_refresh: Arc::clone(&dgpu_force_refresh),
             stop_flag: Arc::clone(&stop_flag),
             ui_tx: tray_tx,
             ai_wake: ai_engine.wake_sender(),
@@ -179,6 +190,25 @@ impl LoqApp {
             telemetry_interval_ms.store(config.ui.tray_telemetry_interval_ms, Ordering::Relaxed);
         }
 
+        // Exact LLT App.InitHybridModeAsync() parity: if BIOS is already in Hybrid-iGPU Only
+        // on startup but Windows still sees the dGPU on PCIe, run the NotifyDGPUStatus retry loop!
+        if snap.gamezone_state.gpu_mode == Some(GpuWorkingMode::HybridIGpuOnly)
+            && crate::hardware::dgpu::is_dgpu_display_interface_available()
+        {
+            let gen = dgpu_eject_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            spawn_ensure_dgpu_ejected(
+                Arc::clone(&hw),
+                Arc::clone(&dgpu_eject_gen),
+                gen,
+                Arc::clone(&dgpu_nvml_paused),
+                Arc::clone(&dgpu_force_refresh),
+                Arc::clone(&stop_flag),
+                dgpu_action_tx.clone(),
+                cc.egui_ctx.clone(),
+                false,
+            );
+        }
+
         let mut app = Self {
             tab: Tab::Dashboard,
             hw,
@@ -186,9 +216,14 @@ impl LoqApp {
             telemetry,
             telemetry_interval_ms,
             dgpu_force_refresh,
+            dgpu_nvml_paused,
             dgpu_restarting,
+            gpu_mode_switching,
+            dgpu_eject_gen,
             dgpu_action_tx,
             dgpu_action_rx,
+            gpu_mode_tx,
+            gpu_mode_rx,
             event_rx,
             tray_rx,
             refresh_tx,
@@ -316,12 +351,20 @@ impl LoqApp {
         self.notify("Se repornește placa video NVIDIA (dGPU)...", false);
         let flag = Arc::clone(&self.dgpu_restarting);
         let force_ref = Arc::clone(&self.dgpu_force_refresh);
+        let nvml_paused = Arc::clone(&self.dgpu_nvml_paused);
         let tx = self.dgpu_action_tx.clone();
         let ctx = ctx.clone();
         let _ = std::thread::Builder::new()
             .name("loq-dgpu-restart".into())
             .spawn(move || {
+                // Release LOQControl's own NVML handle cleanly before SetupAPI disable/enable
+                nvml_paused.store(true, Ordering::Release);
+                force_ref.store(true, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(250));
+
                 let res = crate::hardware::dgpu::restart_nvidia_dgpu();
+
+                nvml_paused.store(false, Ordering::Release);
                 force_ref.store(true, Ordering::Release);
                 flag.store(false, Ordering::Release);
                 match res {
@@ -330,6 +373,87 @@ impl LoqApp {
                     }
                     Err(err) => {
                         let _ = tx.send((err, true));
+                    }
+                }
+                ctx.request_repaint();
+            });
+    }
+
+    /// Switches between Hybrid / Hybrid-iGPU Only / Hybrid-Auto with full Lenovo Legion Toolkit
+    /// parity: drops NVML handles first, executes `SetIGPUModeStatus` without redundant
+    /// `SetGSyncStatus`, and runs `NotifyDGPUStatus` / `EnsureDGPUEjectedIfNeeded` handshakes.
+    fn trigger_gpu_mode_switch(&mut self, target: GpuWorkingMode, ctx: &egui::Context) {
+        if self.gpu_mode_switching.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let gen = self.dgpu_eject_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.notify(format!("Se aplică modul GPU -> {}...", target.label()), false);
+
+        let hw = Arc::clone(&self.hw);
+        let switching = Arc::clone(&self.gpu_mode_switching);
+        let nvml_paused = Arc::clone(&self.dgpu_nvml_paused);
+        let force_ref = Arc::clone(&self.dgpu_force_refresh);
+        let eject_gen = Arc::clone(&self.dgpu_eject_gen);
+        let stop_flag = Arc::clone(&self.stop_flag);
+        let toast_tx = self.dgpu_action_tx.clone();
+        let mode_tx = self.gpu_mode_tx.clone();
+        let ctx = ctx.clone();
+
+        let _ = std::thread::Builder::new()
+            .name("loq-gpu-mode-switch".into())
+            .spawn(move || {
+                // Pause telemetry NVML and drop any open handle BEFORE calling Lenovo BIOS WMI
+                // so LOQControl itself never vetoes Windows ACPI PCIe hot-eject!
+                nvml_paused.store(true, Ordering::Release);
+                force_ref.store(true, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(300));
+
+                let set_res = hw.set_gpu_mode(target);
+                switching.store(false, Ordering::Release);
+
+                match set_res {
+                    Ok(actual) => {
+                        let _ = mode_tx.send(actual);
+                        if actual == GpuWorkingMode::HybridIGpuOnly {
+                            let _ = toast_tx.send((
+                                "Mod GPU -> Hybrid-iGPU Only (se finalizează deconectarea dGPU...)".into(),
+                                false,
+                            ));
+                            // Keep NVML paused while LLT EnsureDGPUEjectedIfNeeded retry loop completes
+                            spawn_ensure_dgpu_ejected(
+                                hw,
+                                eject_gen,
+                                gen,
+                                nvml_paused,
+                                force_ref,
+                                stop_flag,
+                                toast_tx,
+                                ctx.clone(),
+                                true,
+                            );
+                        } else {
+                            nvml_paused.store(false, Ordering::Release);
+                            force_ref.store(true, Ordering::Release);
+                            let on_ac = crate::hardware::telemetry::read_ac_online();
+                            let msg = if actual == GpuWorkingMode::HybridAuto && on_ac {
+                                "Mod GPU -> Hybrid-Auto (dGPU se deconectează automat pe baterie; pe AC rămâne disponibil)".into()
+                            } else {
+                                format!("Mod GPU -> {}", actual.label())
+                            };
+                            let _ = toast_tx.send((msg, false));
+                            spawn_notify_dgpu_later(
+                                hw,
+                                eject_gen,
+                                gen,
+                                force_ref,
+                                stop_flag,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        nvml_paused.store(false, Ordering::Release);
+                        force_ref.store(true, Ordering::Release);
+                        let _ = toast_tx.send((format!("Eroare Mod GPU: {err}"), true));
                     }
                 }
                 ctx.request_repaint();
@@ -438,9 +562,12 @@ impl LoqApp {
             self.apply_hardware_snapshot(snap);
         }
 
-        // 0b. Completed background dGPU actions (Restart dGPU)
+        // 0b. Completed background dGPU actions (Restart dGPU / GPU Mode switch)
         while let Ok((msg, is_err)) = self.dgpu_action_rx.try_recv() {
             self.notify(msg, is_err);
+        }
+        while let Ok(mode) = self.gpu_mode_rx.try_recv() {
+            self.snap.gamezone_state.gpu_mode = Some(mode);
         }
 
         // 1. Hardware events (Fn+Q & AC/DC transition)
@@ -456,6 +583,16 @@ impl LoqApp {
                 HardwareEvent::PowerSourceChanged { on_ac } => {
                     self.snap.on_ac = on_ac;
                     self.ai_engine.notify_state_changed();
+                    // LLT PowerStateListener parity: notify BIOS dGPU status 5s after AC/DC transition
+                    // so Hybrid-Auto / Hybrid-iGPU Only completes PCIe attach/eject cleanly.
+                    let gen = self.dgpu_eject_gen.load(Ordering::Acquire);
+                    spawn_notify_dgpu_later(
+                        Arc::clone(&self.hw),
+                        Arc::clone(&self.dgpu_eject_gen),
+                        gen,
+                        Arc::clone(&self.dgpu_force_refresh),
+                        Arc::clone(&self.stop_flag),
+                    );
                     if let Some(summary) = crate::automation::apply_power_source_rule(
                         &self.config.automation,
                         &self.hw,
@@ -1420,11 +1557,13 @@ impl eframe::App for LoqApp {
                         Tab::Hardware => {
                             let mut actions = Vec::new();
                             let dgpu_busy = self.dgpu_restarting.load(Ordering::Acquire);
+                            let gpu_switching = self.gpu_mode_switching.load(Ordering::Acquire);
                             render_hardware_tab(
                                 ui,
                                 &self.snap,
                                 &tel_snapshot,
                                 dgpu_busy,
+                                gpu_switching,
                                 &mut actions,
                             );
                             for act in actions {
@@ -1591,20 +1730,7 @@ impl eframe::App for LoqApp {
                                         if target.requires_reboot_from(cur) {
                                             self.pending_gpu_reboot_mode = Some(target);
                                         } else {
-                                            match self.hw.set_gpu_mode(target) {
-                                                Ok(()) => {
-                                                    self.snap.gamezone_state.gpu_mode =
-                                                        Some(target);
-                                                    self.dgpu_force_refresh
-                                                        .store(true, Ordering::Release);
-                                                    self.notify(
-                                                        format!("Mod GPU -> {}", target.label()),
-                                                        false,
-                                                    );
-                                                }
-                                                Err(e) => self
-                                                    .notify(format!("Eroare Mod GPU: {e}"), true),
-                                            }
+                                            self.trigger_gpu_mode_switch(target, ctx);
                                         }
                                     }
                                     HardwareUiAction::KillAllDgpuApps => {
@@ -1731,12 +1857,12 @@ impl eframe::App for LoqApp {
                         .clicked()
                         {
                             match self.hw.set_gpu_mode(target_mode) {
-                                Ok(()) => {
-                                    self.snap.gamezone_state.gpu_mode = Some(target_mode);
+                                Ok(actual) => {
+                                    self.snap.gamezone_state.gpu_mode = Some(actual);
                                     self.notify(
                                         format!(
                                             "Mod GPU setat la '{}' — repornește Windows pentru aplicare.",
-                                            target_mode.label()
+                                            actual.label()
                                         ),
                                         false,
                                     );
@@ -2275,4 +2401,112 @@ fn spec_row(ui: &mut Ui, key: &str, val: &str) {
                 .color(TEXT_PRIMARY),
         );
     });
+}
+
+/// Exact Lenovo Legion Toolkit `HybridModeFeature.EnsureDGPUEjectedIfNeededAsync` parity:
+/// retries up to 5 times every 5s calling `NotifyDGPUStatus` while in `Hybrid-iGPU Only`
+/// until Windows cleanly ejects the dGPU PCIe device (releasing NVML pause afterwards).
+#[allow(clippy::too_many_arguments)]
+fn spawn_ensure_dgpu_ejected(
+    hw: Arc<HardwareController>,
+    eject_gen: Arc<AtomicU64>,
+    my_gen: u64,
+    nvml_paused: Arc<AtomicBool>,
+    force_refresh: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    toast_tx: Sender<(String, bool)>,
+    ctx: egui::Context,
+    report_outcome: bool,
+) {
+    let _ = std::thread::Builder::new()
+        .name("loq-dgpu-eject".into())
+        .spawn(move || {
+            nvml_paused.store(true, Ordering::Release);
+            let mut ejected = !crate::hardware::dgpu::is_dgpu_display_interface_available();
+
+            if ejected {
+                let _ = hw.notify_dgpu_status();
+            } else {
+                const MAX_RETRIES: usize = 5;
+                for retry in 1..=MAX_RETRIES {
+                    for _ in 0..25 {
+                        if stop_flag.load(Ordering::Relaxed)
+                            || eject_gen.load(Ordering::Acquire) != my_gen
+                        {
+                            nvml_paused.store(false, Ordering::Release);
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+
+                    if hw.get_gpu_mode_live().ok().flatten() != Some(GpuWorkingMode::HybridIGpuOnly)
+                    {
+                        break;
+                    }
+
+                    if !crate::hardware::dgpu::is_dgpu_display_interface_available() {
+                        let _ = hw.notify_dgpu_status();
+                        ejected = true;
+                        break;
+                    }
+
+                    tracing::info!(
+                        "EnsureDGPUEjected retry {retry}/{MAX_RETRIES}: calling NotifyDGPUStatus"
+                    );
+                    let _ = hw.notify_dgpu_status();
+                }
+
+                if !ejected && !crate::hardware::dgpu::is_dgpu_display_interface_available() {
+                    let _ = hw.notify_dgpu_status();
+                    ejected = true;
+                }
+            }
+
+            if eject_gen.load(Ordering::Acquire) == my_gen {
+                nvml_paused.store(false, Ordering::Release);
+                force_refresh.store(true, Ordering::Release);
+                if report_outcome {
+                    if ejected {
+                        let _ = toast_tx.send((
+                            "dGPU deconectat complet (Hybrid-iGPU Only · 0 W).".into(),
+                            false,
+                        ));
+                    } else {
+                        let _ = toast_tx.send((
+                            "Hybrid-iGPU Only setat în BIOS, dar o aplicație (ex. NVIDIA Overlay) sau un monitor extern împiedică deconectarea dGPU.".into(),
+                            true,
+                        ));
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        });
+}
+
+/// Exact Lenovo Legion Toolkit `AbstractDGPUNotify.NotifyLaterIfNeededAsync` parity:
+/// waits 5 seconds and sends `NotifyDGPUStatus(is_available)` so BIOS/EC stays synchronized
+/// after Hybrid / Hybrid-Auto transitions or AC/DC power source changes.
+fn spawn_notify_dgpu_later(
+    hw: Arc<HardwareController>,
+    eject_gen: Arc<AtomicU64>,
+    my_gen: u64,
+    force_refresh: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("loq-dgpu-notify-later".into())
+        .spawn(move || {
+            for _ in 0..25 {
+                if stop_flag.load(Ordering::Relaxed)
+                    || eject_gen.load(Ordering::Acquire) != my_gen
+                {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if let Ok(avail) = hw.notify_dgpu_status() {
+                tracing::info!("NotifyLaterIfNeeded -> NotifyDGPUStatus({avail})");
+            }
+            force_refresh.store(true, Ordering::Release);
+        });
 }

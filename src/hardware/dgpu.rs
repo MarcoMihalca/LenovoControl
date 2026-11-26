@@ -4,15 +4,22 @@ use std::time::Duration;
 
 use nvml_wrapper::enums::device::UsedGpuMemory;
 use nvml_wrapper::Device;
-use windows::core::PCWSTR;
+use windows::core::{GUID, PCWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Disable_DevNode, CM_Enable_DevNode, CM_Get_DevNode_PropertyW, CM_Get_DevNode_Status,
     SetupDiCallClassInstaller, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
-    SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, SetupDiSetClassInstallParamsW,
-    CM_DEVNODE_STATUS_FLAGS, CM_DISABLE_UI_NOT_OK, CM_PROB, CR_SUCCESS, DICS_DISABLE, DICS_ENABLE,
-    DICS_FLAG_GLOBAL, DIF_PROPERTYCHANGE, DIGCF_PRESENT, DN_STARTED, GUID_DEVCLASS_DISPLAY,
-    SP_CLASSINSTALL_HEADER, SP_DEVINFO_DATA, SP_PROPCHANGE_PARAMS,
+    SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW,
+    SetupDiGetDeviceInterfaceDetailW, SetupDiSetClassInstallParamsW, CM_DEVNODE_STATUS_FLAGS,
+    CM_DISABLE_UI_NOT_OK, CM_PROB, CR_SUCCESS, DICS_DISABLE, DICS_ENABLE, DICS_FLAG_GLOBAL,
+    DIF_PROPERTYCHANGE, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, DIGCF_PROFILE, DN_HAS_PROBLEM,
+    DN_STARTED, GUID_DEVCLASS_DISPLAY, SP_CLASSINSTALL_HEADER, SP_DEVICE_INTERFACE_DATA,
+    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SP_PROPCHANGE_PARAMS,
 };
+
+/// Standard Windows WDK `GUID_DISPLAY_DEVICE_ARRIVAL` (`{1CA05180-A699-450A-9A0C-DE4FBE3DDD89}`),
+/// matching Lenovo Legion Toolkit's `AbstractDGPUNotify.IsDGPUAvailable` & `NativeWindowsMessageListener`.
+pub const GUID_DISPLAY_DEVICE_ARRIVAL: GUID =
+    GUID::from_u128(0x1ca0_5180_a699_450a_9a0c_de4f_be3d_dd89);
 use windows::Win32::Devices::Properties::{DEVPKEY_Device_PowerData, DEVPROPTYPE};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -119,6 +126,173 @@ pub fn decode_cm_power_data_state(raw: &[u8]) -> Option<DgpuPnpPower> {
     }
 }
 
+/// Reads `DEVPKEY_Device_PowerData` + `CM_Get_DevNode_Status` directly on an already-known
+/// Win32 PnP `dev_inst` handle. Returns `None` if the devnode vanished (e.g. PCIe hot-eject).
+fn probe_dev_inst_power(dev_inst: u32) -> Option<DgpuPnpPower> {
+    unsafe {
+        let mut status = CM_DEVNODE_STATUS_FLAGS(0);
+        let mut problem = CM_PROB(0);
+        let cr = CM_Get_DevNode_Status(&mut status, &mut problem, dev_inst, 0);
+        if cr != CR_SUCCESS {
+            return None;
+        }
+        if (status.0 & DN_STARTED.0) == 0 {
+            return Some(DgpuPnpPower::Disabled);
+        }
+
+        let mut prop_type = DEVPROPTYPE(0);
+        let mut buf = [0u8; 128];
+        let mut buf_size = buf.len() as u32;
+        let p_cr = CM_Get_DevNode_PropertyW(
+            dev_inst,
+            &DEVPKEY_Device_PowerData,
+            &mut prop_type,
+            Some(buf.as_mut_ptr()),
+            &mut buf_size,
+            0,
+        );
+        if p_cr == CR_SUCCESS {
+            Some(
+                decode_cm_power_data_state(&buf[..(buf_size as usize).min(buf.len())])
+                    .unwrap_or(DgpuPnpPower::AwakeD0),
+            )
+        } else {
+            Some(DgpuPnpPower::AwakeD0)
+        }
+    }
+}
+
+/// Cached zero-wake PnP power-state reader for the NVIDIA discrete GPU.
+/// Avoids calling `SetupDiGetClassDevsW` every second during steady-state polling: once the
+/// `dev_inst` handle is discovered, steady ticks only issue `CM_Get_DevNode_Status` +
+/// `CM_Get_DevNode_PropertyW(DEVPKEY_Device_PowerData)` (<0.1ms, proven 100% passive).
+#[derive(Debug, Default)]
+pub struct DgpuPnpMonitor {
+    cached: Option<(String, u32)>,
+}
+
+impl DgpuPnpMonitor {
+    pub fn new() -> Self {
+        Self { cached: None }
+    }
+
+    pub fn probe(&mut self, force_rescan: bool) -> Option<DgpuPnpInfo> {
+        if !force_rescan {
+            if let Some((ref inst_id, dev_inst)) = self.cached {
+                if let Some(power) = probe_dev_inst_power(dev_inst) {
+                    return Some(DgpuPnpInfo {
+                        instance_id: inst_id.clone(),
+                        dev_inst,
+                        power,
+                    });
+                }
+                self.cached = None;
+            }
+        } else {
+            self.cached = None;
+        }
+
+        let info = probe_nvidia_pnp();
+        if let Some(ref i) = info {
+            self.cached = Some((i.instance_id.clone(), i.dev_inst));
+        }
+        info
+    }
+}
+
+/// Exact native Rust port of Lenovo Legion Toolkit's `AbstractDGPUNotify.IsDGPUAvailable`:
+/// passively checks `GUID_DISPLAY_DEVICE_ARRIVAL` device interfaces for a healthy NVIDIA
+/// display adapter (`pci#ven_10de`) without `DN_HAS_PROBLEM`. Used for Lenovo BIOS
+/// `NotifyDGPUStatus(0|1)` handshakes in `Hybrid-iGPU Only` and `Hybrid-Auto`.
+pub fn is_dgpu_display_interface_available() -> bool {
+    unsafe {
+        let Ok(hdev) = SetupDiGetClassDevsW(
+            Some(&GUID_DISPLAY_DEVICE_ARRIVAL),
+            PCWSTR::null(),
+            None,
+            DIGCF_DEVICEINTERFACE | DIGCF_PRESENT | DIGCF_PROFILE,
+        ) else {
+            return probe_nvidia_pnp().is_some();
+        };
+
+        let mut index = 0u32;
+        let mut available = false;
+
+        loop {
+            let mut dev_info = SP_DEVINFO_DATA {
+                cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+            if SetupDiEnumDeviceInfo(hdev, index, &mut dev_info).is_err() {
+                break;
+            }
+            let mut iface = SP_DEVICE_INTERFACE_DATA {
+                cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+                ..Default::default()
+            };
+            let ok_iface = SetupDiEnumDeviceInterfaces(
+                hdev,
+                None,
+                &GUID_DISPLAY_DEVICE_ARRIVAL,
+                index,
+                &mut iface,
+            )
+            .is_ok();
+            index += 1;
+            if !ok_iface {
+                continue;
+            }
+
+            let mut needed = 0u32;
+            let _ = SetupDiGetDeviceInterfaceDetailW(hdev, &iface, None, 0, Some(&mut needed), None);
+            if needed < size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32 {
+                continue;
+            }
+
+            let mut buf = vec![0u8; needed as usize];
+            let detail_ptr = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+            (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+            if SetupDiGetDeviceInterfaceDetailW(
+                hdev,
+                &iface,
+                Some(detail_ptr),
+                needed,
+                None,
+                None,
+            )
+            .is_err()
+            {
+                continue;
+            }
+
+            let path_ptr = &(*detail_ptr).DevicePath as *const u16;
+            let mut len = 0usize;
+            while len < 512 && *path_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let dev_path = String::from_utf16_lossy(std::slice::from_raw_parts(path_ptr, len));
+            if !dev_path.to_ascii_lowercase().contains("pci#ven_10de") {
+                continue;
+            }
+
+            let mut status = CM_DEVNODE_STATUS_FLAGS(0);
+            let mut problem = CM_PROB(0);
+            if CM_Get_DevNode_Status(&mut status, &mut problem, dev_info.DevInst, 0) != CR_SUCCESS {
+                continue;
+            }
+            if (status.0 & DN_HAS_PROBLEM.0) != 0 {
+                continue;
+            }
+
+            available = true;
+            break;
+        }
+
+        let _ = SetupDiDestroyDeviceInfoList(hdev);
+        available
+    }
+}
+
 /// Passively probes Windows PnP Manager for the NVIDIA display adapter (`PCI\VEN_10DE...`)
 /// and its current D-state (`D0` vs `D3`). Never touches NVML or wakes a sleeping GPU!
 /// Returns `None` when the dGPU is disconnected from the PCIe bus (e.g. `Hybrid-iGPU Only`).
@@ -155,37 +329,7 @@ pub fn probe_nvidia_pnp() -> Option<DgpuPnpInfo> {
                 continue;
             }
 
-            let mut status = CM_DEVNODE_STATUS_FLAGS(0);
-            let mut problem = CM_PROB(0);
-            let cr = CM_Get_DevNode_Status(&mut status, &mut problem, dev_info.DevInst, 0);
-            let started = cr == CR_SUCCESS && (status.0 & DN_STARTED.0) != 0;
-            if !started {
-                found = Some(DgpuPnpInfo {
-                    instance_id: inst_id,
-                    dev_inst: dev_info.DevInst,
-                    power: DgpuPnpPower::Disabled,
-                });
-                break;
-            }
-
-            let mut prop_type = DEVPROPTYPE(0);
-            let mut buf = [0u8; 128];
-            let mut buf_size = buf.len() as u32;
-            let p_cr = CM_Get_DevNode_PropertyW(
-                dev_info.DevInst,
-                &DEVPKEY_Device_PowerData,
-                &mut prop_type,
-                Some(buf.as_mut_ptr()),
-                &mut buf_size,
-                0,
-            );
-            let power = if p_cr == CR_SUCCESS {
-                decode_cm_power_data_state(&buf[..(buf_size as usize).min(buf.len())])
-                    .unwrap_or(DgpuPnpPower::AwakeD0)
-            } else {
-                DgpuPnpPower::AwakeD0
-            };
-
+            let power = probe_dev_inst_power(dev_info.DevInst).unwrap_or(DgpuPnpPower::Disabled);
             found = Some(DgpuPnpInfo {
                 instance_id: inst_id,
                 dev_inst: dev_info.DevInst,

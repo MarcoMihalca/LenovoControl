@@ -184,6 +184,10 @@ impl HardwareController {
     }
 
     pub fn refresh_all(&self) -> FullHardwareSnapshot {
+        let dgpu_awake = matches!(
+            dgpu::probe_nvidia_pnp(),
+            Some(info) if info.power == dgpu::DgpuPnpPower::AwakeD0
+        );
         let mut snap = FullHardwareSnapshot {
             is_elevated: is_elevated(),
             on_ac: telemetry::read_ac_online(),
@@ -201,15 +205,16 @@ impl HardwareController {
             cap_flags,
             power_limits,
             keyboard_backlight,
-        )) = self.with_wmi(|wmi| {
+        )) = self.with_wmi(move |wmi| {
             let (mut gz_caps, mut gz_state) = if let Ok(gz) = GameZone::open(wmi) {
-                (gz.probe_capabilities(), gz.read_state())
+                (gz.probe_capabilities(), gz.read_state_passive(dgpu_awake))
             } else {
                 (GameZoneCapabilities::default(), GameZoneState::default())
             };
 
-            // Gen 8 live fan RPM, temps & Full Speed via LENOVO_OTHER_METHOD (SensorsControllerV3)
-            if let Ok(sensors) = power_limits::read_gen8_sensors(wmi) {
+            // Gen 8 live fan RPM, temps & Full Speed via LENOVO_OTHER_METHOD (SensorsControllerV3).
+            // Skip GPU temp (0x0505_0000) when dGPU is sleeping/disconnected so refresh never wakes it!
+            if let Ok(sensors) = power_limits::read_gen8_sensors_passive(wmi, dgpu_awake) {
                 if let Some(t) = sensors.cpu_temp_c {
                     gz_state.cpu_temp_c = t;
                 }
@@ -421,11 +426,34 @@ impl HardwareController {
         })
     }
 
-    pub fn set_gpu_mode(&self, mode: GpuWorkingMode) -> Result<(), HardwareError> {
+    pub fn get_gpu_mode_live(&self) -> Result<Option<GpuWorkingMode>, HardwareError> {
+        self.with_wmi(|wmi| {
+            let gz = GameZone::open(wmi)?;
+            Ok(gz.get_gpu_mode())
+        })
+    }
+
+    /// Sets the Lenovo GPU Working Mode with exact Lenovo Legion Toolkit parity
+    /// (never calls `SetGSyncStatus` redundantly; re-reads live BIOS state afterwards).
+    pub fn set_gpu_mode(&self, mode: GpuWorkingMode) -> Result<GpuWorkingMode, HardwareError> {
         self.with_wmi(move |wmi| {
             let gz = GameZone::open(wmi)?;
             gz.set_gpu_mode(mode)?;
-            Ok(())
+            Ok(gz.get_gpu_mode().unwrap_or(mode))
+        })
+    }
+
+    /// Sends Lenovo's ACPI/BIOS dGPU availability handshake (`LENOVO_GAMEZONE_DATA::NotifyDGPUStatus`
+    /// with fallback to `LENOVO_OTHER_METHOD::Set_DGPU_Device_Status`), matching LLT `DGPUNotify`.
+    /// Returns whether Windows currently reports the dGPU display interface as available.
+    pub fn notify_dgpu_status(&self) -> Result<bool, HardwareError> {
+        let available = dgpu::is_dgpu_display_interface_available();
+        self.with_wmi(move |wmi| {
+            let gz_res = GameZone::open(wmi).and_then(|gz| gz.notify_dgpu_status(available));
+            if gz_res.is_err() {
+                let _ = power_limits::set_dgpu_device_status_other(wmi, available);
+            }
+            Ok(available)
         })
     }
 
@@ -488,7 +516,11 @@ impl HardwareController {
             if let Err(e) = power_limits::read_power_limits(wmi) {
                 lines.push_str(&format!("  [diag] CapabilityData01 error: {e}\n"));
             }
-            match power_limits::read_gen8_sensors(wmi) {
+            let dgpu_awake = matches!(
+                dgpu::probe_nvidia_pnp(),
+                Some(info) if info.power == dgpu::DgpuPnpPower::AwakeD0
+            );
+            match power_limits::read_gen8_sensors_passive(wmi, dgpu_awake) {
                 Ok(s) => {
                     lines.push_str(&format!(
                         "  [diag] Gen8 Sensors (OTHER_METHOD): cpu={:?}C gpu={:?}C fan1={:?}RPM fan2={:?}RPM\n",

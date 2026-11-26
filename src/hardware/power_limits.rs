@@ -199,9 +199,15 @@ pub struct Gen8Sensors {
     pub fan2_rpm: Option<u32>,
 }
 
-/// Reads Gen 8 live sensors (CPU temp, GPU temp, Fan 1 RPM, Fan 2 RPM) from `LENOVO_OTHER_METHOD`.
-pub fn read_gen8_sensors(wmi: &WmiClient) -> Result<Gen8Sensors, WmiError> {
-    let path = wmi.first_instance_path(CLASS_OTHER_METHOD)?;
+/// Reads Gen 8 live sensors (CPU temp, optional GPU temp, Fan 1 RPM, Fan 2 RPM) from `LENOVO_OTHER_METHOD`
+/// using a cached instance path (avoiding repeated `SELECT * FROM LENOVO_OTHER_METHOD` scans).
+/// When `include_gpu_temp == false` (dGPU sleeping in D3Cold or disconnected), skips `CAP_GPU_CURRENT_TEMP`
+/// (`0x0505_0000`) so polling never wakes a sleeping NVIDIA dGPU.
+pub fn read_gen8_sensors_cached(
+    wmi: &WmiClient,
+    other_path: &str,
+    include_gpu_temp: bool,
+) -> Result<Gen8Sensors, WmiError> {
     let norm_rpm = |raw: u32| -> u32 {
         // Some BIOS revisions return RPM directly (e.g. 2200), others return RPM/100 (e.g. 22)
         if raw > 0 && raw < 100 {
@@ -210,16 +216,20 @@ pub fn read_gen8_sensors(wmi: &WmiClient) -> Result<Gen8Sensors, WmiError> {
             raw
         }
     };
-    let cpu_temp_c = get_feature_value(wmi, &path, CAP_CPU_CURRENT_TEMP)
+    let cpu_temp_c = get_feature_value(wmi, other_path, CAP_CPU_CURRENT_TEMP)
         .ok()
         .filter(|&v| v > 0 && v < 150);
-    let gpu_temp_c = get_feature_value(wmi, &path, CAP_GPU_CURRENT_TEMP)
-        .ok()
-        .filter(|&v| v > 0 && v < 150);
-    let fan1_rpm = get_feature_value(wmi, &path, CAP_CPU_CURRENT_FAN_SPEED)
+    let gpu_temp_c = if include_gpu_temp {
+        get_feature_value(wmi, other_path, CAP_GPU_CURRENT_TEMP)
+            .ok()
+            .filter(|&v| v > 0 && v < 150)
+    } else {
+        None
+    };
+    let fan1_rpm = get_feature_value(wmi, other_path, CAP_CPU_CURRENT_FAN_SPEED)
         .ok()
         .map(norm_rpm);
-    let fan2_rpm = get_feature_value(wmi, &path, CAP_GPU_CURRENT_FAN_SPEED)
+    let fan2_rpm = get_feature_value(wmi, other_path, CAP_GPU_CURRENT_FAN_SPEED)
         .ok()
         .map(norm_rpm);
     Ok(Gen8Sensors {
@@ -228,6 +238,33 @@ pub fn read_gen8_sensors(wmi: &WmiClient) -> Result<Gen8Sensors, WmiError> {
         fan1_rpm,
         fan2_rpm,
     })
+}
+
+/// Reads Gen 8 live sensors (CPU temp, optional GPU temp, Fan 1 RPM, Fan 2 RPM) from `LENOVO_OTHER_METHOD`.
+pub fn read_gen8_sensors_passive(
+    wmi: &WmiClient,
+    include_gpu_temp: bool,
+) -> Result<Gen8Sensors, WmiError> {
+    let path = wmi.first_instance_path(CLASS_OTHER_METHOD)?;
+    read_gen8_sensors_cached(wmi, &path, include_gpu_temp)
+}
+
+/// Reads Gen 8 live sensors (CPU temp, GPU temp, Fan 1 RPM, Fan 2 RPM) from `LENOVO_OTHER_METHOD`.
+pub fn read_gen8_sensors(wmi: &WmiClient) -> Result<Gen8Sensors, WmiError> {
+    read_gen8_sensors_passive(wmi, true)
+}
+
+/// Fallback Lenovo `LENOVO_OTHER_METHOD::Set_DGPU_Device_Status(Status)` notification used on
+/// newer feature-flags BIOSes when `LENOVO_GAMEZONE_DATA::NotifyDGPUStatus` is unavailable.
+pub fn set_dgpu_device_status_other(wmi: &WmiClient, available: bool) -> Result<(), WmiError> {
+    let path = wmi.first_instance_path(CLASS_OTHER_METHOD)?;
+    wmi.exec_method(
+        CLASS_OTHER_METHOD,
+        &path,
+        "Set_DGPU_Device_Status",
+        &[("Status", WmiValue::U32(u32::from(available)))],
+    )?;
+    Ok(())
 }
 
 pub fn get_fan_full_speed_other(wmi: &WmiClient) -> Result<bool, WmiError> {

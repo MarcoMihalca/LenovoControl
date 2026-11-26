@@ -35,6 +35,7 @@ pub fn render_hardware_tab(
     hw: &FullHardwareSnapshot,
     telemetry: &TelemetryStore,
     dgpu_restarting: bool,
+    gpu_mode_switching: bool,
     actions: &mut Vec<HardwareUiAction>,
 ) {
     page_header(
@@ -299,9 +300,27 @@ pub fn render_hardware_tab(
                         } else {
                             ACCENT_QUIET
                         };
-                        if segmented_button(ui, mode.label(), selected, accent).clicked()
-                            && !selected
-                        {
+                        let mode_tip = match mode {
+                            GpuWorkingMode::Hybrid => {
+                                "Hybrid Mode: dGPU NVIDIA stă în D3Cold sleep (0 W) când nu rulează aplicații 3D și pornește automat la jocuri."
+                            }
+                            GpuWorkingMode::HybridIGpuOnly => {
+                                "Hybrid-iGPU Only: deconectează complet dGPU NVIDIA de pe magistrala PCIe (0 W). Necesită lipsa unui monitor extern pe dGPU și închiderea aplicațiilor care țin placa activă."
+                            }
+                            GpuWorkingMode::HybridAuto => {
+                                "Hybrid-Auto: deconectează automat dGPU doar pe baterie (DC) și îl reconectează automat când laptopul este pe încărcător (AC)."
+                            }
+                            GpuWorkingMode::DGpuOnly => {
+                                "dGPU Only (MUX): conectează ecranul laptopului direct la RTX 4060 (necesită repornirea Windows)."
+                            }
+                        };
+                        let resp = ui
+                            .add_enabled_ui(!gpu_mode_switching, |ui| {
+                                segmented_button(ui, mode.label(), selected, accent)
+                            })
+                            .inner
+                            .on_hover_text(mode_tip);
+                        if resp.clicked() && !selected {
                             actions.push(HardwareUiAction::RequestGpuMode(mode));
                         }
                     }
