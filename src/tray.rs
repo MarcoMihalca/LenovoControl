@@ -10,9 +10,11 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEv
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, DispatchMessageW, FindWindowW, IsIconic, IsWindowVisible, PeekMessageW,
-    SetForegroundWindow, ShowWindowAsync, TranslateMessage, MSG, PM_REMOVE, SW_HIDE, SW_RESTORE,
-    SW_SHOW,
+    BringWindowToTop, DispatchMessageW, FindWindowW, GetWindowLongPtrW, IsIconic, IsWindowVisible,
+    PeekMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync,
+    TranslateMessage, GWL_EXSTYLE, MSG, PM_REMOVE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use crate::hardware::energy_drv::BatteryChargeMode;
@@ -458,6 +460,44 @@ pub fn is_window_shown_on_os(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
 }
 
+/// Temporarily marks the window as `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` during `--minimized`
+/// startup so `eframe 0.31`'s unconditional Frame-1 `post_rendering()` `window.set_visible(true)`
+/// never steals focus or blinks in the taskbar before `ViewportCommand::Visible(false)` hides it
+/// in the exact same frame (avoiding `WS_EX_LAYERED` which can interfere with OpenGL/WGL).
+pub fn cloak_window_for_hidden_startup(hwnd: HWND) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let cloak_bits = (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize;
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | cloak_bits);
+    }
+}
+
+/// Restores normal window style and taskbar button before showing a window that was
+/// cloaked during `--minimized` startup.
+pub fn uncloak_window_for_show(hwnd: HWND) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let cloak_bits = (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize;
+        if (ex & cloak_bits) != 0 {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !cloak_bits);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_FRAMECHANGED
+                    | SWP_ASYNCWINDOWPOS,
+            );
+        }
+    }
+}
+
 /// Explicitly shows, restores, and focuses the LOQControl window.
 /// Uses `ShowWindowAsync` (never cross-thread blocking `ShowWindow` and never queues stale
 /// `ViewportCommand::Visible` into egui while hidden, which previously caused white flicker + re-hide).
@@ -466,6 +506,7 @@ fn show_main_window(cfg: &TraySpawnConfig) {
     let _ = cfg.ui_tx.send(TrayUiNotification::VisibilityChanged(true));
 
     if let Some(hwnd) = find_main_window_hwnd() {
+        uncloak_window_for_show(hwnd);
         unsafe {
             let _ = ShowWindowAsync(hwnd, SW_SHOW);
             if IsIconic(hwnd).as_bool() {
