@@ -329,6 +329,126 @@ pub fn sparkline(ui: &mut Ui, values: &[f32], min_v: f32, max_v: f32, color: Col
     painter.add(egui::Shape::line(pts, Stroke::new(1.5_f32, color)));
 }
 
+/// One series in a single or dual telemetry sparkline chart.
+pub struct SparklineSeries<'a> {
+    pub label: &'a str,
+    pub values: &'a [f32],
+    pub min_v: f32,
+    pub max_v: f32,
+    pub color: Color32,
+    pub current_text: String,
+}
+
+/// Renders either 1 or 2 telemetry series on a clean, uniform sparkline canvas with a
+/// non-overlapping micro-legend above the chart, subtle 50% horizontal guide, translucent
+/// area fills, anti-aliased strokes, and live trailing endpoint dots.
+pub fn multi_sparkline(
+    ui: &mut Ui,
+    series: &[&SparklineSeries<'_>],
+    height: f32,
+    scale_label: Option<&str>,
+    tooltip: Option<&str>,
+) {
+    if series.is_empty() {
+        return;
+    }
+
+    // Non-overlapping micro-legend strip above the canvas
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        for (idx, s) in series.iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(6.0);
+            }
+            let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+            ui.painter()
+                .circle_filled(dot_rect.center(), 3.0, s.color);
+            ui.label(
+                RichText::new(format!("{} {}", s.label, s.current_text))
+                    .monospace()
+                    .size(10.5)
+                    .color(TEXT_MUTED),
+            );
+        }
+        if let Some(scale) = scale_label.filter(|s| !s.is_empty()) {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(scale)
+                        .monospace()
+                        .size(9.5)
+                        .color(TEXT_DISABLED),
+                );
+            });
+        }
+    });
+
+    ui.add_space(2.0);
+
+    let desired = Vec2::new(ui.available_width().max(80.0), height);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
+    if let Some(tip) = tooltip {
+        resp.on_hover_text(tip);
+    }
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, CornerRadius::same(5), BG_WELL);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0_f32, Color32::from_rgb(24, 31, 44)),
+        egui::StrokeKind::Inside,
+    );
+
+    let pad = 3.0;
+    let inner = Rect::from_min_max(
+        Pos2::new(rect.left() + pad, rect.top() + pad),
+        Pos2::new(rect.right() - pad, rect.bottom() - pad),
+    );
+
+    // Subtle 50% horizontal reference guide
+    let mid_y = inner.center().y;
+    painter.line_segment(
+        [Pos2::new(inner.left(), mid_y), Pos2::new(inner.right(), mid_y)],
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 20)),
+    );
+
+    // Draw back-to-front so series[0] (primary) sits crisply on top
+    for (rev_idx, s) in series.iter().enumerate().rev() {
+        if s.values.len() < 2 {
+            continue;
+        }
+        let span = (s.max_v - s.min_v).max(1.0);
+        let step_x = inner.width() / (s.values.len() - 1) as f32;
+        let mut pts = Vec::with_capacity(s.values.len());
+        for (i, &v) in s.values.iter().enumerate() {
+            let norm = ((v - s.min_v) / span).clamp(0.0, 1.0);
+            let x = inner.left() + i as f32 * step_x;
+            let y = inner.bottom() - norm * inner.height();
+            pts.push(Pos2::new(x, y));
+        }
+        let (fill_alpha, stroke_w, dot_r) = if rev_idx == 0 {
+            (20u8, 1.6_f32, 2.4_f32)
+        } else {
+            (14u8, 1.4_f32, 2.1_f32)
+        };
+        let fill =
+            Color32::from_rgba_unmultiplied(s.color.r(), s.color.g(), s.color.b(), fill_alpha);
+        for w in pts.windows(2) {
+            let quad = vec![
+                w[0],
+                w[1],
+                Pos2::new(w[1].x, inner.bottom()),
+                Pos2::new(w[0].x, inner.bottom()),
+            ];
+            painter.add(egui::Shape::convex_polygon(quad, fill, Stroke::NONE));
+        }
+        if let Some(&last_pt) = pts.last() {
+            painter.add(egui::Shape::line(pts, Stroke::new(stroke_w, s.color)));
+            painter.circle_filled(last_pt, dot_r, s.color);
+        }
+    }
+}
+
 /// Crisp button with leading vector icon and optional semantic accent tint.
 pub fn icon_button(
     ui: &mut Ui,

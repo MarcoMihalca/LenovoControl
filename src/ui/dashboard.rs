@@ -4,7 +4,7 @@ use egui::{
 };
 
 use crate::automation::ai_engine::AiEngineStatus;
-use crate::config::{default_dashboard_cards, DashboardCardId, DashboardCardSlot};
+use crate::config::{default_dashboard_cards, CardGraphMode, DashboardCardId, DashboardCardSlot};
 use crate::hardware::dgpu::DgpuPowerState;
 use crate::hardware::energy_drv::BatteryChargeMode;
 use crate::hardware::gamezone::{GpuWorkingMode, PowerMode};
@@ -13,10 +13,10 @@ use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::FullHardwareSnapshot;
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    card_frame, icon_button, labeled_toggle, meter_bar, mode_color, segmented_button, sparkline,
-    status_badge, well_frame, ACCENT_CUSTOM, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET,
-    ACCENT_WARN, BG_CARD, BG_HOVER, BG_WELL, BORDER_STRONG, BORDER_SUBTLE, TEXT_DISABLED,
-    TEXT_MUTED, TEXT_PRIMARY,
+    card_frame, icon_button, labeled_toggle, meter_bar, mode_color, multi_sparkline,
+    segmented_button, status_badge, well_frame, SparklineSeries, ACCENT_CUSTOM, ACCENT_OK,
+    ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN, BG_CARD, BG_HOVER, BG_WELL, BORDER_STRONG,
+    BORDER_SUBTLE, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY,
 };
 
 #[derive(Debug, Clone)]
@@ -165,10 +165,52 @@ pub fn render_dashboard(
                         }
                     });
                 });
-                ui.add_space(3.0);
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    let any_bar = dashboard_cards.iter().any(|c| c.show_bar);
+                    let all_bars = dashboard_cards.iter().all(|c| c.show_bar);
+                    let any_graph = dashboard_cards.iter().any(|c| c.show_graph);
+                    let all_graphs = dashboard_cards.iter().all(|c| c.show_graph);
+
+                    ui.label(
+                        RichText::new("Global:")
+                            .size(11.5)
+                            .strong()
+                            .color(TEXT_MUTED),
+                    );
+                    if mini_pill_button(ui, "Toate Barele ON", all_bars, ACCENT_QUIET).clicked() {
+                        for slot in dashboard_cards.iter_mut() {
+                            slot.show_bar = true;
+                        }
+                        layout_changed = true;
+                    }
+                    if mini_pill_button(ui, "Toate Barele OFF", !any_bar, ACCENT_QUIET).clicked() {
+                        for slot in dashboard_cards.iter_mut() {
+                            slot.show_bar = false;
+                        }
+                        layout_changed = true;
+                    }
+                    ui.add_space(4.0);
+                    if mini_pill_button(ui, "Toate Graficele ON", all_graphs, ACCENT_OK).clicked() {
+                        for slot in dashboard_cards.iter_mut() {
+                            slot.show_graph = true;
+                        }
+                        layout_changed = true;
+                    }
+                    if mini_pill_button(ui, "Toate Graficele OFF", !any_graph, ACCENT_WARN)
+                        .clicked()
+                    {
+                        for slot in dashboard_cards.iter_mut() {
+                            slot.show_graph = false;
+                        }
+                        layout_changed = true;
+                    }
+                });
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Apasă pe numele unui card pentru a-l afișa/ascunde. Folosește săgețile ‹ › de pe carduri sau trage un card peste altul pentru a schimba ordinea.",
+                        "Pe fiecare card poți activa/dezactiva Bara, Graficul și liniile afișate (un singur grafic sau ambele). Trage sau folosește ‹ › pentru a reordona.",
                     )
                     .size(11.0)
                     .color(TEXT_MUTED),
@@ -201,6 +243,7 @@ pub fn render_dashboard(
         });
     } else {
         let mut pending_swap: Option<(usize, usize)> = None;
+        let mut pending_slot_updates: Vec<(usize, DashboardCardSlot)> = Vec::new();
         let drag_state_id = Id::new("loq_dash_card_drag_src");
         let mut dragged_slot: Option<usize> = if *customize_cards {
             ui.data(|d| d.get_temp(drag_state_id))
@@ -218,10 +261,10 @@ pub fn render_dashboard(
                 ui.columns(2, |cols| {
                     for (col_pos, &slot_idx) in chunk.iter().enumerate() {
                         let vis_pos = row_idx * 2 + col_pos;
-                        let card_id = dashboard_cards[slot_idx].id;
-                        let (rect, move_req, started_drag) = render_card_slot(
+                        let slot = dashboard_cards[slot_idx].clone();
+                        let (rect, move_req, started_drag, updated_slot) = render_card_slot(
                             &mut cols[col_pos],
-                            card_id,
+                            &slot,
                             hw,
                             telemetry,
                             dgpu_restarting,
@@ -232,6 +275,9 @@ pub fn render_dashboard(
                             actions,
                         );
                         card_rects.push((slot_idx, rect));
+                        if let Some(u) = updated_slot {
+                            pending_slot_updates.push((slot_idx, u));
+                        }
                         if started_drag {
                             dragged_slot = Some(slot_idx);
                         }
@@ -248,10 +294,10 @@ pub fn render_dashboard(
             } else {
                 let slot_idx = chunk[0];
                 let vis_pos = row_idx * 2;
-                let card_id = dashboard_cards[slot_idx].id;
-                let (rect, move_req, started_drag) = render_card_slot(
+                let slot = dashboard_cards[slot_idx].clone();
+                let (rect, move_req, started_drag, updated_slot) = render_card_slot(
                     ui,
-                    card_id,
+                    &slot,
                     hw,
                     telemetry,
                     dgpu_restarting,
@@ -262,6 +308,9 @@ pub fn render_dashboard(
                     actions,
                 );
                 card_rects.push((slot_idx, rect));
+                if let Some(u) = updated_slot {
+                    pending_slot_updates.push((slot_idx, u));
+                }
                 if started_drag {
                     dragged_slot = Some(slot_idx);
                 }
@@ -274,6 +323,15 @@ pub fn render_dashboard(
                     pending_swap = Some((slot_idx, visible_indices[target_vis]));
                 }
             }
+        }
+
+        if !pending_slot_updates.is_empty() {
+            for (idx, updated) in pending_slot_updates {
+                if let Some(s) = dashboard_cards.get_mut(idx) {
+                    *s = updated;
+                }
+            }
+            actions.push(DashboardAction::SaveDashboardLayout);
         }
 
         // Complete drag-and-drop swap when pointer is released over another card
@@ -462,10 +520,63 @@ pub fn render_dashboard(
     });
 }
 
+fn mini_pill_button(ui: &mut Ui, label: &str, selected: bool, accent: Color32) -> egui::Response {
+    let fill = if selected {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 30)
+    } else {
+        BG_WELL
+    };
+    let stroke = if selected {
+        Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 155),
+        )
+    } else {
+        Stroke::new(1.0_f32, BORDER_SUBTLE)
+    };
+    let text_col = if selected { TEXT_PRIMARY } else { TEXT_MUTED };
+    ui.add(
+        egui::Button::new(RichText::new(label).size(10.5).color(text_col))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(4))
+            .min_size(Vec2::new(0.0, 20.0)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_card_graph(
+    ui: &mut Ui,
+    slot: &DashboardCardSlot,
+    primary: SparklineSeries<'_>,
+    secondary: SparklineSeries<'_>,
+    height: f32,
+    both_scale: Option<&str>,
+    primary_scale: Option<&str>,
+    secondary_scale: Option<&str>,
+    tooltip: Option<&str>,
+) {
+    if !slot.show_graph {
+        return;
+    }
+    ui.add_space(5.0);
+    match slot.graph_mode {
+        CardGraphMode::Both => {
+            multi_sparkline(ui, &[&primary, &secondary], height, both_scale, tooltip);
+        }
+        CardGraphMode::PrimaryOnly => {
+            multi_sparkline(ui, &[&primary], height, primary_scale, tooltip);
+        }
+        CardGraphMode::SecondaryOnly => {
+            multi_sparkline(ui, &[&secondary], height, secondary_scale, tooltip);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_card_slot(
     ui: &mut Ui,
-    card_id: DashboardCardId,
+    slot: &DashboardCardSlot,
     hw: &FullHardwareSnapshot,
     telemetry: &TelemetryStore,
     dgpu_restarting: bool,
@@ -474,9 +585,11 @@ fn render_card_slot(
     can_move_next: bool,
     is_dragging: bool,
     actions: &mut Vec<DashboardAction>,
-) -> (Rect, Option<i32>, bool) {
+) -> (Rect, Option<i32>, bool, Option<DashboardCardSlot>) {
     let mut move_dir = None;
     let mut started_drag = false;
+    let mut edited = slot.clone();
+    let mut changed = false;
 
     let frame = if is_dragging {
         Frame::new()
@@ -533,25 +646,67 @@ fn render_card_slot(
                     }
                 });
             });
+
+            // Per-card visualization toggles: Bar ON/OFF, Graph ON/OFF, Single vs Dual series
+            ui.add_space(4.0);
+            let (pri_lbl, sec_lbl) = edited.id.graph_series_labels();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                if mini_pill_button(ui, "Bară", edited.show_bar, ACCENT_QUIET)
+                    .on_hover_text("Afișează sau ascunde bara de progres pe acest card")
+                    .clicked()
+                {
+                    edited.show_bar = !edited.show_bar;
+                    changed = true;
+                }
+                if mini_pill_button(ui, "Grafic", edited.show_graph, ACCENT_OK)
+                    .on_hover_text("Afișează sau ascunde graficul live pe acest card")
+                    .clicked()
+                {
+                    edited.show_graph = !edited.show_graph;
+                    changed = true;
+                }
+                if edited.show_graph {
+                    ui.label(RichText::new("·").size(11.0).color(TEXT_DISABLED));
+                    for (mode, lbl) in [
+                        (CardGraphMode::PrimaryOnly, pri_lbl),
+                        (CardGraphMode::SecondaryOnly, sec_lbl),
+                        (CardGraphMode::Both, "Ambele"),
+                    ] {
+                        if mini_pill_button(ui, lbl, edited.graph_mode == mode, ACCENT_CUSTOM)
+                            .clicked()
+                            && edited.graph_mode != mode
+                        {
+                            edited.graph_mode = mode;
+                            changed = true;
+                        }
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.separator();
             ui.add_space(4.0);
         }
 
-        match card_id {
-            DashboardCardId::Cpu => render_cpu_card(ui, telemetry),
-            DashboardCardId::IGpu => render_igpu_card(ui, hw, telemetry),
-            DashboardCardId::Gpu => render_gpu_card(ui, hw, telemetry, dgpu_restarting, actions),
-            DashboardCardId::Fans => render_fans_card(ui, hw, telemetry),
-            DashboardCardId::Battery => render_battery_card(ui, hw, telemetry),
-            DashboardCardId::Ram => render_ram_card(ui, telemetry),
-            DashboardCardId::Disk => render_disk_card(ui, telemetry),
+        match edited.id {
+            DashboardCardId::Cpu => render_cpu_card(ui, &edited, telemetry),
+            DashboardCardId::IGpu => render_igpu_card(ui, &edited, hw, telemetry),
+            DashboardCardId::Gpu => {
+                render_gpu_card(ui, &edited, hw, telemetry, dgpu_restarting, actions)
+            }
+            DashboardCardId::Fans => render_fans_card(ui, &edited, hw, telemetry),
+            DashboardCardId::Battery => render_battery_card(ui, &edited, hw, telemetry),
+            DashboardCardId::Ram => render_ram_card(ui, &edited, telemetry),
+            DashboardCardId::Disk => render_disk_card(ui, &edited, telemetry),
         }
     });
 
-    (resp.response.rect, move_dir, started_drag)
+    (resp.response.rect, move_dir, started_drag, changed.then_some(edited))
 }
 
-fn render_cpu_card(ui: &mut Ui, telemetry: &TelemetryStore) {
+fn render_cpu_card(ui: &mut Ui, slot: &DashboardCardSlot, telemetry: &TelemetryStore) {
     let latest = &telemetry.latest;
+    let cpu_usage_hist: Vec<f32> = telemetry.history.iter().map(|s| s.cpu_usage_pct).collect();
     let cpu_temps: Vec<f32> = telemetry
         .history
         .iter()
@@ -598,13 +753,62 @@ fn render_cpu_card(ui: &mut Ui, telemetry: &TelemetryStore) {
         },
     );
 
-    ui.add_space(6.0);
-    meter_bar(ui, (latest.cpu_usage_pct / 100.0).clamp(0.0, 1.0), ACCENT_QUIET);
-    ui.add_space(6.0);
-    sparkline(ui, &cpu_temps, 30.0, 100.0, temp_color, 34.0);
+    if slot.show_bar {
+        ui.add_space(5.0);
+        meter_bar(ui, (latest.cpu_usage_pct / 100.0).clamp(0.0, 1.0), ACCENT_QUIET);
+    }
+
+    let tip = format!(
+        "CPU: {:.1}%   ·   Temp: {} °C   ·   {} MHz",
+        latest.cpu_usage_pct, latest.cpu_temp_c, latest.cpu_freq_mhz
+    );
+    render_card_graph(
+        ui,
+        slot,
+        SparklineSeries {
+            label: "CPU",
+            values: &cpu_usage_hist,
+            min_v: 0.0,
+            max_v: 100.0,
+            color: ACCENT_QUIET,
+            current_text: format!("{:.0}%", latest.cpu_usage_pct),
+        },
+        SparklineSeries {
+            label: "Temp",
+            values: &cpu_temps,
+            min_v: 30.0,
+            max_v: 100.0,
+            color: temp_color,
+            current_text: format!("{}°C", latest.cpu_temp_c),
+        },
+        40.0,
+        None,
+        Some("0–100%"),
+        Some("30–100°C"),
+        Some(&tip),
+    );
 }
 
-fn render_igpu_card(ui: &mut Ui, hw: &FullHardwareSnapshot, telemetry: &TelemetryStore) {
+fn vram_usage_pct(used: Option<u64>, total: Option<u64>) -> f32 {
+    match (used, total) {
+        (Some(u), Some(t)) if t > 0 => ((u as f64 / t as f64) * 100.0).clamp(0.0, 100.0) as f32,
+        _ => 0.0,
+    }
+}
+
+fn igpu_vram_usage_pct(igpu: &crate::hardware::igpu::IgpuTelemetry) -> f32 {
+    match (igpu.dedicated_used_mb, igpu.dedicated_total_mb) {
+        (Some(u), Some(t)) if t > 0 => ((u as f64 / t as f64) * 100.0).clamp(0.0, 100.0) as f32,
+        _ => vram_usage_pct(igpu.shared_used_mb, igpu.shared_total_mb),
+    }
+}
+
+fn render_igpu_card(
+    ui: &mut Ui,
+    slot: &DashboardCardSlot,
+    hw: &FullHardwareSnapshot,
+    telemetry: &TelemetryStore,
+) {
     let latest = &telemetry.latest;
     let igpu = &latest.igpu;
     let is_mux_only = hw.gamezone_state.gpu_mode == Some(GpuWorkingMode::DGpuOnly);
@@ -613,6 +817,11 @@ fn render_igpu_card(ui: &mut Ui, hw: &FullHardwareSnapshot, telemetry: &Telemetr
         .history
         .iter()
         .map(|s| s.igpu.utilization_pct.unwrap_or(0.0))
+        .collect();
+    let vram_hist: Vec<f32> = telemetry
+        .history
+        .iter()
+        .map(|s| igpu_vram_usage_pct(&s.igpu))
         .collect();
 
     ui.horizontal(|ui| {
@@ -637,6 +846,7 @@ fn render_igpu_card(ui: &mut Ui, hw: &FullHardwareSnapshot, telemetry: &Telemetr
     ui.add_space(6.0);
     if igpu.available && !is_mux_only {
         let util = igpu.utilization_pct.unwrap_or(0.0);
+        let vram_pct = igpu_vram_usage_pct(igpu);
         let vram_str = match (igpu.dedicated_used_mb, igpu.dedicated_total_mb) {
             (Some(u), Some(t)) if t > 0 => format!("VRAM {u}/{t} MB"),
             (Some(u), _) => format!("VRAM {u} MB"),
@@ -667,10 +877,36 @@ fn render_igpu_card(ui: &mut Ui, hw: &FullHardwareSnapshot, telemetry: &Telemetr
                 );
             },
         );
-        ui.add_space(6.0);
-        meter_bar(ui, (util / 100.0).clamp(0.0, 1.0), ACCENT_OK);
-        ui.add_space(6.0);
-        sparkline(ui, &util_hist, 0.0, 100.0, ACCENT_OK, 34.0);
+        if slot.show_bar {
+            ui.add_space(5.0);
+            meter_bar(ui, (util / 100.0).clamp(0.0, 1.0), ACCENT_OK);
+        }
+        let tip = format!("iGPU: {util:.1}%   ·   {vram_str} ({vram_pct:.0}%){shared_str}");
+        render_card_graph(
+            ui,
+            slot,
+            SparklineSeries {
+                label: "GPU",
+                values: &util_hist,
+                min_v: 0.0,
+                max_v: 100.0,
+                color: ACCENT_OK,
+                current_text: format!("{util:.0}%"),
+            },
+            SparklineSeries {
+                label: "VRAM",
+                values: &vram_hist,
+                min_v: 0.0,
+                max_v: 100.0,
+                color: ACCENT_QUIET,
+                current_text: format!("{vram_pct:.0}%"),
+            },
+            40.0,
+            Some("0–100%"),
+            Some("0–100%"),
+            Some("0–100%"),
+            Some(&tip),
+        );
     } else {
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), 26.0),
@@ -690,15 +926,41 @@ fn render_igpu_card(ui: &mut Ui, hw: &FullHardwareSnapshot, telemetry: &Telemetr
                 );
             },
         );
-        ui.add_space(6.0);
-        meter_bar(ui, 0.0, TEXT_MUTED);
-        ui.add_space(6.0);
-        sparkline(ui, &util_hist, 0.0, 100.0, TEXT_MUTED, 34.0);
+        if slot.show_bar {
+            ui.add_space(5.0);
+            meter_bar(ui, 0.0, TEXT_MUTED);
+        }
+        render_card_graph(
+            ui,
+            slot,
+            SparklineSeries {
+                label: "GPU",
+                values: &util_hist,
+                min_v: 0.0,
+                max_v: 100.0,
+                color: TEXT_MUTED,
+                current_text: "0%".into(),
+            },
+            SparklineSeries {
+                label: "VRAM",
+                values: &vram_hist,
+                min_v: 0.0,
+                max_v: 100.0,
+                color: TEXT_DISABLED,
+                current_text: "0%".into(),
+            },
+            40.0,
+            Some("0–100%"),
+            Some("0–100%"),
+            Some("0–100%"),
+            None,
+        );
     }
 }
 
 fn render_gpu_card(
     ui: &mut Ui,
+    slot: &DashboardCardSlot,
     hw: &FullHardwareSnapshot,
     telemetry: &TelemetryStore,
     dgpu_restarting: bool,
@@ -706,10 +968,27 @@ fn render_gpu_card(
 ) {
     let latest = &telemetry.latest;
     let dgpu = &latest.dgpu;
-    let gpu_temps: Vec<f32> = telemetry
+    let util_hist: Vec<f32> = telemetry
         .history
         .iter()
-        .map(|s| s.gpu_temp_c as f32)
+        .map(|s| {
+            if s.dgpu.active {
+                s.dgpu.utilization_pct.unwrap_or(0) as f32
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let vram_hist: Vec<f32> = telemetry
+        .history
+        .iter()
+        .map(|s| {
+            if s.dgpu.active {
+                vram_usage_pct(s.dgpu.vram_used_mb, s.dgpu.vram_total_mb)
+            } else {
+                0.0
+            }
+        })
         .collect();
     let gpu_label = dgpu.name.as_deref().unwrap_or("GPU (NVIDIA RTX 4060)");
     let gpu_temp = dgpu.temp_c.unwrap_or(latest.gpu_temp_c);
@@ -749,9 +1028,10 @@ fn render_gpu_card(
             .map(|w| format!("{w:.1} W"))
             .unwrap_or_else(|| "— W".into());
         let load_u = dgpu.utilization_pct.unwrap_or(0);
-        let vram = match (dgpu.vram_used_mb, dgpu.vram_total_mb) {
-            (Some(u), Some(t)) => format!("   ·   VRAM {u}/{t} MB"),
-            _ => String::new(),
+        let vram_pct = vram_usage_pct(dgpu.vram_used_mb, dgpu.vram_total_mb);
+        let vram_label = match (dgpu.vram_used_mb, dgpu.vram_total_mb) {
+            (Some(u), Some(t)) => format!("VRAM {u}/{t} MB"),
+            _ => "VRAM —".into(),
         };
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), 26.0),
@@ -766,15 +1046,43 @@ fn render_gpu_card(
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new(format!("{pwr}{vram}"))
+                    RichText::new(format!("{pwr}   ·   {vram_label}"))
                         .monospace()
                         .size(11.5)
                         .color(TEXT_MUTED),
                 );
             },
         );
-        ui.add_space(5.0);
-        meter_bar(ui, (load_u as f32 / 100.0).clamp(0.0, 1.0), ACCENT_CUSTOM);
+        if slot.show_bar {
+            ui.add_space(5.0);
+            meter_bar(ui, (load_u as f32 / 100.0).clamp(0.0, 1.0), ACCENT_CUSTOM);
+        }
+        let tip = format!("dGPU: {load_u}%   ·   {vram_label} ({vram_pct:.0}%)   ·   {pwr}");
+        render_card_graph(
+            ui,
+            slot,
+            SparklineSeries {
+                label: "GPU",
+                values: &util_hist,
+                min_v: 0.0,
+                max_v: 100.0,
+                color: ACCENT_CUSTOM,
+                current_text: format!("{load_u}%"),
+            },
+            SparklineSeries {
+                label: "VRAM",
+                values: &vram_hist,
+                min_v: 0.0,
+                max_v: 100.0,
+                color: ACCENT_QUIET,
+                current_text: format!("{vram_pct:.0}%"),
+            },
+            34.0,
+            Some("0–100%"),
+            Some("0–100%"),
+            Some("0–100%"),
+            Some(&tip),
+        );
 
         // Quick dGPU app preview + Kill Apps / Restart dGPU inline controls
         ui.add_space(5.0);
@@ -880,22 +1188,61 @@ fn render_gpu_card(
                 );
             },
         );
-        ui.add_space(6.0);
-        meter_bar(ui, 0.0, ACCENT_OK);
-        ui.add_space(6.0);
-        sparkline(ui, &gpu_temps, 30.0, 95.0, ACCENT_CUSTOM, 28.0);
+        if slot.show_bar {
+            ui.add_space(5.0);
+            meter_bar(ui, 0.0, ACCENT_OK);
+        }
+        render_card_graph(
+            ui,
+            slot,
+            SparklineSeries {
+                label: "GPU",
+                values: &util_hist,
+                min_v: 0.0,
+                max_v: 100.0,
+                color: ACCENT_CUSTOM,
+                current_text: "0%".into(),
+            },
+            SparklineSeries {
+                label: "VRAM",
+                values: &vram_hist,
+                min_v: 0.0,
+                max_v: 100.0,
+                color: ACCENT_QUIET,
+                current_text: "0%".into(),
+            },
+            40.0,
+            Some("0–100%"),
+            Some("0–100%"),
+            Some("0–100%"),
+            Some("dGPU oprit (D3 Sleep / iGPU Only) — istoric GPU % și VRAM %"),
+        );
     }
 }
 
-fn render_fans_card(ui: &mut Ui, hw: &FullHardwareSnapshot, telemetry: &TelemetryStore) {
+fn render_fans_card(
+    ui: &mut Ui,
+    slot: &DashboardCardSlot,
+    hw: &FullHardwareSnapshot,
+    telemetry: &TelemetryStore,
+) {
     let latest = &telemetry.latest;
     let fan1_hist: Vec<f32> = telemetry
         .history
         .iter()
         .map(|s| s.fan1_rpm as f32)
         .collect();
+    let fan2_hist: Vec<f32> = telemetry
+        .history
+        .iter()
+        .map(|s| s.fan2_rpm as f32)
+        .collect();
     let peak_rpm = latest.fan1_rpm.max(latest.fan2_rpm);
-    let hist_peak = fan1_hist.iter().copied().fold(0.0_f32, f32::max) as u32;
+    let hist_peak = fan1_hist
+        .iter()
+        .chain(fan2_hist.iter())
+        .copied()
+        .fold(0.0_f32, f32::max) as u32;
     let bios_table_max = hw.gamezone_caps.fan_max_speed.max(5200);
     let scale_max = bios_table_max.max(peak_rpm).max(hist_peak);
 
@@ -943,22 +1290,71 @@ fn render_fans_card(ui: &mut Ui, hw: &FullHardwareSnapshot, telemetry: &Telemetr
         },
     );
 
-    ui.add_space(6.0);
-    meter_bar(
+    if slot.show_bar {
+        ui.add_space(5.0);
+        meter_bar(
+            ui,
+            (peak_rpm as f32 / scale_max as f32).clamp(0.0, 1.0),
+            if hw.gamezone_state.fan_full_speed || hw.gamezone_state.fan_cooling_boost {
+                ACCENT_PERFORMANCE
+            } else {
+                ACCENT_QUIET
+            },
+        );
+    }
+
+    let scale_str = format!("0–{scale_max} RPM");
+    let tip = format!("Fan CPU: {} RPM   ·   Fan GPU: {} RPM", latest.fan1_rpm, latest.fan2_rpm);
+    render_card_graph(
         ui,
-        (peak_rpm as f32 / scale_max as f32).clamp(0.0, 1.0),
-        if hw.gamezone_state.fan_full_speed || hw.gamezone_state.fan_cooling_boost {
-            ACCENT_PERFORMANCE
-        } else {
-            ACCENT_QUIET
+        slot,
+        SparklineSeries {
+            label: "Fan CPU",
+            values: &fan1_hist,
+            min_v: 0.0,
+            max_v: scale_max as f32,
+            color: ACCENT_QUIET,
+            current_text: format!("{} RPM", latest.fan1_rpm),
         },
+        SparklineSeries {
+            label: "Fan GPU",
+            values: &fan2_hist,
+            min_v: 0.0,
+            max_v: scale_max as f32,
+            color: ACCENT_CUSTOM,
+            current_text: format!("{} RPM", latest.fan2_rpm),
+        },
+        40.0,
+        Some(&scale_str),
+        Some(&scale_str),
+        Some(&scale_str),
+        Some(&tip),
     );
-    ui.add_space(6.0);
-    sparkline(ui, &fan1_hist, 0.0, scale_max as f32, ACCENT_QUIET, 34.0);
 }
 
-fn render_battery_card(ui: &mut Ui, hw: &FullHardwareSnapshot, telemetry: &TelemetryStore) {
+fn render_battery_card(
+    ui: &mut Ui,
+    slot: &DashboardCardSlot,
+    hw: &FullHardwareSnapshot,
+    telemetry: &TelemetryStore,
+) {
     let bat = &telemetry.latest.battery;
+    let pct_hist: Vec<f32> = telemetry
+        .history
+        .iter()
+        .map(|s| s.battery.percent as f32)
+        .collect();
+    let watts_hist: Vec<f32> = telemetry
+        .history
+        .iter()
+        .map(|s| s.battery.power_watts.unwrap_or(0.0).abs())
+        .collect();
+    let max_w = watts_hist
+        .iter()
+        .copied()
+        .fold(60.0_f32, f32::max)
+        .ceil();
+
     ui.horizontal(|ui| {
         draw_icon(
             ui,
@@ -1016,7 +1412,6 @@ fn render_battery_card(ui: &mut Ui, hw: &FullHardwareSnapshot, telemetry: &Telem
         },
     );
 
-    ui.add_space(6.0);
     let frac = (bat.percent as f32 / 100.0).clamp(0.0, 1.0);
     let bar_col = if bat.on_ac {
         ACCENT_OK
@@ -1025,9 +1420,41 @@ fn render_battery_card(ui: &mut Ui, hw: &FullHardwareSnapshot, telemetry: &Telem
     } else {
         ACCENT_WARN
     };
-    meter_bar(ui, frac, bar_col);
 
-    ui.add_space(8.0);
+    if slot.show_bar {
+        ui.add_space(5.0);
+        meter_bar(ui, frac, bar_col);
+    }
+
+    let w_scale = format!("0–{max_w:.0} W");
+    let tip = format!("Baterie: {}%   ·   Putere: {pwr_str}   ·   {health_str}", bat.percent);
+    render_card_graph(
+        ui,
+        slot,
+        SparklineSeries {
+            label: "Nivel",
+            values: &pct_hist,
+            min_v: 0.0,
+            max_v: 100.0,
+            color: bar_col,
+            current_text: format!("{}%", bat.percent),
+        },
+        SparklineSeries {
+            label: "Putere",
+            values: &watts_hist,
+            min_v: 0.0,
+            max_v: max_w,
+            color: ACCENT_QUIET,
+            current_text: pwr_str.clone(),
+        },
+        32.0,
+        None,
+        Some("0–100%"),
+        Some(&w_scale),
+        Some(&tip),
+    );
+
+    ui.add_space(5.0);
     let mode_text = hw
         .energy_state
         .battery_mode
@@ -1039,16 +1466,20 @@ fn render_battery_card(ui: &mut Ui, hw: &FullHardwareSnapshot, telemetry: &Telem
     };
     ui.label(
         RichText::new(format!("Mod încărcare: {mode_text}{cap_str}"))
-            .size(11.5)
+            .size(11.0)
             .color(TEXT_MUTED),
     );
-    ui.add_space(12.0);
 }
 
-fn render_ram_card(ui: &mut Ui, telemetry: &TelemetryStore) {
+fn render_ram_card(ui: &mut Ui, slot: &DashboardCardSlot, telemetry: &TelemetryStore) {
     let latest = &telemetry.latest;
     let ram_pct = if latest.ram_total_gb > 0.0 {
         ((latest.ram_used_gb / latest.ram_total_gb) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let swap_pct = if latest.swap_total_gb > 0.0 {
+        ((latest.swap_used_gb / latest.swap_total_gb) * 100.0).clamp(0.0, 100.0)
     } else {
         0.0
     };
@@ -1058,6 +1489,17 @@ fn render_ram_card(ui: &mut Ui, telemetry: &TelemetryStore) {
         .map(|s| {
             if s.ram_total_gb > 0.0 {
                 (s.ram_used_gb / s.ram_total_gb) * 100.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let swap_hist: Vec<f32> = telemetry
+        .history
+        .iter()
+        .map(|s| {
+            if s.swap_total_gb > 0.0 {
+                (s.swap_used_gb / s.swap_total_gb) * 100.0
             } else {
                 0.0
             }
@@ -1114,18 +1556,53 @@ fn render_ram_card(ui: &mut Ui, telemetry: &TelemetryStore) {
         },
     );
 
-    ui.add_space(6.0);
-    meter_bar(ui, (ram_pct / 100.0).clamp(0.0, 1.0), accent);
-    ui.add_space(6.0);
-    sparkline(ui, &ram_hist, 0.0, 100.0, accent, 34.0);
+    if slot.show_bar {
+        ui.add_space(5.0);
+        meter_bar(ui, (ram_pct / 100.0).clamp(0.0, 1.0), accent);
+    }
+
+    let tip = format!(
+        "RAM: {:.1}/{:.1} GB ({ram_pct:.0}%)   ·   Swap: {:.1}/{:.1} GB ({swap_pct:.0}%)",
+        latest.ram_used_gb, latest.ram_total_gb, latest.swap_used_gb, latest.swap_total_gb
+    );
+    render_card_graph(
+        ui,
+        slot,
+        SparklineSeries {
+            label: "RAM",
+            values: &ram_hist,
+            min_v: 0.0,
+            max_v: 100.0,
+            color: accent,
+            current_text: format!("{ram_pct:.0}%"),
+        },
+        SparklineSeries {
+            label: "Swap",
+            values: &swap_hist,
+            min_v: 0.0,
+            max_v: 100.0,
+            color: ACCENT_CUSTOM,
+            current_text: format!("{swap_pct:.0}%"),
+        },
+        40.0,
+        Some("0–100%"),
+        Some("0–100%"),
+        Some("0–100%"),
+        Some(&tip),
+    );
 }
 
-fn render_disk_card(ui: &mut Ui, telemetry: &TelemetryStore) {
+fn render_disk_card(ui: &mut Ui, slot: &DashboardCardSlot, telemetry: &TelemetryStore) {
     let disk = &telemetry.latest.disk;
     let util_hist: Vec<f32> = telemetry
         .history
         .iter()
         .map(|s| s.disk.utilization_pct)
+        .collect();
+    let temp_hist: Vec<f32> = telemetry
+        .history
+        .iter()
+        .map(|s| s.disk.temp_c.unwrap_or(0) as f32)
         .collect();
 
     let temp_col = match disk.temp_c {
@@ -1177,23 +1654,25 @@ fn render_disk_card(ui: &mut Ui, telemetry: &TelemetryStore) {
         },
     );
 
-    ui.add_space(6.0);
-    let space_frac = if disk.total_capacity_gb > 0.0 {
-        (disk.total_used_gb / disk.total_capacity_gb).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let space_col = if space_frac >= 0.90 {
-        ACCENT_PERFORMANCE
-    } else if space_frac >= 0.78 {
-        ACCENT_WARN
-    } else {
-        ACCENT_OK
-    };
-    meter_bar(ui, space_frac, space_col);
+    if slot.show_bar {
+        ui.add_space(5.0);
+        let space_frac = if disk.total_capacity_gb > 0.0 {
+            (disk.total_used_gb / disk.total_capacity_gb).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let space_col = if space_frac >= 0.90 {
+            ACCENT_PERFORMANCE
+        } else if space_frac >= 0.78 {
+            ACCENT_WARN
+        } else {
+            ACCENT_OK
+        };
+        meter_bar(ui, space_frac, space_col);
+    }
 
-    ui.add_space(4.0);
     if !disk.drives.is_empty() {
+        ui.add_space(4.0);
         let summary: String = disk
             .drives
             .iter()
@@ -1202,8 +1681,40 @@ fn render_disk_card(ui: &mut Ui, telemetry: &TelemetryStore) {
             .join("   ·   ");
         ui.label(RichText::new(summary).monospace().size(10.5).color(TEXT_MUTED));
     }
-    ui.add_space(2.0);
-    sparkline(ui, &util_hist, 0.0, 100.0, ACCENT_QUIET, 22.0);
+
+    let temp_txt = disk
+        .temp_c
+        .map(|t| format!("{t}°C"))
+        .unwrap_or_else(|| "—".into());
+    let tip = format!(
+        "Disk I/O: {:.1}% (R {:.1} / W {:.1} MB/s)   ·   SSD Temp: {temp_txt}",
+        disk.utilization_pct, disk.read_mb_s, disk.write_mb_s
+    );
+    render_card_graph(
+        ui,
+        slot,
+        SparklineSeries {
+            label: "I/O",
+            values: &util_hist,
+            min_v: 0.0,
+            max_v: 100.0,
+            color: ACCENT_QUIET,
+            current_text: format!("{:.0}%", disk.utilization_pct),
+        },
+        SparklineSeries {
+            label: "Temp",
+            values: &temp_hist,
+            min_v: 20.0,
+            max_v: 85.0,
+            color: temp_col,
+            current_text: temp_txt,
+        },
+        28.0,
+        None,
+        Some("0–100%"),
+        Some("20–85°C"),
+        Some(&tip),
+    );
 }
 
 enum TileOutcome {
