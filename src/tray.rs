@@ -18,15 +18,19 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetWindowLongPtrW, IsIconic,
-    IsWindowVisible, PeekMessageW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, TrackPopupMenu,
-    TranslateMessage, CW_USEDEFAULT, GWL_EXSTYLE, GWL_USERDATA, HICON, HMENU, ICONINFO, MSG,
-    PM_REMOVE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPED,
+    IsWindowVisible, PeekMessageW, PostMessageW, RegisterClassW, RegisterDeviceNotificationW,
+    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindowAsync, TrackPopupMenu, TranslateMessage, UnregisterDeviceNotification, CW_USEDEFAULT,
+    DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE,
+    DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W, DEV_BROADCAST_HDR, GWL_EXSTYLE,
+    GWL_USERDATA, HDEVNOTIFY, HICON, HMENU, ICONINFO, MSG, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, PM_REMOVE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_DEVICECHANGE, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
+use crate::hardware::dgpu::GUID_DISPLAY_DEVICE_ARRIVAL;
 use crate::hardware::energy_drv::BatteryChargeMode;
 use crate::hardware::gamezone::PowerMode;
 use crate::hardware::telemetry::{TelemetrySnapshot, TelemetryStore};
@@ -65,6 +69,7 @@ pub struct TraySpawnConfig {
     pub cool_shutdown_default_mins: Arc<AtomicU64>,
     pub supported_rates: Vec<u32>,
     pub window_visible: Arc<AtomicBool>,
+    pub dgpu_force_refresh: Arc<AtomicBool>,
     pub stop_flag: Arc<AtomicBool>,
     pub ui_tx: Sender<TrayUiNotification>,
     pub ai_wake: Sender<()>,
@@ -218,6 +223,8 @@ enum NativeTrayEvent {
     LeftClick,
     RightClick,
     TaskbarRecreated,
+    DisplayDeviceChanged,
+    SystemResumed,
 }
 
 struct TrayWndState {
@@ -243,6 +250,22 @@ unsafe extern "system" fn native_tray_wnd_proc(
                 let _ = st.tx.send(NativeTrayEvent::RightClick);
                 return LRESULT(0);
             }
+        } else if msg == WM_DEVICECHANGE && lparam.0 != 0 {
+            let ev = wparam.0 as u32;
+            if ev == DBT_DEVICEARRIVAL || ev == DBT_DEVICEREMOVECOMPLETE {
+                let hdr = &*(lparam.0 as *const DEV_BROADCAST_HDR);
+                if hdr.dbch_devicetype == DBT_DEVTYP_DEVICEINTERFACE {
+                    let iface = &*(lparam.0 as *const DEV_BROADCAST_DEVICEINTERFACE_W);
+                    if iface.dbcc_classguid == GUID_DISPLAY_DEVICE_ARRIVAL {
+                        let _ = st.tx.send(NativeTrayEvent::DisplayDeviceChanged);
+                    }
+                }
+            }
+        } else if msg == WM_POWERBROADCAST {
+            let ev = wparam.0 as u32;
+            if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+                let _ = st.tx.send(NativeTrayEvent::SystemResumed);
+            }
         } else if st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg {
             let _ = st.tx.send(NativeTrayEvent::TaskbarRecreated);
             return LRESULT(0);
@@ -252,10 +275,12 @@ unsafe extern "system" fn native_tray_wnd_proc(
 }
 
 /// Pure-Win32 System Tray wrapper that always supplies full `NOTIFYICONDATAW.cbSize`, unlocking
-/// the entire 127-character Windows 11 tooltip and guaranteeing strict left-click vs right-click separation.
+/// the entire 127-character Windows 11 tooltip, strict left-click vs right-click separation,
+/// and Win32 `GUID_DISPLAY_DEVICE_ARRIVAL` / resume listeners for Lenovo `NotifyDGPUStatus`.
 struct NativeTrayIcon {
     hwnd: HWND,
     hicon: HICON,
+    dev_notify: HDEVNOTIFY,
     state_ptr: *mut TrayWndState,
 }
 
@@ -301,10 +326,26 @@ impl NativeTrayIcon {
             }));
             let _ = SetWindowLongPtrW(hwnd, GWL_USERDATA, state_ptr as isize);
 
+            // Register for GUID_DISPLAY_DEVICE_ARRIVAL (matches LLT NativeWindowsMessageListener)
+            let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
+                dbcc_size: size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+                dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0,
+                dbcc_reserved: 0,
+                dbcc_classguid: GUID_DISPLAY_DEVICE_ARRIVAL,
+                dbcc_name: [0],
+            };
+            let dev_notify = RegisterDeviceNotificationW(
+                windows::Win32::Foundation::HANDLE(hwnd.0),
+                &filter as *const _ as *const _,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
+            .unwrap_or_default();
+
             let hicon = create_mode_hicon(mode)?;
             let tray = Self {
                 hwnd,
                 hicon,
+                dev_notify,
                 state_ptr,
             };
             if !tray.register_icon(initial_tooltip) {
@@ -372,6 +413,9 @@ impl Drop for NativeTrayIcon {
         unsafe {
             let nid = self.build_nid(NIF_ICON);
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            if !self.dev_notify.is_invalid() {
+                let _ = UnregisterDeviceNotification(self.dev_notify);
+            }
             let _ = SetWindowLongPtrW(self.hwnd, GWL_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
             if !self.hicon.is_invalid() {
@@ -561,9 +605,11 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     });
                 }
 
-                // Handle tray mouse clicks & explorer taskbar restarts
+                // Handle tray mouse clicks, explorer restarts, and display/resume dGPU handshakes
                 let mut left_clicked = false;
                 let mut right_clicked = false;
+                let mut display_changed = false;
+                let mut system_resumed = false;
                 while let Ok(evt) = tray_evt_rx.try_recv() {
                     match evt {
                         NativeTrayEvent::LeftClick => left_clicked = true,
@@ -571,7 +617,44 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                         NativeTrayEvent::TaskbarRecreated => {
                             let _ = tray.register_icon(&last_tooltip);
                         }
+                        NativeTrayEvent::DisplayDeviceChanged => display_changed = true,
+                        NativeTrayEvent::SystemResumed => system_resumed = true,
                     }
+                }
+                if display_changed {
+                    let hw = Arc::clone(&cfg.hw);
+                    let force_ref = Arc::clone(&cfg.dgpu_force_refresh);
+                    let ui_tx = cfg.ui_tx.clone();
+                    let ctx = cfg.ctx.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("loq-dgpu-arrival".into())
+                        .spawn(move || {
+                            if let Ok(avail) = hw.notify_dgpu_status() {
+                                tracing::info!("DisplayDeviceArrival -> NotifyDGPUStatus({avail})");
+                            }
+                            force_ref.store(true, Ordering::Release);
+                            let _ = ui_tx.send(TrayUiNotification::RefreshHardware);
+                            ctx.request_repaint();
+                        });
+                }
+                if system_resumed {
+                    let hw = Arc::clone(&cfg.hw);
+                    let force_ref = Arc::clone(&cfg.dgpu_force_refresh);
+                    let stop = Arc::clone(&cfg.stop_flag);
+                    let _ = std::thread::Builder::new()
+                        .name("loq-dgpu-resume".into())
+                        .spawn(move || {
+                            for _ in 0..25 {
+                                if stop.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(200));
+                            }
+                            if let Ok(avail) = hw.notify_dgpu_status() {
+                                tracing::info!("SystemResume -> NotifyDGPUStatus({avail})");
+                            }
+                            force_ref.store(true, Ordering::Release);
+                        });
                 }
                 if left_clicked && last_toggle_click.elapsed() >= Duration::from_millis(250) {
                     last_toggle_click = Instant::now();

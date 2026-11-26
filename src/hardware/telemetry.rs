@@ -27,10 +27,10 @@ use windows::Win32::System::Power::{
 };
 use windows::Win32::System::Threading::GetSystemTimes;
 
-use crate::hardware::dgpu::{self, DgpuPnpPower, DgpuPowerState, DgpuProcess};
+use crate::hardware::dgpu::{self, DgpuPnpMonitor, DgpuPnpPower, DgpuPowerState, DgpuProcess};
 use crate::hardware::gamezone::GameZone;
 use crate::hardware::igpu::{IgpuMonitor, IgpuTelemetry};
-use crate::hardware::power_limits;
+use crate::hardware::power_limits::{self, CLASS_OTHER_METHOD};
 use crate::hardware::wmi_client::WmiClient;
 
 const MAX_HISTORY: usize = 180;
@@ -595,10 +595,57 @@ fn compute_disk_delta(prev: DiskPerfRaw, curr: DiskPerfRaw) -> (f32, f32, f32) {
     (util_pct, read_mb_s, write_mb_s)
 }
 
+/// Decision returned by `decide_nvml_poll_action` to guarantee zero unwanted dGPU wakes
+/// while still delivering responsive live metrics whenever the RTX 4060 is genuinely active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NvmlPollAction {
+    /// Drop any open `Nvml` handle and report `PoweredOff` (PCIe absent or `D3Cold`/`Disabled`).
+    DropAndPoweredOff { pnp_present: bool },
+    /// Drop any open `Nvml` handle and report passive `Inactive` (NVML paused for mode switch /
+    /// restart, app hidden in Tray, or inside the 6-second Optimus sleep-grace cooldown).
+    DropAndPassiveInactive,
+    /// Query NVML now for live temperature, wattage, VRAM, utilization, and active process list.
+    QueryNvml,
+}
+
+/// Pure sleep-safe decision logic for NVML polling:
+/// - Never holds an open `Nvml` session while the dGPU is sleeping (`SleepingD3`), disabled,
+///   disconnected (`None`), or during a GPU mode switch / restart (`nvml_paused`), so Windows
+///   ACPI PCIe hot-eject (`Hybrid-iGPU Only`) is never vetoed by LOQControl.
+/// - While hidden in System Tray (`!window_visible`), never touches NVML on idle ticks.
+/// - While visible and `AwakeD0`, enforces a 6-second quiet cooldown (`in_inactive_cooldown`)
+///   after seeing `Inactive (0 apps)` so NVIDIA Optimus completes its ~3s idle D3Cold transition.
+pub fn decide_nvml_poll_action(
+    pnp_power: Option<DgpuPnpPower>,
+    nvml_paused: bool,
+    window_visible: bool,
+    force_reinit: bool,
+    in_inactive_cooldown: bool,
+) -> NvmlPollAction {
+    let Some(power) = pnp_power else {
+        return NvmlPollAction::DropAndPoweredOff { pnp_present: false };
+    };
+    if power != DgpuPnpPower::AwakeD0 {
+        return NvmlPollAction::DropAndPoweredOff { pnp_present: true };
+    }
+    if nvml_paused {
+        return NvmlPollAction::DropAndPassiveInactive;
+    }
+    if !window_visible && !force_reinit {
+        return NvmlPollAction::DropAndPassiveInactive;
+    }
+    if in_inactive_cooldown && !force_reinit {
+        return NvmlPollAction::DropAndPassiveInactive;
+    }
+    NvmlPollAction::QueryNvml
+}
+
 pub fn spawn_telemetry_thread(
     store: Arc<RwLock<TelemetryStore>>,
     interval_ms: Arc<AtomicU64>,
+    window_visible: Arc<AtomicBool>,
     dgpu_force_refresh: Arc<AtomicBool>,
+    dgpu_nvml_paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
@@ -615,9 +662,16 @@ pub fn spawn_telemetry_thread(
             let mut cached_drives = read_drives_space();
             let mut cached_disk_temp = read_nvme_temperature_c();
             let wmi = WmiClient::connect_root_wmi().ok();
+            // Cache LENOVO_OTHER_METHOD instance path once; never poll LENOVO_GAMEZONE_DATA
+            // on Gen 8 laptops because GameZone ACPI queries wake a D3Cold RTX 4060!
+            let mut cached_other_path = wmi
+                .as_ref()
+                .and_then(|c| c.first_instance_path(CLASS_OTHER_METHOD).ok());
             let mut igpu_monitor = IgpuMonitor::new();
+            let mut pnp_monitor = DgpuPnpMonitor::new();
             let mut nvml: Option<Nvml> = None;
             let mut cached_dgpu_name: Option<String> = None;
+            let mut nvml_inactive_cooldown_until: Option<Instant> = None;
 
             while !stop.load(Ordering::Relaxed) {
                 sys.refresh_cpu_frequency();
@@ -676,49 +730,80 @@ pub fn spawn_telemetry_thread(
                     drives: cached_drives.clone(),
                 };
 
-                // Prefer Gen 8 LENOVO_OTHER_METHOD (SensorsControllerV3) for live RPM & temps,
-                // falling back to LENOVO_GAMEZONE_DATA where needed.
-                let (gz_cpu_t, gz_gpu_t, gz_fan1, gz_fan2) = wmi
-                    .as_ref()
-                    .and_then(|c| GameZone::open(c).ok())
-                    .map(|gz| gz.get_telemetry_fast())
-                    .unwrap_or((0, 0, 0, 0));
-
-                let gen8 = wmi
-                    .as_ref()
-                    .and_then(|c| power_limits::read_gen8_sensors(c).ok())
-                    .unwrap_or_default();
-
-                let cpu_temp = gen8.cpu_temp_c.unwrap_or(gz_cpu_t);
-                let mut gpu_temp = gen8.gpu_temp_c.unwrap_or(gz_gpu_t);
-                let fan1 = gen8.fan1_rpm.filter(|&v| v > 0).unwrap_or(gz_fan1);
-                let fan2 = gen8.fan2_rpm.filter(|&v| v > 0).unwrap_or(gz_fan2);
-
-                // Sleep-safe dGPU detection: check passive Win32 PnP power state FIRST so we NEVER
-                // wake a sleeping D3Cold / iGPU-Only RTX 4060 via NVML!
+                // 1. Check passive cached Win32 PnP power state FIRST (CM_Get_DevNode_PropertyW,
+                //    0 SetupDi scans, 0 NVML, 0 WMI) BEFORE reading any thermal sensor!
                 let force_reinit = dgpu_force_refresh.swap(false, Ordering::AcqRel);
                 if force_reinit {
                     nvml = None;
+                    nvml_inactive_cooldown_until = None;
                 }
-                let dgpu_tel = match dgpu::probe_nvidia_pnp() {
-                    None => {
+                let pnp_info = pnp_monitor.probe(force_reinit);
+                let pnp_power = pnp_info.as_ref().map(|i| i.power);
+                let dgpu_awake_d0 = pnp_power == Some(DgpuPnpPower::AwakeD0);
+
+                // 2. Read Gen 8 live sensors from cached LENOVO_OTHER_METHOD ONLY (skipping GPU temp
+                //    0x0505_0000 when dGPU is sleeping/disconnected so EC/BIOS never wakes the RTX 4060!).
+                //    Only fall back to LENOVO_GAMEZONE_DATA if LENOVO_OTHER_METHOD is unavailable.
+                if cached_other_path.is_none() {
+                    cached_other_path = wmi
+                        .as_ref()
+                        .and_then(|c| c.first_instance_path(CLASS_OTHER_METHOD).ok());
+                }
+                let (cpu_temp, mut gpu_temp, fan1, fan2) = match (wmi.as_ref(), cached_other_path.as_deref()) {
+                    (Some(c), Some(path)) => match power_limits::read_gen8_sensors_cached(c, path, dgpu_awake_d0) {
+                        Ok(s) => (
+                            s.cpu_temp_c.unwrap_or(0),
+                            s.gpu_temp_c.unwrap_or(0),
+                            s.fan1_rpm.unwrap_or(0),
+                            s.fan2_rpm.unwrap_or(0),
+                        ),
+                        Err(_) => {
+                            cached_other_path = None;
+                            (0, 0, 0, 0)
+                        }
+                    },
+                    (Some(c), None) => GameZone::open(c)
+                        .map(|gz| gz.get_telemetry_fast(dgpu_awake_d0))
+                        .unwrap_or((0, 0, 0, 0)),
+                    _ => (0, 0, 0, 0),
+                };
+
+                // 3. Sleep-safe dGPU NVML sampling with automatic handle release & 6s Optimus sleep grace.
+                let nvml_paused = dgpu_nvml_paused.load(Ordering::Acquire);
+                let is_visible = window_visible.load(Ordering::Relaxed);
+                let in_cooldown = nvml_inactive_cooldown_until
+                    .is_some_and(|until| Instant::now() < until);
+
+                let dgpu_tel = match decide_nvml_poll_action(
+                    pnp_power,
+                    nvml_paused,
+                    is_visible,
+                    force_reinit,
+                    in_cooldown,
+                ) {
+                    NvmlPollAction::DropAndPoweredOff { pnp_present } => {
                         nvml = None;
+                        nvml_inactive_cooldown_until = None;
                         GpuTelemetry {
                             active: false,
                             state: DgpuPowerState::PoweredOff,
-                            pnp_present: false,
+                            pnp_present,
                             name: cached_dgpu_name.clone(),
                             ..Default::default()
                         }
                     }
-                    Some(info) if info.power != DgpuPnpPower::AwakeD0 => GpuTelemetry {
-                        active: false,
-                        state: DgpuPowerState::PoweredOff,
-                        pnp_present: true,
-                        name: cached_dgpu_name.clone(),
-                        ..Default::default()
-                    },
-                    Some(_) => {
+                    NvmlPollAction::DropAndPassiveInactive => {
+                        nvml = None;
+                        GpuTelemetry {
+                            active: false,
+                            state: DgpuPowerState::Inactive,
+                            pnp_present: true,
+                            name: cached_dgpu_name.clone(),
+                            temp_c: (gpu_temp > 0).then_some(gpu_temp),
+                            ..Default::default()
+                        }
+                    }
+                    NvmlPollAction::QueryNvml => {
                         if nvml.is_none() {
                             nvml = Nvml::init().ok();
                         }
@@ -734,10 +819,19 @@ pub fn spawn_telemetry_thread(
                                     gpu_temp = t;
                                 }
                             }
+                            // If dGPU is awake with ZERO apps and NO external monitor, drop NVML
+                            // immediately and enforce a 6s sleep-grace window so Optimus enters D3Cold!
+                            if g.state == DgpuPowerState::Inactive {
+                                nvml = None;
+                                nvml_inactive_cooldown_until =
+                                    Some(Instant::now() + Duration::from_secs(6));
+                            } else {
+                                nvml_inactive_cooldown_until = None;
+                            }
                             g
                         } else {
                             GpuTelemetry {
-                                active: true,
+                                active: false,
                                 state: DgpuPowerState::Inactive,
                                 pnp_present: true,
                                 name: cached_dgpu_name.clone(),
@@ -747,14 +841,8 @@ pub fn spawn_telemetry_thread(
                     }
                 };
 
-                // Integrated GPU (AMD Radeon 760M) live utilization & VRAM via DXGI + PDH;
-                // when dGPU is sleeping/off, BIOS gpu_temp_c tracks the APU/iGPU package temp.
-                let igpu_temp = if !dgpu_tel.active && gpu_temp > 0 {
-                    Some(gpu_temp)
-                } else {
-                    None
-                };
-                let igpu_tel = igpu_monitor.sample(igpu_temp);
+                // Integrated GPU (AMD Radeon 760M) live utilization & VRAM via passive DXGI + PDH
+                let igpu_tel = igpu_monitor.sample(None);
 
                 let snap = TelemetrySnapshot {
                     cpu_temp_c: cpu_temp,
@@ -800,5 +888,44 @@ mod tests {
         // kernel includes idle: delta_idle=750, delta_kernel=850 (100 busy kernel), delta_user=150 => total=1000, busy=250 => 25%
         let pct = compute_cpu_usage_pct((1000, 2000, 500), (1750, 2850, 650));
         assert!((pct - 25.0).abs() < 0.01, "expected ~25%, got {pct}");
+    }
+
+    #[test]
+    fn nvml_poll_policy_never_holds_handle_when_sleeping_hidden_or_paused() {
+        // Disconnected (Hybrid-iGPU Only)
+        assert_eq!(
+            decide_nvml_poll_action(None, false, true, false, false),
+            NvmlPollAction::DropAndPoweredOff { pnp_present: false }
+        );
+        // Sleeping D3Cold -> MUST drop NVML handle immediately
+        assert_eq!(
+            decide_nvml_poll_action(Some(DgpuPnpPower::SleepingD3), false, true, true, false),
+            NvmlPollAction::DropAndPoweredOff { pnp_present: true }
+        );
+        // Paused during GPU mode switch or Restart dGPU -> MUST drop NVML handle
+        assert_eq!(
+            decide_nvml_poll_action(Some(DgpuPnpPower::AwakeD0), true, true, true, false),
+            NvmlPollAction::DropAndPassiveInactive
+        );
+        // Hidden in System Tray -> zero NVML traffic on normal ticks
+        assert_eq!(
+            decide_nvml_poll_action(Some(DgpuPnpPower::AwakeD0), false, false, false, false),
+            NvmlPollAction::DropAndPassiveInactive
+        );
+        // Visible & AwakeD0 inside 6s Optimus sleep-grace cooldown -> stays quiet
+        assert_eq!(
+            decide_nvml_poll_action(Some(DgpuPnpPower::AwakeD0), false, true, false, true),
+            NvmlPollAction::DropAndPassiveInactive
+        );
+        // Visible & AwakeD0 outside cooldown -> queries NVML
+        assert_eq!(
+            decide_nvml_poll_action(Some(DgpuPnpPower::AwakeD0), false, true, false, false),
+            NvmlPollAction::QueryNvml
+        );
+        // Explicit force refresh overrides cooldown while visible
+        assert_eq!(
+            decide_nvml_poll_action(Some(DgpuPnpPower::AwakeD0), false, true, true, true),
+            NvmlPollAction::QueryNvml
+        );
     }
 }

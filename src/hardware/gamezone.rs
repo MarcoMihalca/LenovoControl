@@ -222,21 +222,14 @@ impl<'a> GameZone<'a> {
     }
 
     pub fn read_state(&self) -> GameZoneState {
-        let raw_mode = self.call_get_u32("GetSmartFanMode").unwrap_or(0);
-        let gsync = self.call_get_u32("GetGSyncStatus").ok();
-        let igpu = self.call_get_u32("GetIGPUModeStatus").ok();
+        self.read_state_passive(false)
+    }
 
-        // Lenovo GameZone convention (verified from LenovoLegionToolkit HybridModeFeature):
-        // - GetGSyncStatus == 1 => GSyncState.On => dGPU Only (MUX)
-        // - GetGSyncStatus == 0 => GSyncState.Off => Hybrid mode, refined by GetIGPUModeStatus:
-        //     0 = Hybrid (Default), 1 = Hybrid-iGPU Only, 2 = Hybrid-Auto
-        let gpu_mode = match (gsync, igpu) {
-            (Some(1), _) => Some(GpuWorkingMode::DGpuOnly),
-            (_, Some(1)) => Some(GpuWorkingMode::HybridIGpuOnly),
-            (_, Some(2)) => Some(GpuWorkingMode::HybridAuto),
-            (Some(0), _) | (_, Some(0)) => Some(GpuWorkingMode::Hybrid),
-            _ => None,
-        };
+    /// Reads GameZone state; skips `GetGPUTemp` when `include_gpu_temp == false` so refreshing
+    /// hardware state never wakes a sleeping D3Cold RTX 4060 via EC/ACPI thermal polling.
+    pub fn read_state_passive(&self, include_gpu_temp: bool) -> GameZoneState {
+        let raw_mode = self.call_get_u32("GetSmartFanMode").unwrap_or(0);
+        let gpu_mode = self.get_gpu_mode();
 
         let fan_cooling = self.call_get_u32("GetFanCoolingStatus").unwrap_or(0) > 0;
         GameZoneState {
@@ -247,13 +240,55 @@ impl<'a> GameZone<'a> {
             fan1_rpm: self.call_get_u32("GetFan1Speed").unwrap_or(0),
             fan2_rpm: self.call_get_u32("GetFan2Speed").unwrap_or(0),
             cpu_temp_c: self.call_get_u32("GetCPUTemp").unwrap_or(0),
-            gpu_temp_c: self.call_get_u32("GetGPUTemp").unwrap_or(0),
+            gpu_temp_c: if include_gpu_temp {
+                self.call_get_u32("GetGPUTemp").unwrap_or(0)
+            } else {
+                0
+            },
             gpu_mode,
             overdrive: self.call_get_u32("GetODStatus").unwrap_or(0) > 0,
             win_key_locked: self.call_get_u32("GetWinKeyStatus").unwrap_or(0) > 0,
             touchpad_locked: self.call_get_u32("GetTPStatus").unwrap_or(0) > 0,
             intelligent_submode: self.call_get_u32("GetIntelligentSubMode").unwrap_or(0),
         }
+    }
+
+    pub fn get_gsync_status(&self) -> Result<u32, WmiError> {
+        self.call_get_u32("GetGSyncStatus")
+    }
+
+    pub fn get_igpu_mode_status(&self) -> Result<u32, WmiError> {
+        self.call_get_u32("GetIGPUModeStatus")
+    }
+
+    pub fn get_gpu_mode(&self) -> Option<GpuWorkingMode> {
+        let gsync = self.get_gsync_status().ok();
+        let igpu = self.get_igpu_mode_status().ok();
+
+        // Lenovo GameZone convention (verified from LenovoLegionToolkit HybridModeFeature):
+        // - GetGSyncStatus == 1 => GSyncState.On => dGPU Only (MUX)
+        // - GetGSyncStatus == 0 => GSyncState.Off => Hybrid mode, refined by GetIGPUModeStatus:
+        //     0 = Hybrid (Default), 1 = Hybrid-iGPU Only, 2 = Hybrid-Auto
+        match (gsync, igpu) {
+            (Some(1), _) => Some(GpuWorkingMode::DGpuOnly),
+            (_, Some(1)) => Some(GpuWorkingMode::HybridIGpuOnly),
+            (_, Some(2)) => Some(GpuWorkingMode::HybridAuto),
+            (Some(0), _) | (_, Some(0)) => Some(GpuWorkingMode::Hybrid),
+            _ => None,
+        }
+    }
+
+    /// Sends Lenovo's ACPI/BIOS dGPU presence handshake (`LENOVO_GAMEZONE_DATA::NotifyDGPUStatus`),
+    /// matching `LenovoLegionToolkit`'s `DGPUGamezoneNotify.cs`. Required for `Hybrid-iGPU Only`
+    /// and `Hybrid-Auto` PCIe hot-eject / reconnect completion!
+    pub fn notify_dgpu_status(&self, available: bool) -> Result<(), WmiError> {
+        self.wmi.exec_method(
+            CLASS_GAMEZONE,
+            &self.path,
+            "NotifyDGPUStatus",
+            &[("Status", WmiValue::U32(u32::from(available)))],
+        )?;
+        Ok(())
     }
 
     pub fn get_power_mode(&self) -> Result<(u32, Option<PowerMode>), WmiError> {
@@ -281,9 +316,13 @@ impl<'a> GameZone<'a> {
         self.call_set_u32("SetIntelligentSubMode", submode)
     }
 
-    pub fn get_telemetry_fast(&self) -> (u32, u32, u32, u32) {
+    pub fn get_telemetry_fast(&self, include_gpu_temp: bool) -> (u32, u32, u32, u32) {
         let cpu_temp = self.call_get_u32("GetCPUTemp").unwrap_or(0);
-        let gpu_temp = self.call_get_u32("GetGPUTemp").unwrap_or(0);
+        let gpu_temp = if include_gpu_temp {
+            self.call_get_u32("GetGPUTemp").unwrap_or(0)
+        } else {
+            0
+        };
         let fan1 = self.call_get_u32("GetFan1Speed").unwrap_or(0);
         let fan2 = self.call_get_u32("GetFan2Speed").unwrap_or(0);
         (cpu_temp, gpu_temp, fan1, fan2)
@@ -301,38 +340,35 @@ impl<'a> GameZone<'a> {
         self.call_set_u32("SetTPStatus", u32::from(locked))
     }
 
+    /// Exact Lenovo Legion Toolkit `HybridModeFeature.SetStateAsync` parity:
+    /// - Only calls `SetGSyncStatus` when `GetGSyncStatus != target` (never resets MUX needlessly).
+    /// - Only calls `SetIGPUModeStatus` when `GetIGPUModeStatus != target`.
     pub fn set_gpu_mode(&self, mode: GpuWorkingMode) -> Result<(), WmiError> {
-        match mode {
-            GpuWorkingMode::DGpuOnly => {
-                // GSyncState.On = 1 => dGPU Only (MUX, requires reboot)
-                self.call_set_u32("SetGSyncStatus", 1)?;
-            }
-            GpuWorkingMode::Hybrid => {
-                let _ = self.call_set_u32("SetGSyncStatus", 0);
-                self.wmi.exec_method(
-                    CLASS_GAMEZONE,
-                    &self.path,
-                    "SetIGPUModeStatus",
-                    &[("mode", WmiValue::U32(0))],
-                )?;
-            }
-            GpuWorkingMode::HybridIGpuOnly => {
-                let _ = self.call_set_u32("SetGSyncStatus", 0);
-                self.wmi.exec_method(
-                    CLASS_GAMEZONE,
-                    &self.path,
-                    "SetIGPUModeStatus",
-                    &[("mode", WmiValue::U32(1))],
-                )?;
-            }
-            GpuWorkingMode::HybridAuto => {
-                let _ = self.call_set_u32("SetGSyncStatus", 0);
-                self.wmi.exec_method(
-                    CLASS_GAMEZONE,
-                    &self.path,
-                    "SetIGPUModeStatus",
-                    &[("mode", WmiValue::U32(2))],
-                )?;
+        let (target_gsync, target_igpu) = match mode {
+            GpuWorkingMode::Hybrid => (0u32, 0u32),
+            GpuWorkingMode::HybridIGpuOnly => (0u32, 1u32),
+            GpuWorkingMode::HybridAuto => (0u32, 2u32),
+            GpuWorkingMode::DGpuOnly => (1u32, 0u32),
+        };
+
+        let cur_gsync = self.get_gsync_status().ok();
+        let cur_igpu = self.get_igpu_mode_status().ok();
+
+        let mut gsync_changed = false;
+        if cur_gsync != Some(target_gsync) {
+            self.call_set_u32("SetGSyncStatus", target_gsync)?;
+            gsync_changed = true;
+        }
+
+        if cur_igpu != Some(target_igpu) {
+            let res = self.wmi.exec_method(
+                CLASS_GAMEZONE,
+                &self.path,
+                "SetIGPUModeStatus",
+                &[("mode", WmiValue::U32(target_igpu))],
+            );
+            if !gsync_changed {
+                res?;
             }
         }
         Ok(())

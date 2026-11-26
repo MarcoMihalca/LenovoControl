@@ -466,6 +466,10 @@ fn run_ai_engine_loop(
     );
 
     let mut force_eval = true;
+    let mut cached_submode = status.read().active_submode;
+    let mut last_power_mode = *shared_power_mode.read();
+    let mut last_on_ac = read_ac_online();
+    let mut last_enabled = enabled.load(Ordering::Relaxed);
 
     while !stop_flag.load(Ordering::Relaxed) {
         // Refresh GameConfigStore periodically (catches newly launched games added by Windows Game Bar)
@@ -493,13 +497,48 @@ fn run_ai_engine_loop(
             }
         }
 
+        // Purely local checks first (zero WMI traffic when idle so Lenovo ACPI WMI never wakes dGPU!)
         let is_enabled = enabled.load(Ordering::Relaxed);
-        let prev_submode = status.read().active_submode;
+        let on_ac = read_ac_online();
+        let power_mode = *shared_power_mode.read();
 
-        // Avoid needless WMI traffic when disabled and already at SubMode 0 unless explicitly woken
-        if is_enabled || prev_submode != 0 || force_eval {
+        let matched = if is_enabled && on_ac && power_mode == Some(PowerMode::Balanced) {
+            let running = snapshot_running_process_stems();
+            match_running_game(&running, &op_list, &game_store)
+        } else {
+            None
+        };
+        let desired_submode = matched.as_ref().map(|(m, _)| *m).unwrap_or(0);
+
+        let needs_wmi = should_sync_ai_wmi(
+            force_eval,
+            is_enabled,
+            last_enabled,
+            on_ac,
+            last_on_ac,
+            power_mode,
+            last_power_mode,
+            desired_submode,
+            cached_submode,
+        );
+
+        if needs_wmi {
             force_eval = false;
-            evaluate_once(&hw, &shared_power_mode, is_enabled, &op_list, &game_store, &status);
+            cached_submode = evaluate_once(
+                &hw,
+                &shared_power_mode,
+                is_enabled,
+                on_ac,
+                matched,
+                &status,
+            );
+            last_power_mode = *shared_power_mode.read();
+            last_on_ac = on_ac;
+            last_enabled = is_enabled;
+        } else {
+            let mut st = status.write();
+            st.enabled = is_enabled;
+            st.detected_game = matched.map(|(_, g)| g);
         }
 
         match wake_rx.recv_timeout(Duration::from_millis(2500)) {
@@ -514,47 +553,69 @@ fn run_ai_engine_loop(
     }
 
     // Clean shutdown parity with LLT AIController.StopAsync(): release active SubMode if still in Balanced
-    if let Ok(Some(PowerMode::Balanced)) = hw.get_power_mode_live() {
-        if hw.get_intelligent_submode().unwrap_or(0) != 0 {
-            let _ = hw.set_intelligent_submode(0);
+    if cached_submode != 0 {
+        if let Ok(Some(PowerMode::Balanced)) = hw.get_power_mode_live() {
+            if hw.get_intelligent_submode().unwrap_or(0) != 0 {
+                let _ = hw.set_intelligent_submode(0);
+            }
         }
     }
+}
+
+/// Pure transition guard matching Lenovo Legion Toolkit's event-driven `AIController.cs`:
+/// avoids calling `LENOVO_GAMEZONE_DATA` WMI methods on idle 2.5s ticks (which on LOQ 15APH8
+/// BIOS wakes the RTX 4060 from D3Cold sleep), syncing firmware ONLY on real state transitions.
+#[allow(clippy::too_many_arguments)]
+pub fn should_sync_ai_wmi(
+    force_eval: bool,
+    is_enabled: bool,
+    last_enabled: bool,
+    on_ac: bool,
+    last_on_ac: bool,
+    power_mode: Option<PowerMode>,
+    last_power_mode: Option<PowerMode>,
+    desired_submode: u32,
+    cached_submode: u32,
+) -> bool {
+    if desired_submode != cached_submode {
+        return true;
+    }
+    if is_enabled != last_enabled || on_ac != last_on_ac || power_mode != last_power_mode {
+        return true;
+    }
+    if force_eval && (cached_submode != 0 || (is_enabled && on_ac && power_mode == Some(PowerMode::Balanced) && desired_submode != 0)) {
+        return true;
+    }
+    false
 }
 
 fn evaluate_once(
     hw: &HardwareController,
     shared_power_mode: &RwLock<Option<PowerMode>>,
     is_enabled: bool,
-    op_list: &HashMap<String, (String, u32)>,
-    game_store: &HashMap<String, String>,
+    on_ac: bool,
+    matched: Option<(u32, String)>,
     status: &RwLock<AiEngineStatus>,
-) {
+) -> u32 {
     let power_mode = hw
         .get_power_mode_live()
         .ok()
         .flatten()
         .or_else(|| *shared_power_mode.read());
-    let on_ac = read_ac_online();
 
     if power_mode != Some(PowerMode::Balanced) {
         let mut st = status.write();
         st.enabled = is_enabled;
         st.active_submode = 0;
         st.detected_game = None;
-        return;
+        return 0;
     }
 
     let current_submode = hw.get_intelligent_submode().unwrap_or(0);
 
-    // Exact LLT ShouldEnable conditions: AIModeEnabled && AC Connected && Balanced && Game Running
-    let matched = if is_enabled && on_ac {
-        let running = snapshot_running_process_stems();
-        match_running_game(&running, op_list, game_store)
-    } else {
-        None
-    };
+    let effective_match = if is_enabled && on_ac { matched } else { None };
 
-    let (final_submode, final_game) = match matched {
+    let (final_submode, final_game) = match effective_match {
         Some((target_submode, game_name)) => {
             if current_submode != target_submode {
                 if current_submode != 0 {
@@ -598,6 +659,7 @@ fn evaluate_once(
     st.enabled = is_enabled;
     st.active_submode = final_submode;
     st.detected_game = final_game;
+    final_submode
 }
 
 #[cfg(test)]
@@ -663,5 +725,69 @@ mod tests {
             match_running_game(&elden, &op_list, &store),
             Some((1, "eldenring.exe".into()))
         );
+    }
+
+    #[test]
+    fn ai_engine_transition_policy_skips_idle_wmi() {
+        // Steady idle desktop in Balanced on AC with AI enabled -> ZERO WMI calls!
+        assert!(!should_sync_ai_wmi(
+            false,
+            true,
+            true,
+            true,
+            true,
+            Some(PowerMode::Balanced),
+            Some(PowerMode::Balanced),
+            0,
+            0,
+        ));
+        // Game starts -> desired_submode 0 -> 1 triggers WMI sync
+        assert!(should_sync_ai_wmi(
+            false,
+            true,
+            true,
+            true,
+            true,
+            Some(PowerMode::Balanced),
+            Some(PowerMode::Balanced),
+            1,
+            0,
+        ));
+        // Game exits -> desired_submode 1 -> 0 triggers WMI sync
+        assert!(should_sync_ai_wmi(
+            false,
+            true,
+            true,
+            true,
+            true,
+            Some(PowerMode::Balanced),
+            Some(PowerMode::Balanced),
+            0,
+            1,
+        ));
+        // AC unplugged -> triggers WMI sync
+        assert!(should_sync_ai_wmi(
+            false,
+            true,
+            true,
+            false,
+            true,
+            Some(PowerMode::Balanced),
+            Some(PowerMode::Balanced),
+            0,
+            0,
+        ));
+        // User toggles AI Engine off -> triggers WMI sync
+        assert!(should_sync_ai_wmi(
+            false,
+            false,
+            true,
+            true,
+            true,
+            Some(PowerMode::Balanced),
+            Some(PowerMode::Balanced),
+            0,
+            0,
+        ));
     }
 }
