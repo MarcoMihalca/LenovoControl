@@ -264,7 +264,13 @@ pub fn render_dashboard(
                 ui.add_space(10.0);
             }
             if chunk.len() == 2 {
-                let row_h_id = Id::new(("loq_dash_row_h", row_idx, *customize_cards));
+                let row_h_id = Id::new((
+                    "loq_dash_row_h",
+                    row_idx,
+                    dashboard_cards[chunk[0]].id,
+                    dashboard_cards[chunk[1]].id,
+                    *customize_cards,
+                ));
                 let stored_row_h: Option<f32> = ui.data(|d| d.get_temp::<f32>(row_h_id));
                 let mut row_natural_max = 0.0_f32;
                 ui.columns(2, |cols| {
@@ -967,6 +973,7 @@ fn render_card_slot(
         };
 
         let resp = frame.show(ui, |ui| {
+            let content_top = ui.min_rect().top();
             if customize {
                 // Full-width 24px top drag header bar left of matched 24px vector chevron buttons
                 ui.allocate_ui_with_layout(
@@ -1152,10 +1159,15 @@ fn render_card_slot(
                 DashboardCardId::Disk => render_disk_card(ui, &edited, telemetry),
             }
 
-            // Record natural height before matching sibling card height so rows shrink cleanly
-            natural_content_h = ui.min_rect().height();
-            if let Some(min_h) = row_min_content_h.filter(|&h| h > natural_content_h) {
-                ui.set_min_height(min_h);
+            // Record natural content height BEFORE matching sibling card height so rows shrink cleanly.
+            // Use expand_to_include_y(content_top + min_h) instead of ui.set_min_height(min_h) because
+            // egui's set_min_height adds from cursor().min.y (doubling the card height when called at the end).
+            natural_content_h = (ui.min_rect().bottom() - content_top).max(0.0);
+            if let Some(min_h) = row_min_content_h {
+                let target_bottom = content_top + min_h;
+                if target_bottom > ui.min_rect().bottom() + 0.5 {
+                    ui.expand_to_include_y(target_bottom);
+                }
             }
         });
 
