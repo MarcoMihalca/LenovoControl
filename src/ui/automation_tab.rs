@@ -1,14 +1,15 @@
-use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
 
 use crate::automation::autostart::AutostartMode;
 use crate::config::{AppConfig, PowerAutomationRule};
 use crate::hardware::gamezone::PowerMode;
+use crate::hardware::lighting::WhiteKeyboardBacklight;
 use crate::hardware::FullHardwareSnapshot;
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
     card_frame, icon_button, page_header, section_heading, segmented_button, status_badge,
-    toggle_switch, well_frame, ACCENT_OK, ACCENT_QUIET, ACCENT_WARN, BG_WELL, BORDER_SUBTLE,
-    TEXT_MUTED, TEXT_PRIMARY,
+    strong_text, toggle_switch, well_frame, ACCENT_OK, ACCENT_QUIET, ACCENT_WARN, BG_WELL,
+    BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
 };
 
 #[derive(Debug, Clone)]
@@ -17,6 +18,7 @@ pub enum AutomationUiAction {
     SetAutostartMode(AutostartMode),
     TestRule { on_ac: bool },
     RefreshDiagnostic,
+    NotifyCopied,
 }
 
 pub fn render_automation_tab(
@@ -40,67 +42,77 @@ pub fn render_automation_tab(
         section_heading(ui, "Pornire & Comportament Aplicație");
         ui.add_space(6.0);
 
-        // Unified Startup Mode (Disabled | Normal Window | Minimized to Tray) via Task Scheduler (no UAC popup)
-        ui.horizontal_wrapped(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.label(
-                    RichText::new("Startup Mode (pornire automată cu Windows)")
-                        .size(12.5)
-                        .color(TEXT_PRIMARY),
-                );
-                ui.label(
-                    RichText::new("Task Scheduler elevat (fără UAC pop-up) — poți alege Dezactivat, Fereastră Normală sau Minimizat în Tray")
-                        .size(11.0)
-                        .color(TEXT_MUTED),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                well_frame().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        for mode in [
-                            AutostartMode::Disabled,
-                            AutostartMode::Normal,
-                            AutostartMode::Minimized,
-                        ] {
-                            let selected = autostart_mode == mode;
-                            let accent = if mode == AutostartMode::Disabled {
-                                ACCENT_WARN
-                            } else {
-                                ACCENT_QUIET
-                            };
-                            if segmented_button(ui, mode.label(), selected, accent).clicked()
-                                && !selected
-                            {
-                                config.ui.start_minimized = mode == AutostartMode::Minimized;
-                                changed = true;
-                                actions.push(AutomationUiAction::SetAutostartMode(mode));
-                            }
+        // Unified Startup Mode (Dezactivat | Fereastră Normală | Minimizat în Tray) stacked cleanly
+        // beneath its description so it never collides at 860px.
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(
+                RichText::new("Pornire automată cu Windows")
+                    .size(12.5)
+                    .color(TEXT_PRIMARY),
+            );
+            ui.label(
+                RichText::new(
+                    "Task Scheduler elevat (fără UAC pop-up) — poți alege Dezactivat, Fereastră Normală sau Minimizat în Tray",
+                )
+                .size(11.0)
+                .color(TEXT_MUTED),
+            );
+            ui.add_space(4.0);
+            well_frame().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for mode in [
+                        AutostartMode::Disabled,
+                        AutostartMode::Normal,
+                        AutostartMode::Minimized,
+                    ] {
+                        let selected = autostart_mode == mode;
+                        let accent = if mode == AutostartMode::Disabled {
+                            ACCENT_WARN
+                        } else {
+                            ACCENT_QUIET
+                        };
+                        if segmented_button(ui, mode.label(), selected, accent).clicked()
+                            && !selected
+                        {
+                            config.ui.start_minimized = mode == AutostartMode::Minimized;
+                            changed = true;
+                            actions.push(AutomationUiAction::SetAutostartMode(mode));
                         }
-                    });
+                    }
                 });
             });
         });
 
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.separator();
         ui.add_space(6.0);
 
-        ui.horizontal_wrapped(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.label(
-                    RichText::new("Power Mode la pornirea aplicației")
-                        .size(12.5)
-                        .color(TEXT_PRIMARY),
-                );
-                ui.label(
-                    RichText::new("Aplică automat un profil de putere la pornire, sau lasă Dezactivat pentru a păstra modul BIOS curent")
+        let combo_w = 195.0_f32;
+        let right_w = combo_w + 16.0;
+        let label_w = (ui.available_width() - right_w - 16.0).max(160.0);
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(label_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(label_w);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(
+                        RichText::new("Power Mode la pornirea aplicației")
+                            .size(12.5)
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Aplică automat un profil de putere la pornire, sau lasă Dezactivat pentru a păstra modul BIOS curent",
+                        )
                         .size(11.0)
                         .color(TEXT_MUTED),
-                );
-            });
+                    );
+                },
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let startup_pm_lbl = config
                     .ui
@@ -108,7 +120,7 @@ pub fn render_automation_tab(
                     .map(PowerMode::label)
                     .unwrap_or("Dezactivat (păstrează BIOS)");
                 egui::ComboBox::from_id_salt("startup_power_mode_combo")
-                    .width(195.0)
+                    .width(combo_w)
                     .selected_text(startup_pm_lbl)
                     .show_ui(ui, |ui| {
                         if ui
@@ -173,60 +185,70 @@ pub fn render_automation_tab(
 
     ui.add_space(10.0);
 
-    // 2. AC vs Battery Rule Editors (2 columns)
-    ui.columns(2, |cols| {
-        card_frame().show(&mut cols[0], |ui| {
-            ui.horizontal(|ui| {
-                draw_icon(ui, IconKind::Battery, 15.0, ACCENT_WARN);
-                ui.label(
-                    RichText::new("Pe Baterie (DC)")
-                        .size(13.5)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Testează acum").clicked() {
-                        actions.push(AutomationUiAction::TestRule { on_ac: false });
-                    }
-                });
-            });
-            ui.add_space(8.0);
-            if edit_power_rule(
-                ui,
+    // 2. AC vs Battery Rule Editors (2 columns, or stacked when very narrow)
+    let global_enabled = config.automation.enabled;
+    if ui.available_width() < 540.0 {
+        if render_rule_card(
+            ui,
+            "dc",
+            IconKind::Battery,
+            ACCENT_WARN,
+            "Pe Baterie (DC)",
+            global_enabled,
+            &mut config.automation.on_battery,
+            &hw.display.supported_rates,
+            false,
+            actions,
+        ) {
+            changed = true;
+        }
+        ui.add_space(10.0);
+        if render_rule_card(
+            ui,
+            "ac",
+            IconKind::Bolt,
+            ACCENT_OK,
+            "Pe Încărcător (AC)",
+            global_enabled,
+            &mut config.automation.on_ac,
+            &hw.display.supported_rates,
+            true,
+            actions,
+        ) {
+            changed = true;
+        }
+    } else {
+        ui.columns(2, |cols| {
+            if render_rule_card(
+                &mut cols[0],
                 "dc",
+                IconKind::Battery,
+                ACCENT_WARN,
+                "Pe Baterie (DC)",
+                global_enabled,
                 &mut config.automation.on_battery,
                 &hw.display.supported_rates,
+                false,
+                actions,
             ) {
                 changed = true;
             }
-        });
-
-        card_frame().show(&mut cols[1], |ui| {
-            ui.horizontal(|ui| {
-                draw_icon(ui, IconKind::Bolt, 15.0, ACCENT_OK);
-                ui.label(
-                    RichText::new("Pe Încărcător (AC)")
-                        .size(13.5)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Testează acum").clicked() {
-                        actions.push(AutomationUiAction::TestRule { on_ac: true });
-                    }
-                });
-            });
-            ui.add_space(8.0);
-            if edit_power_rule(
-                ui,
+            if render_rule_card(
+                &mut cols[1],
                 "ac",
+                IconKind::Bolt,
+                ACCENT_OK,
+                "Pe Încărcător (AC)",
+                global_enabled,
                 &mut config.automation.on_ac,
                 &hw.display.supported_rates,
+                true,
+                actions,
             ) {
                 changed = true;
             }
         });
-    });
+    }
 
     if changed {
         actions.push(AutomationUiAction::SaveConfig);
@@ -236,24 +258,22 @@ pub fn render_automation_tab(
 
     // 3. Hardware Diagnostic Panel
     card_frame().show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        let diag_wide = ui.available_width() >= 660.0;
+        ui.horizontal(|ui| {
             draw_icon(ui, IconKind::Hardware, 15.0, ACCENT_QUIET);
-            ui.label(
-                RichText::new("Diagnostic Hardware & BIOS")
-                    .size(13.5)
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
-            if hw.is_elevated {
-                status_badge(ui, "Administrator", ACCENT_OK);
-            } else {
-                status_badge(ui, "Ne-elevat", ACCENT_WARN);
+            ui.label(strong_text("Diagnostic Hardware & BIOS", 13.5, TEXT_PRIMARY));
+            if diag_wide {
+                if hw.is_elevated {
+                    status_badge(ui, "Administrator", ACCENT_OK);
+                } else {
+                    status_badge(ui, "Ne-elevat", ACCENT_WARN);
+                }
+                status_badge(
+                    ui,
+                    &format!("{} limite BIOS", hw.power_limits.len()),
+                    ACCENT_QUIET,
+                );
             }
-            status_badge(
-                ui,
-                &format!("{} limite BIOS", hw.power_limits.len()),
-                ACCENT_QUIET,
-            );
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icon_button(ui, IconKind::Refresh, "Reîncarcă", None, true).clicked() {
@@ -261,9 +281,26 @@ pub fn render_automation_tab(
                 }
                 if icon_button(ui, IconKind::Copy, "Copiază Raport", None, true).clicked() {
                     ui.ctx().copy_text(diagnostic_text.to_string());
+                    actions.push(AutomationUiAction::NotifyCopied);
                 }
             });
         });
+
+        if !diag_wide {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if hw.is_elevated {
+                    status_badge(ui, "Administrator", ACCENT_OK);
+                } else {
+                    status_badge(ui, "Ne-elevat", ACCENT_WARN);
+                }
+                status_badge(
+                    ui,
+                    &format!("{} limite BIOS", hw.power_limits.len()),
+                    ACCENT_QUIET,
+                );
+            });
+        }
 
         ui.add_space(8.0);
         Frame::new()
@@ -291,12 +328,19 @@ pub fn render_automation_tab(
 
 fn setting_toggle_row(ui: &mut Ui, title: &str, subtitle: &str, value: bool) -> bool {
     let mut clicked = false;
+    let right_w = 40.0_f32;
+    let label_w = (ui.available_width() - right_w - 16.0).max(160.0);
     ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(title).size(12.5).color(TEXT_PRIMARY));
-            ui.label(RichText::new(subtitle).size(11.0).color(TEXT_MUTED));
-        });
+        ui.allocate_ui_with_layout(
+            Vec2::new(label_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(label_w);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(RichText::new(title).size(12.5).color(TEXT_PRIMARY));
+                ui.label(RichText::new(subtitle).size(11.0).color(TEXT_MUTED));
+            },
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if toggle_switch(ui, value, true).clicked() {
                 clicked = true;
@@ -306,18 +350,105 @@ fn setting_toggle_row(ui: &mut Ui, title: &str, subtitle: &str, value: bool) -> 
     clicked
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_rule_card(
+    ui: &mut Ui,
+    id_salt: &str,
+    icon: IconKind,
+    icon_accent: Color32,
+    title: &str,
+    global_enabled: bool,
+    rule: &mut PowerAutomationRule,
+    supported_rates: &[u32],
+    on_ac: bool,
+    actions: &mut Vec<AutomationUiAction>,
+) -> bool {
+    let mut changed = false;
+    card_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            draw_icon(
+                ui,
+                icon,
+                15.0,
+                if global_enabled {
+                    icon_accent
+                } else {
+                    TEXT_MUTED
+                },
+            );
+            ui.label(strong_text(
+                title,
+                13.5,
+                if global_enabled {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_MUTED
+                },
+            ));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !global_enabled {
+                    status_badge(ui, "Oprit global", ACCENT_WARN);
+                } else if !rule.enabled {
+                    status_badge(ui, "Oprit", TEXT_MUTED);
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+
+        ui.add_enabled_ui(global_enabled, |ui| {
+            if edit_power_rule(ui, id_salt, rule, supported_rates, global_enabled) {
+                changed = true;
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            let can_test = global_enabled && rule.enabled;
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let resp = icon_button(
+                        ui,
+                        IconKind::Bolt,
+                        "Testează acum",
+                        if can_test { Some(ACCENT_QUIET) } else { None },
+                        can_test,
+                    );
+                    let resp = if !global_enabled {
+                        resp.on_disabled_hover_text(
+                            "Activează automatizările AC / Baterie pentru a testa regula.",
+                        )
+                    } else if !rule.enabled {
+                        resp.on_hover_text("Activează această regulă pentru a o testa.")
+                    } else {
+                        resp.on_hover_text("Aplică imediat setările din această regulă.")
+                    };
+                    if can_test && resp.clicked() {
+                        actions.push(AutomationUiAction::TestRule { on_ac });
+                    }
+                });
+            });
+        });
+    });
+    changed
+}
+
 fn edit_power_rule(
     ui: &mut Ui,
     id_salt: &str,
     rule: &mut PowerAutomationRule,
     supported_rates: &[u32],
+    global_enabled: bool,
 ) -> bool {
     let mut changed = false;
+    let card_w = ui.available_width();
+    let combo_w = (card_w - 122.0).clamp(116.0, 185.0);
 
     ui.horizontal(|ui| {
         ui.label(RichText::new("Regulă activă").size(12.5).color(TEXT_PRIMARY));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if toggle_switch(ui, rule.enabled, true).clicked() {
+            if toggle_switch(ui, rule.enabled, global_enabled).clicked() && global_enabled {
                 rule.enabled = !rule.enabled;
                 changed = true;
             }
@@ -326,19 +457,20 @@ fn edit_power_rule(
 
     ui.add_space(6.0);
 
+    let fields_enabled = global_enabled && rule.enabled;
     ui.add_enabled_ui(rule.enabled, |ui| {
-        egui::Grid::new(("rule_grid", id_salt))
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                // Power Mode
-                ui.label(RichText::new("Power Mode").size(12.0).color(TEXT_MUTED));
+        ui.spacing_mut().item_spacing.y = 6.0;
+
+        // Power Mode
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Power Mode").size(12.0).color(TEXT_MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let current_label = rule
                     .power_mode
                     .map(PowerMode::label)
                     .unwrap_or("Neschimbat");
                 egui::ComboBox::from_id_salt((id_salt, "pm"))
-                    .width(150.0)
+                    .width(combo_w)
                     .selected_text(current_label)
                     .show_ui(ui, |ui| {
                         if ui
@@ -361,16 +493,19 @@ fn edit_power_rule(
                             }
                         }
                     });
-                ui.end_row();
+            });
+        });
 
-                // Refresh rate
-                ui.label(RichText::new("Refresh Rate").size(12.0).color(TEXT_MUTED));
+        // Refresh Rate
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Refresh Rate").size(12.0).color(TEXT_MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let hz_label = rule
                     .refresh_rate_hz
                     .map(|hz| format!("{hz} Hz"))
                     .unwrap_or_else(|| "Neschimbat".into());
                 egui::ComboBox::from_id_salt((id_salt, "hz"))
-                    .width(150.0)
+                    .width(combo_w)
                     .selected_text(hz_label)
                     .show_ui(ui, |ui| {
                         if ui
@@ -397,18 +532,23 @@ fn edit_power_rule(
                             }
                         }
                     });
-                ui.end_row();
+            });
+        });
 
-                // Overdrive Ecran (LCD pixel response time)
-                ui.label(RichText::new("Overdrive Ecran").size(12.0).color(TEXT_MUTED))
-                    .on_hover_text("Reduce timpul de răspuns al ecranului LCD (mai puțin ghosting în jocuri).");
+        // Overdrive Ecran (LCD pixel response time)
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Overdrive Ecran").size(12.0).color(TEXT_MUTED))
+                .on_hover_text(
+                    "Reduce timpul de răspuns al ecranului LCD (mai puțin ghosting în jocuri).",
+                );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let od_label = match rule.overdrive {
                     None => "Neschimbat",
                     Some(true) => "Pornit",
                     Some(false) => "Oprit",
                 };
                 egui::ComboBox::from_id_salt((id_salt, "od"))
-                    .width(150.0)
+                    .width(combo_w)
                     .selected_text(od_label)
                     .show_ui(ui, |ui| {
                         for (val, lbl) in [
@@ -421,25 +561,30 @@ fn edit_power_rule(
                             }
                         }
                     });
-                ui.end_row();
+            });
+        });
 
-                // Keyboard brightness
-                ui.label(RichText::new("Lumină Tastatură").size(12.0).color(TEXT_MUTED));
+        // Keyboard Backlight
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Iluminare Tastatură")
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let kb_label = match rule.keyboard_brightness {
                     None => "Neschimbat",
-                    Some(0) => "Off",
-                    Some(1) => "Low",
-                    Some(_) => "High",
+                    Some(level) => WhiteKeyboardBacklight::from_level_index(level).label(),
                 };
                 egui::ComboBox::from_id_salt((id_salt, "kb"))
-                    .width(150.0)
+                    .width(combo_w)
                     .selected_text(kb_label)
                     .show_ui(ui, |ui| {
                         for (val, lbl) in [
                             (None, "Neschimbat"),
-                            (Some(0), "Off"),
-                            (Some(1), "Low"),
-                            (Some(2), "High"),
+                            (Some(0), WhiteKeyboardBacklight::Off.label()),
+                            (Some(1), WhiteKeyboardBacklight::Low.label()),
+                            (Some(2), WhiteKeyboardBacklight::High.label()),
                         ] {
                             if ui
                                 .selectable_value(&mut rule.keyboard_brightness, val, lbl)
@@ -449,18 +594,28 @@ fn edit_power_rule(
                             }
                         }
                     });
-                ui.end_row();
             });
+        });
 
-        ui.add_space(6.0);
+        ui.add_space(2.0);
+        let toggle_label_w = (card_w - 40.0 - 12.0).max(120.0);
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Oprește Full Speed automat")
-                    .size(12.0)
-                    .color(TEXT_MUTED),
+            ui.allocate_ui_with_layout(
+                Vec2::new(toggle_label_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(toggle_label_w);
+                    ui.label(
+                        RichText::new("Oprește Full Speed automat")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                },
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if toggle_switch(ui, rule.disable_full_speed, rule.enabled).clicked() {
+                if toggle_switch(ui, rule.disable_full_speed, fields_enabled).clicked()
+                    && fields_enabled
+                {
                     rule.disable_full_speed = !rule.disable_full_speed;
                     changed = true;
                 }

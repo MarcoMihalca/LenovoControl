@@ -29,9 +29,9 @@ pub enum WhiteKeyboardBacklight {
 impl WhiteKeyboardBacklight {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Off => "Off",
-            Self::Low => "Low",
-            Self::High => "High",
+            Self::Off => "Oprit",
+            Self::Low => "Redus",
+            Self::High => "Ridicat",
         }
     }
 
@@ -258,5 +258,8 @@ mod tests {
         assert_eq!(WhiteKeyboardBacklight::Off.to_wmi_level(), 1);
         assert_eq!(WhiteKeyboardBacklight::Low.to_wmi_level(), 2);
         assert_eq!(WhiteKeyboardBacklight::High.to_wmi_level(), 3);
+        assert_eq!(WhiteKeyboardBacklight::Off.label(), "Oprit");
+        assert_eq!(WhiteKeyboardBacklight::Low.label(), "Redus");
+        assert_eq!(WhiteKeyboardBacklight::High.label(), "Ridicat");
     }
 }

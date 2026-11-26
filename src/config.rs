@@ -102,6 +102,9 @@ pub struct DashboardCardSlot {
     /// Optional 4px horizontal progress bar (OFF by default for a clean graph-first look).
     #[serde(default)]
     pub show_bar: bool,
+    /// Selects primary bar, secondary bar, or dual bars when `show_bar` is enabled.
+    #[serde(default = "default_bar_mode")]
+    pub bar_mode: CardGraphMode,
     /// Live sparkline chart (ON by default).
     #[serde(default = "default_true")]
     pub show_graph: bool,
@@ -120,6 +123,7 @@ impl DashboardCardSlot {
             id,
             visible: true,
             show_bar: false,
+            bar_mode: CardGraphMode::PrimaryOnly,
             show_graph: true,
             graph_mode,
         }
@@ -252,6 +256,10 @@ impl CustomPreset {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_bar_mode() -> CardGraphMode {
+    CardGraphMode::PrimaryOnly
 }
 
 fn default_cool_shutdown_mins() -> u64 {
@@ -473,7 +481,16 @@ visible = true
         assert_eq!(slot.id, DashboardCardId::Gpu);
         assert!(slot.visible);
         assert!(!slot.show_bar);
+        assert_eq!(slot.bar_mode, CardGraphMode::PrimaryOnly);
         assert!(slot.show_graph);
         assert_eq!(slot.graph_mode, CardGraphMode::Both);
+
+        let mut dual = slot;
+        dual.show_bar = true;
+        dual.bar_mode = CardGraphMode::Both;
+        let raw = toml::to_string_pretty(&dual).expect("serialize dual bar slot");
+        let parsed: DashboardCardSlot = toml::from_str(&raw).expect("deserialize dual bar slot");
+        assert_eq!(parsed, dual);
+        assert_eq!(parsed.bar_mode, CardGraphMode::Both);
     }
 }
