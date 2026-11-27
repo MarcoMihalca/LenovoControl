@@ -651,6 +651,8 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     let hw = Arc::clone(&cfg.hw);
                     let force_ref = Arc::clone(&cfg.dgpu_force_refresh);
                     let stop = Arc::clone(&cfg.stop_flag);
+                    let ui_tx = cfg.ui_tx.clone();
+                    let ctx = cfg.ctx.clone();
                     let _ = std::thread::Builder::new()
                         .name("loq-dgpu-resume".into())
                         .spawn(move || {
@@ -664,6 +666,8 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                                 tracing::info!("SystemResume -> NotifyDGPUStatus({avail})");
                             }
                             force_ref.store(true, Ordering::Release);
+                            let _ = ui_tx.send(TrayUiNotification::RefreshHardware);
+                            ctx.request_repaint();
                         });
                 }
                 if left_clicked && last_toggle_click.elapsed() >= Duration::from_millis(250) {

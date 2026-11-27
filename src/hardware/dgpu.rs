@@ -201,7 +201,7 @@ impl DgpuPnpMonitor {
 }
 
 /// Exact native Rust port of Lenovo Legion Toolkit's `AbstractDGPUNotify.IsDGPUAvailable`:
-/// passively checks `GUID_DISPLAY_DEVICE_ARRIVAL` device interfaces for a healthy NVIDIA
+/// passively checks `GUID_DISPLAY_DEVICE_ARRIVAL` device interfaces for a healthy, started NVIDIA
 /// display adapter (`pci#ven_10de`) without `DN_HAS_PROBLEM`. Used for Lenovo BIOS
 /// `NotifyDGPUStatus(0|1)` handshakes in `Hybrid-iGPU Only` and `Hybrid-Auto`.
 pub fn is_dgpu_display_interface_available() -> bool {
@@ -219,29 +219,22 @@ pub fn is_dgpu_display_interface_available() -> bool {
         let mut available = false;
 
         loop {
-            let mut dev_info = SP_DEVINFO_DATA {
-                cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
-                ..Default::default()
-            };
-            if SetupDiEnumDeviceInfo(hdev, index, &mut dev_info).is_err() {
-                break;
-            }
             let mut iface = SP_DEVICE_INTERFACE_DATA {
                 cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
                 ..Default::default()
             };
-            let ok_iface = SetupDiEnumDeviceInterfaces(
+            if SetupDiEnumDeviceInterfaces(
                 hdev,
                 None,
                 &GUID_DISPLAY_DEVICE_ARRIVAL,
                 index,
                 &mut iface,
             )
-            .is_ok();
-            index += 1;
-            if !ok_iface {
-                continue;
+            .is_err()
+            {
+                break;
             }
+            index += 1;
 
             let mut needed = 0u32;
             let _ = SetupDiGetDeviceInterfaceDetailW(hdev, &iface, None, 0, Some(&mut needed), None);
@@ -252,13 +245,19 @@ pub fn is_dgpu_display_interface_available() -> bool {
             let mut buf = vec![0u8; needed as usize];
             let detail_ptr = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
             (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+            // Always fetch the matching SP_DEVINFO_DATA directly from this interface so an errored
+            // virtual display adapter (e.g. ROOT\DISPLAY\0000) can never desynchronize devnodes.
+            let mut dev_info = SP_DEVINFO_DATA {
+                cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
             if SetupDiGetDeviceInterfaceDetailW(
                 hdev,
                 &iface,
                 Some(detail_ptr),
                 needed,
                 None,
-                None,
+                Some(&mut dev_info),
             )
             .is_err()
             {
@@ -266,8 +265,9 @@ pub fn is_dgpu_display_interface_available() -> bool {
             }
 
             let path_ptr = &(*detail_ptr).DevicePath as *const u16;
+            let max_chars = buf.len().saturating_sub(4) / 2;
             let mut len = 0usize;
-            while len < 512 && *path_ptr.add(len) != 0 {
+            while len < max_chars && *path_ptr.add(len) != 0 {
                 len += 1;
             }
             let dev_path = String::from_utf16_lossy(std::slice::from_raw_parts(path_ptr, len));
@@ -280,7 +280,7 @@ pub fn is_dgpu_display_interface_available() -> bool {
             if CM_Get_DevNode_Status(&mut status, &mut problem, dev_info.DevInst, 0) != CR_SUCCESS {
                 continue;
             }
-            if (status.0 & DN_HAS_PROBLEM.0) != 0 {
+            if (status.0 & DN_STARTED.0) == 0 || (status.0 & DN_HAS_PROBLEM.0) != 0 {
                 continue;
             }
 

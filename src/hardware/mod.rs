@@ -545,6 +545,16 @@ impl HardwareController {
         })
     }
 
+    /// Re-sends `SetIGPUModeStatus` for `Hybrid-iGPU Only` / `Hybrid-Auto` without touching MUX
+    /// (`SetGSyncStatus`), nudging BIOS to re-fire ACPI PCIe hot-eject after booting on battery.
+    pub fn retrigger_igpu_mode(&self, mode: GpuWorkingMode) -> Result<(), HardwareError> {
+        self.with_wmi(move |wmi| {
+            let gz = GameZone::open(wmi)?;
+            gz.retrigger_igpu_mode(mode)?;
+            Ok(())
+        })
+    }
+
     pub fn set_keyboard_backlight(
         &self,
         state: WhiteKeyboardBacklight,

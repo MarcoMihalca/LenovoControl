@@ -189,6 +189,9 @@ impl UiSettings {
 pub struct AutomationConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Apply the matching AC / Battery rule immediately when LOQControl starts (matches LLT RunOnStartup).
+    #[serde(default = "default_true")]
+    pub run_on_startup: bool,
     #[serde(default = "default_on_battery")]
     pub on_battery: PowerAutomationRule,
     #[serde(default = "default_on_ac")]
@@ -314,6 +317,7 @@ impl Default for AutomationConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            run_on_startup: true,
             on_battery: default_on_battery(),
             on_ac: default_on_ac(),
         }
@@ -435,9 +439,15 @@ mod tests {
         let raw = toml::to_string_pretty(&cfg).expect("serialize");
         let parsed: AppConfig = toml::from_str(&raw).expect("deserialize");
         assert_eq!(cfg, parsed);
+        assert!(parsed.automation.run_on_startup);
         assert_eq!(parsed.automation.on_battery.power_mode, Some(PowerMode::Quiet));
         assert_eq!(parsed.automation.on_ac.refresh_rate_hz, Some(144));
         assert_eq!(parsed.custom_presets.len(), 3);
+
+        // Legacy config.toml without `run_on_startup` must default to `true`
+        let legacy_auto = "[automation]\nenabled = true\n";
+        let legacy_parsed: AppConfig = toml::from_str(legacy_auto).expect("parse legacy");
+        assert!(legacy_parsed.automation.run_on_startup);
     }
 
     #[test]

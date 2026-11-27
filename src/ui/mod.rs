@@ -144,9 +144,50 @@ impl LoqApp {
         }
         let mut snap = hw.refresh_all();
 
-        // Apply configured Startup Power Mode (if set and allowed on current AC/DC power state)
+        // 1. Apply matching AC / Battery automation rule on startup (LLT RunOnStartup parity)
+        let mut startup_hw_changed = false;
+        if config.automation.enabled && config.automation.run_on_startup {
+            if let Some(summary) =
+                crate::automation::apply_power_source_rule(&config.automation, &hw, snap.on_ac)
+            {
+                if !summary.actions.is_empty() {
+                    startup_hw_changed = true;
+                }
+                tracing::info!(
+                    "Startup automation [{}]: actions={:?} errors={:?}",
+                    summary.trigger,
+                    summary.actions,
+                    summary.errors
+                );
+            }
+        }
+
+        // 2. Apply explicit Startup Power Mode override (if configured and allowed on current AC/DC)
         if let Some(startup_mode) = config.ui.startup_power_mode {
             if let Ok(actual) = hw.set_power_mode(startup_mode) {
+                snap.gamezone_state.power_mode = Some(actual);
+                startup_hw_changed = true;
+            }
+        }
+
+        if startup_hw_changed {
+            snap = hw.refresh_all();
+        }
+
+        // 3. Battery guard: if BIOS WMI GetSmartFanMode() is still stuck on an AC-only mode
+        //    (Custom/Performance) after booting on battery (e.g. following Cool Shutdown on AC),
+        //    explicitly switch firmware & UI to a battery-safe mode.
+        if let Some(fallback_mode) = crate::automation::resolve_battery_fallback_power_mode(
+            snap.gamezone_state.power_mode,
+            snap.on_ac,
+            config.automation.on_battery.power_mode,
+        ) {
+            if let Ok(actual) = hw.set_power_mode(fallback_mode) {
+                tracing::info!(
+                    "Battery startup guard: BIOS reported {:?} on DC -> switched to {:?}",
+                    snap.gamezone_state.power_mode,
+                    actual
+                );
                 snap.gamezone_state.power_mode = Some(actual);
             }
         }
@@ -205,9 +246,10 @@ impl LoqApp {
             telemetry_interval_ms.store(config.ui.tray_telemetry_interval_ms, Ordering::Relaxed);
         }
 
-        // Exact LLT App.InitHybridModeAsync() parity: if BIOS is already in Hybrid-iGPU Only
-        // on startup but Windows still sees the dGPU on PCIe, run the NotifyDGPUStatus retry loop!
-        if snap.gamezone_state.gpu_mode == Some(GpuWorkingMode::HybridIGpuOnly)
+        // Exact LLT App.InitHybridModeAsync() parity: if BIOS is in Hybrid-iGPU Only (or
+        // Hybrid-Auto while on battery) at startup but Windows still sees the dGPU on PCIe,
+        // run the NotifyDGPUStatus / eject retry loop!
+        if should_eject_dgpu(snap.gamezone_state.gpu_mode, snap.on_ac)
             && crate::hardware::dgpu::is_dgpu_display_interface_available()
         {
             let gen = dgpu_eject_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -429,9 +471,13 @@ impl LoqApp {
                 match set_res {
                     Ok(actual) => {
                         let _ = mode_tx.send(actual);
-                        if actual == GpuWorkingMode::HybridIGpuOnly {
+                        let on_ac = crate::hardware::telemetry::read_ac_online();
+                        if should_eject_dgpu(Some(actual), on_ac) {
                             let _ = toast_tx.send((
-                                "Mod GPU → Hybrid-iGPU Only (se finalizează deconectarea dGPU...)".into(),
+                                format!(
+                                    "Mod GPU → {} (se finalizează deconectarea dGPU...)",
+                                    actual.label()
+                                ),
                                 false,
                             ));
                             // Keep NVML paused while LLT EnsureDGPUEjectedIfNeeded retry loop completes
@@ -449,7 +495,6 @@ impl LoqApp {
                         } else {
                             nvml_paused.store(false, Ordering::Release);
                             force_ref.store(true, Ordering::Release);
-                            let on_ac = crate::hardware::telemetry::read_ac_online();
                             let msg = if actual == GpuWorkingMode::HybridAuto && on_ac {
                                 "Mod GPU → Hybrid-Auto (dGPU se deconectează automat pe baterie; pe AC rămâne disponibil)".into()
                             } else {
@@ -831,22 +876,39 @@ impl LoqApp {
                 HardwareEvent::PowerSourceChanged { on_ac } => {
                     self.snap.on_ac = on_ac;
                     self.ai_engine.notify_state_changed();
-                    // LLT PowerStateListener parity: notify BIOS dGPU status 5s after AC/DC transition
-                    // so Hybrid-Auto / Hybrid-iGPU Only completes PCIe attach/eject cleanly.
-                    let gen = self.dgpu_eject_gen.load(Ordering::Acquire);
-                    spawn_notify_dgpu_later(
-                        Arc::clone(&self.hw),
-                        Arc::clone(&self.dgpu_eject_gen),
-                        gen,
-                        Arc::clone(&self.dgpu_force_refresh),
-                        Arc::clone(&self.stop_flag),
-                    );
+                    // LLT PowerStateListener + HybridModeFeature parity:
+                    // on battery in Hybrid-Auto / Hybrid-iGPU Only, run the full eject retry loop;
+                    // otherwise cancel any in-flight eject and notify BIOS after 5s.
+                    let gen = self.dgpu_eject_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                    if should_eject_dgpu(self.snap.gamezone_state.gpu_mode, on_ac)
+                        && crate::hardware::dgpu::is_dgpu_display_interface_available()
+                    {
+                        spawn_ensure_dgpu_ejected(
+                            Arc::clone(&self.hw),
+                            Arc::clone(&self.dgpu_eject_gen),
+                            gen,
+                            Arc::clone(&self.dgpu_nvml_paused),
+                            Arc::clone(&self.dgpu_force_refresh),
+                            Arc::clone(&self.stop_flag),
+                            self.dgpu_action_tx.clone(),
+                            ctx.clone(),
+                            false,
+                        );
+                    } else {
+                        self.dgpu_nvml_paused.store(false, Ordering::Release);
+                        spawn_notify_dgpu_later(
+                            Arc::clone(&self.hw),
+                            Arc::clone(&self.dgpu_eject_gen),
+                            gen,
+                            Arc::clone(&self.dgpu_force_refresh),
+                            Arc::clone(&self.stop_flag),
+                        );
+                    }
                     if let Some(summary) = crate::automation::apply_power_source_rule(
                         &self.config.automation,
                         &self.hw,
                         on_ac,
                     ) {
-                        self.request_async_refresh(ctx);
                         if summary.errors.is_empty() {
                             self.notify(
                                 format!(
@@ -867,6 +929,30 @@ impl LoqApp {
                             );
                         }
                     }
+                    // Guard against BIOS GetSmartFanMode staying stuck on Custom/Performance on DC
+                    if !on_ac {
+                        let live_mode = self
+                            .hw
+                            .get_power_mode_live()
+                            .ok()
+                            .flatten()
+                            .or(self.snap.gamezone_state.power_mode);
+                        if let Some(fallback) =
+                            crate::automation::resolve_battery_fallback_power_mode(
+                                live_mode,
+                                false,
+                                self.config.automation.on_battery.power_mode,
+                            )
+                        {
+                            if let Ok(actual) = self.hw.set_power_mode(fallback) {
+                                self.snap.gamezone_state.power_mode = Some(actual);
+                                self.viewed_fan_mode = actual;
+                                *self.shared_power_mode.write() = Some(actual);
+                                self.ai_engine.notify_state_changed();
+                            }
+                        }
+                    }
+                    self.request_async_refresh(ctx);
                 }
                 HardwareEvent::KeyboardBacklightChanged(state) => {
                     self.snap.keyboard_backlight.supported = true;
@@ -2922,9 +3008,17 @@ fn spec_row(ui: &mut Ui, key: &str, val: &str) {
     ui.end_row();
 }
 
+/// Returns `true` when the active GPU Working Mode + AC/DC state requires the dGPU to be
+/// physically ejected off the PCIe bus (`Hybrid-iGPU Only` always, or `Hybrid-Auto` on battery).
+pub fn should_eject_dgpu(gpu_mode: Option<GpuWorkingMode>, on_ac: bool) -> bool {
+    matches!(gpu_mode, Some(GpuWorkingMode::HybridIGpuOnly))
+        || (gpu_mode == Some(GpuWorkingMode::HybridAuto) && !on_ac)
+}
+
 /// Exact Lenovo Legion Toolkit `HybridModeFeature.EnsureDGPUEjectedIfNeededAsync` parity:
-/// retries up to 5 times every 5s calling `NotifyDGPUStatus` while in `Hybrid-iGPU Only`
-/// until Windows cleanly ejects the dGPU PCIe device (releasing NVML pause afterwards).
+/// retries up to 5 times every 5s calling `NotifyDGPUStatus` (and re-triggering `SetIGPUModeStatus`
+/// once if BIOS missed the boot-on-battery ACPI eject) while in `Hybrid-iGPU Only` or
+/// `Hybrid-Auto` on battery until Windows cleanly ejects the dGPU PCIe device.
 #[allow(clippy::too_many_arguments)]
 fn spawn_ensure_dgpu_ejected(
     hw: Arc<HardwareController>,
@@ -2941,7 +3035,19 @@ fn spawn_ensure_dgpu_ejected(
         .name("loq-dgpu-eject".into())
         .spawn(move || {
             nvml_paused.store(true, Ordering::Release);
+            force_refresh.store(true, Ordering::Release);
+            // Give the telemetry thread a brief beat to drop any open NVML handle first
+            std::thread::sleep(Duration::from_millis(300));
+            if stop_flag.load(Ordering::Relaxed) {
+                nvml_paused.store(false, Ordering::Release);
+                return;
+            }
+            if eject_gen.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+
             let mut ejected = !crate::hardware::dgpu::is_dgpu_display_interface_available();
+            let mut active_mode_lbl = "Hybrid-iGPU Only";
 
             if ejected {
                 let _ = hw.notify_dgpu_status();
@@ -2949,18 +3055,23 @@ fn spawn_ensure_dgpu_ejected(
                 const MAX_RETRIES: usize = 5;
                 for retry in 1..=MAX_RETRIES {
                     for _ in 0..25 {
-                        if stop_flag.load(Ordering::Relaxed)
-                            || eject_gen.load(Ordering::Acquire) != my_gen
-                        {
+                        if stop_flag.load(Ordering::Relaxed) {
                             nvml_paused.store(false, Ordering::Release);
+                            return;
+                        }
+                        if eject_gen.load(Ordering::Acquire) != my_gen {
                             return;
                         }
                         std::thread::sleep(Duration::from_millis(200));
                     }
 
-                    if hw.get_gpu_mode_live().ok().flatten() != Some(GpuWorkingMode::HybridIGpuOnly)
-                    {
+                    let live_mode = hw.get_gpu_mode_live().ok().flatten();
+                    let live_on_ac = crate::hardware::telemetry::read_ac_online();
+                    if !should_eject_dgpu(live_mode, live_on_ac) {
                         break;
+                    }
+                    if let Some(m) = live_mode {
+                        active_mode_lbl = m.label();
                     }
 
                     if !crate::hardware::dgpu::is_dgpu_display_interface_available() {
@@ -2969,9 +3080,18 @@ fn spawn_ensure_dgpu_ejected(
                         break;
                     }
 
-                    tracing::info!(
-                        "EnsureDGPUEjected retry {retry}/{MAX_RETRIES}: calling NotifyDGPUStatus"
-                    );
+                    if retry == 2 {
+                        if let Some(m) = live_mode {
+                            tracing::info!(
+                                "EnsureDGPUEjected retry {retry}/{MAX_RETRIES}: retriggering SetIGPUModeStatus({m:?}) + NotifyDGPUStatus"
+                            );
+                            let _ = hw.retrigger_igpu_mode(m);
+                        }
+                    } else {
+                        tracing::info!(
+                            "EnsureDGPUEjected retry {retry}/{MAX_RETRIES}: calling NotifyDGPUStatus"
+                        );
+                    }
                     let _ = hw.notify_dgpu_status();
                 }
 
@@ -2987,12 +3107,14 @@ fn spawn_ensure_dgpu_ejected(
                 if report_outcome {
                     if ejected {
                         let _ = toast_tx.send((
-                            "dGPU deconectat complet (Hybrid-iGPU Only · 0 W).".into(),
+                            format!("dGPU deconectat complet ({active_mode_lbl} · 0 W)."),
                             false,
                         ));
                     } else {
                         let _ = toast_tx.send((
-                            "Hybrid-iGPU Only setat în BIOS, dar o aplicație (ex. NVIDIA Overlay) sau un monitor extern împiedică deconectarea dGPU.".into(),
+                            format!(
+                                "{active_mode_lbl} setat în BIOS, dar o aplicație (ex. NVIDIA Overlay) sau un monitor extern împiedică deconectarea dGPU."
+                            ),
                             true,
                         ));
                     }
@@ -3028,4 +3150,21 @@ fn spawn_notify_dgpu_later(
             }
             force_refresh.store(true, Ordering::Release);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dgpu_eject_policy_covers_igpu_only_and_hybrid_auto_on_battery() {
+        assert!(should_eject_dgpu(Some(GpuWorkingMode::HybridIGpuOnly), true));
+        assert!(should_eject_dgpu(Some(GpuWorkingMode::HybridIGpuOnly), false));
+        assert!(should_eject_dgpu(Some(GpuWorkingMode::HybridAuto), false));
+        assert!(!should_eject_dgpu(Some(GpuWorkingMode::HybridAuto), true));
+        assert!(!should_eject_dgpu(Some(GpuWorkingMode::Hybrid), false));
+        assert!(!should_eject_dgpu(Some(GpuWorkingMode::Hybrid), true));
+        assert!(!should_eject_dgpu(Some(GpuWorkingMode::DGpuOnly), false));
+        assert!(!should_eject_dgpu(None, false));
+    }
 }

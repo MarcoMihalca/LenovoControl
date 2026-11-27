@@ -286,7 +286,25 @@ impl<'a> GameZone<'a> {
             CLASS_GAMEZONE,
             &self.path,
             "NotifyDGPUStatus",
-            &[("Status", WmiValue::U32(u32::from(available)))],
+            &[("status", WmiValue::U32(u32::from(available)))],
+        )?;
+        Ok(())
+    }
+
+    /// Re-sends `SetIGPUModeStatus` for `Hybrid-iGPU Only` (`1`) or `Hybrid-Auto` (`2`) without
+    /// touching `SetGSyncStatus` (MUX). Used when booting directly on battery with the dGPU still
+    /// enumerated on PCIe so Lenovo BIOS re-fires the ACPI PCIe hot-eject notification.
+    pub fn retrigger_igpu_mode(&self, mode: GpuWorkingMode) -> Result<(), WmiError> {
+        let target_igpu = match mode {
+            GpuWorkingMode::HybridIGpuOnly => 1u32,
+            GpuWorkingMode::HybridAuto => 2u32,
+            GpuWorkingMode::Hybrid | GpuWorkingMode::DGpuOnly => return Ok(()),
+        };
+        self.wmi.exec_method(
+            CLASS_GAMEZONE,
+            &self.path,
+            "SetIGPUModeStatus",
+            &[("mode", WmiValue::U32(target_igpu))],
         )?;
         Ok(())
     }

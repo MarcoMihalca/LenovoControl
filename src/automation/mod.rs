@@ -2,7 +2,29 @@ pub mod ai_engine;
 pub mod autostart;
 
 use crate::config::{AutomationConfig, PowerAutomationRule};
+use crate::hardware::gamezone::PowerMode;
 use crate::hardware::HardwareController;
+
+/// Returns a battery-safe fallback `PowerMode` when the laptop is running on battery (`!on_ac`)
+/// but Lenovo BIOS WMI `GetSmartFanMode()` is still stuck reporting an AC-only mode
+/// (`Custom` / `Performance`, e.g. after booting on battery following a Cool Shutdown on AC).
+pub fn resolve_battery_fallback_power_mode(
+    current_mode: Option<PowerMode>,
+    on_ac: bool,
+    preferred_battery_mode: Option<PowerMode>,
+) -> Option<PowerMode> {
+    if on_ac {
+        return None;
+    }
+    if matches!(current_mode, Some(PowerMode::Custom | PowerMode::Performance)) {
+        let fallback = preferred_battery_mode
+            .filter(|m| !matches!(m, PowerMode::Custom | PowerMode::Performance))
+            .unwrap_or(PowerMode::Balanced);
+        Some(fallback)
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AutomationSummary {
@@ -104,5 +126,37 @@ mod tests {
         cfg.enabled = false;
         assert!(select_rule(&cfg, true).is_none());
         assert!(select_rule(&cfg, false).is_none());
+    }
+
+    #[test]
+    fn resolves_battery_fallback_for_stuck_ac_only_bios_modes() {
+        // On AC: never override
+        assert_eq!(
+            resolve_battery_fallback_power_mode(Some(PowerMode::Custom), true, Some(PowerMode::Quiet)),
+            None
+        );
+        // On Battery with Quiet or Balanced already active: never override
+        assert_eq!(
+            resolve_battery_fallback_power_mode(Some(PowerMode::Quiet), false, Some(PowerMode::Quiet)),
+            None
+        );
+        assert_eq!(
+            resolve_battery_fallback_power_mode(Some(PowerMode::Balanced), false, Some(PowerMode::Quiet)),
+            None
+        );
+        // On Battery with BIOS stuck on Custom/Performance: falls back to configured battery mode
+        assert_eq!(
+            resolve_battery_fallback_power_mode(Some(PowerMode::Custom), false, Some(PowerMode::Quiet)),
+            Some(PowerMode::Quiet)
+        );
+        assert_eq!(
+            resolve_battery_fallback_power_mode(Some(PowerMode::Performance), false, None),
+            Some(PowerMode::Balanced)
+        );
+        // Ignores an invalid AC-only preferred mode on battery
+        assert_eq!(
+            resolve_battery_fallback_power_mode(Some(PowerMode::Custom), false, Some(PowerMode::Custom)),
+            Some(PowerMode::Balanced)
+        );
     }
 }

@@ -9,7 +9,7 @@ use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
     card_frame, icon_button, page_header, section_heading, segmented_button, status_badge,
     strong_text, toggle_switch, well_frame, ACCENT_OK, ACCENT_QUIET, ACCENT_WARN, BG_WELL,
-    BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+    BORDER_SUBTLE, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY,
 };
 
 #[derive(Debug, Clone)]
@@ -163,6 +163,7 @@ pub fn render_automation_tab(
             "Minimizează în System Tray la închiderea ferestrei (X)",
             "Păstrează telemetria, Fn+Q și regulile AC/DC active în fundal",
             config.ui.close_to_tray,
+            true,
         ) {
             config.ui.close_to_tray = !config.ui.close_to_tray;
             changed = true;
@@ -177,8 +178,24 @@ pub fn render_automation_tab(
             "Activează automatizările AC / Baterie",
             "Aplică profilurile de mai jos la conectarea sau deconectarea încărcătorului",
             config.automation.enabled,
+            true,
         ) {
             config.automation.enabled = !config.automation.enabled;
+            changed = true;
+        }
+
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        if setting_toggle_row(
+            ui,
+            "Aplică regula AC / Baterie la pornirea aplicației",
+            "Sincronizează automat profilul (ex. Quiet pe baterie / Balanced pe AC) imediat la boot, fără să aștepte schimbarea încărcătorului",
+            config.automation.run_on_startup,
+            config.automation.enabled,
+        ) {
+            config.automation.run_on_startup = !config.automation.run_on_startup;
             changed = true;
         }
     });
@@ -326,10 +343,18 @@ pub fn render_automation_tab(
     });
 }
 
-fn setting_toggle_row(ui: &mut Ui, title: &str, subtitle: &str, value: bool) -> bool {
+fn setting_toggle_row(
+    ui: &mut Ui,
+    title: &str,
+    subtitle: &str,
+    value: bool,
+    enabled: bool,
+) -> bool {
     let mut clicked = false;
     let right_w = 40.0_f32;
     let label_w = (ui.available_width() - right_w - 16.0).max(160.0);
+    let title_col = if enabled { TEXT_PRIMARY } else { TEXT_DISABLED };
+    let sub_col = if enabled { TEXT_MUTED } else { TEXT_DISABLED };
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
             Vec2::new(label_w, 0.0),
@@ -337,12 +362,12 @@ fn setting_toggle_row(ui: &mut Ui, title: &str, subtitle: &str, value: bool) -> 
             |ui| {
                 ui.set_max_width(label_w);
                 ui.spacing_mut().item_spacing.y = 1.0;
-                ui.label(RichText::new(title).size(12.5).color(TEXT_PRIMARY));
-                ui.label(RichText::new(subtitle).size(11.0).color(TEXT_MUTED));
+                ui.label(RichText::new(title).size(12.5).color(title_col));
+                ui.label(RichText::new(subtitle).size(11.0).color(sub_col));
             },
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if toggle_switch(ui, value, true).clicked() {
+            if toggle_switch(ui, value, enabled).clicked() && enabled {
                 clicked = true;
             }
         });
