@@ -154,6 +154,23 @@ pub fn render_automation_tab(
             });
         });
 
+        if config.ui.startup_power_mode.is_some()
+            && config.automation.enabled
+            && config.automation.run_on_startup
+        {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                draw_icon(ui, IconKind::Warning, 13.0, ACCENT_WARN);
+                ui.label(
+                    RichText::new(
+                        "Notă: modul de putere fix la pornire are prioritate față de regula AC / Baterie la deschiderea aplicației.",
+                    )
+                    .size(11.0)
+                    .color(ACCENT_WARN),
+                );
+            });
+        }
+
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(4.0);
@@ -164,6 +181,7 @@ pub fn render_automation_tab(
             "Păstrează telemetria, Fn+Q și regulile AC/DC active în fundal",
             config.ui.close_to_tray,
             true,
+            None,
         ) {
             config.ui.close_to_tray = !config.ui.close_to_tray;
             changed = true;
@@ -179,6 +197,7 @@ pub fn render_automation_tab(
             "Aplică profilurile de mai jos la conectarea sau deconectarea încărcătorului",
             config.automation.enabled,
             true,
+            None,
         ) {
             config.automation.enabled = !config.automation.enabled;
             changed = true;
@@ -194,6 +213,7 @@ pub fn render_automation_tab(
             "Sincronizează automat profilul (ex. Quiet pe baterie / Balanced pe AC) imediat la boot, fără să aștepte schimbarea încărcătorului",
             config.automation.run_on_startup,
             config.automation.enabled,
+            Some("Activează mai întâi automatizările AC / Baterie de mai sus."),
         ) {
             config.automation.run_on_startup = !config.automation.run_on_startup;
             changed = true;
@@ -283,7 +303,7 @@ pub fn render_automation_tab(
                 if hw.is_elevated {
                     status_badge(ui, "Administrator", ACCENT_OK);
                 } else {
-                    status_badge(ui, "Ne-elevat", ACCENT_WARN);
+                    status_badge(ui, "Fără Admin", ACCENT_WARN);
                 }
                 status_badge(
                     ui,
@@ -309,7 +329,7 @@ pub fn render_automation_tab(
                 if hw.is_elevated {
                     status_badge(ui, "Administrator", ACCENT_OK);
                 } else {
-                    status_badge(ui, "Ne-elevat", ACCENT_WARN);
+                    status_badge(ui, "Fără Admin", ACCENT_WARN);
                 }
                 status_badge(
                     ui,
@@ -349,13 +369,14 @@ fn setting_toggle_row(
     subtitle: &str,
     value: bool,
     enabled: bool,
+    disabled_tip: Option<&str>,
 ) -> bool {
     let mut clicked = false;
     let right_w = 40.0_f32;
     let label_w = (ui.available_width() - right_w - 16.0).max(160.0);
     let title_col = if enabled { TEXT_PRIMARY } else { TEXT_DISABLED };
     let sub_col = if enabled { TEXT_MUTED } else { TEXT_DISABLED };
-    ui.horizontal(|ui| {
+    let row_resp = ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
             Vec2::new(label_w, 0.0),
             egui::Layout::top_down(egui::Align::Min),
@@ -372,6 +393,25 @@ fn setting_toggle_row(
             }
         });
     });
+    let interact = ui.interact(
+        row_resp.response.rect,
+        ui.id().with(("setting_row", title)),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    if enabled {
+        if interact.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if interact.clicked() {
+            clicked = true;
+        }
+    } else if let Some(tip) = disabled_tip {
+        interact.on_hover_text(tip);
+    }
     clicked
 }
 
@@ -525,38 +565,46 @@ fn edit_power_rule(
         ui.horizontal(|ui| {
             ui.label(RichText::new("Refresh Rate").size(12.0).color(TEXT_MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let hz_label = rule
-                    .refresh_rate_hz
-                    .map(|hz| format!("{hz} Hz"))
-                    .unwrap_or_else(|| "Neschimbat".into());
-                egui::ComboBox::from_id_salt((id_salt, "hz"))
-                    .width(combo_w)
-                    .selected_text(hz_label)
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_value(&mut rule.refresh_rate_hz, None, "Neschimbat")
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        let rates: Vec<u32> = if supported_rates.is_empty() {
-                            vec![60, 144]
-                        } else {
-                            supported_rates.to_vec()
-                        };
-                        for hz in rates {
+                if supported_rates.is_empty() {
+                    let resp = ui
+                        .add_enabled(
+                            false,
+                            egui::Button::new(RichText::new("Indisponibil").size(11.5))
+                                .min_size(Vec2::new(combo_w, 22.0)),
+                        )
+                        .on_disabled_hover_text(
+                            "Ratele de refresh ale ecranului nu au putut fi detectate.",
+                        );
+                    let _ = resp;
+                } else {
+                    let hz_label = rule
+                        .refresh_rate_hz
+                        .map(|hz| format!("{hz} Hz"))
+                        .unwrap_or_else(|| "Neschimbat".into());
+                    egui::ComboBox::from_id_salt((id_salt, "hz"))
+                        .width(combo_w)
+                        .selected_text(hz_label)
+                        .show_ui(ui, |ui| {
                             if ui
-                                .selectable_value(
-                                    &mut rule.refresh_rate_hz,
-                                    Some(hz),
-                                    format!("{hz} Hz"),
-                                )
+                                .selectable_value(&mut rule.refresh_rate_hz, None, "Neschimbat")
                                 .changed()
                             {
                                 changed = true;
                             }
-                        }
-                    });
+                            for &hz in supported_rates {
+                                if ui
+                                    .selectable_value(
+                                        &mut rule.refresh_rate_hz,
+                                        Some(hz),
+                                        format!("{hz} Hz"),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                }
             });
         });
 

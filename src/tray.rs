@@ -1125,8 +1125,8 @@ mod tests {
 
     #[test]
     fn clamp_tooltip_respects_127_utf16_code_units_with_multibyte_chars() {
-        // Surrogate-pair characters (2 UTF-16 code units each) plus Romanian diacritics (1 UTF-16 unit each)
-        let long = format!("{}ăîșțâ{}", "A".repeat(120), "😀".repeat(10));
+        // Surrogate-pair characters (2 UTF-16 code units each, U+1D11E) plus Romanian diacritics (1 UTF-16 unit each)
+        let long = format!("{}ăîșțâ{}", "A".repeat(120), "\u{1D11E}".repeat(10));
         let clamped = clamp_tooltip(&long);
         assert!(
             clamped.encode_utf16().count() <= TRAY_TOOLTIP_MAX_CHARS,
@@ -1134,6 +1134,6 @@ mod tests {
             clamped.encode_utf16().count()
         );
         // Must never split a surrogate pair or produce invalid UTF-8
-        assert!(clamped.ends_with('😀') || clamped.ends_with('â'));
+        assert!(clamped.ends_with('\u{1D11E}') || clamped.ends_with('â'));
     }
 }
