@@ -183,7 +183,9 @@ pub fn render_hardware_tab(
         });
         ui.add_space(10.0);
 
+        let fn_supported = hw.energy_state.fn_lock.is_some();
         let fn_lock = hw.energy_state.fn_lock.unwrap_or(false);
+        let usb_supported = hw.energy_state.always_on_usb.is_some();
         let win_lock = hw.gamezone_state.win_key_locked;
         let tp_lock = hw.gamezone_state.touchpad_locked;
         let win_supported = hw.gamezone_caps.win_key_supported;
@@ -194,13 +196,15 @@ pub fn render_hardware_tab(
                 "Fn Lock",
                 if !energy_avail {
                     energy_sub_unavail
+                } else if !fn_supported {
+                    "Raportat nesuportat de firmware"
                 } else if fn_lock {
                     "Taste F1–F12 directe"
                 } else {
                     "Multimedia implicit"
                 },
                 fn_lock,
-                energy_avail,
+                energy_avail && fn_supported,
                 HardwareUiAction::SetFnLock(!fn_lock),
             ),
             (
@@ -247,13 +251,19 @@ pub fn render_hardware_tab(
         }
 
         ui.add_space(10.0);
+        let usb_avail = energy_avail && usb_supported;
+        let usb_tip = if !energy_avail {
+            energy_tip
+        } else {
+            "Indisponibil: firmware-ul nu a raportat starea Always-On USB."
+        };
         ui.horizontal_wrapped(|ui| {
             let usb_lbl = ui.label(RichText::new("Always-On USB").size(12.5).color(TEXT_MUTED));
-            if !energy_avail {
-                usb_lbl.on_hover_text(energy_tip);
+            if !usb_avail {
+                usb_lbl.on_hover_text(usb_tip);
             }
             ui.add_space(6.0);
-            ui.add_enabled_ui(energy_avail, |ui| {
+            ui.add_enabled_ui(usb_avail, |ui| {
                 well_frame().show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
@@ -265,7 +275,7 @@ pub fn render_hardware_tab(
                         ] {
                             let selected = cur_usb == Some(mode);
                             let resp = segmented_button(ui, mode.label(), selected, ACCENT_QUIET)
-                                .on_disabled_hover_text(energy_tip);
+                                .on_disabled_hover_text(usb_tip);
                             if resp.clicked() && !selected {
                                 actions.push(HardwareUiAction::SetAlwaysOnUsb(mode));
                             }

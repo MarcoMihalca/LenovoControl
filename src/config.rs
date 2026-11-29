@@ -355,14 +355,18 @@ impl Default for AppConfig {
     }
 }
 
-/// Rejects symlinks, junctions, and NTFS reparse points before elevated file writes.
+/// Rejects symlinks, junctions, and NTFS reparse points along the target path and all of its
+/// existing ancestors before privileged directory creation or file writes.
 pub fn reject_reparse_point(path: &std::path::Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
-        for candidate in [Some(path), path.parent()].into_iter().flatten() {
+        for candidate in path.ancestors() {
+            if candidate.as_os_str().is_empty() {
+                continue;
+            }
             match fs::symlink_metadata(candidate) {
                 Ok(meta) => {
                     if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
@@ -387,16 +391,45 @@ pub fn reject_reparse_point(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+
+        let src_w: Vec<u16> = src
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            MoveFileExW(
+                PCWSTR(src_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+            .map_err(|e| std::io::Error::other(e.to_string()))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
+    }
+}
+
 impl AppConfig {
     pub fn config_path() -> Result<PathBuf, ConfigError> {
         let dirs = ProjectDirs::from("io", "loqcontrol", "LOQControl")
             .ok_or(ConfigError::NoConfigDir)?;
         Ok(dirs.config_dir().join("config.toml"))
-    }
-
-    fn legacy_config_path() -> Option<PathBuf> {
-        ProjectDirs::from("io", "marco", "LOQControl")
-            .map(|dirs| dirs.config_dir().join("config.toml"))
     }
 
     pub fn load_or_default() -> Self {
@@ -414,24 +447,8 @@ impl AppConfig {
 
     pub fn load() -> Result<Self, ConfigError> {
         let path = Self::config_path()?;
-        match fs::read_to_string(&path) {
-            Ok(content) => Ok(toml::from_str(&content)?),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(legacy) = Self::legacy_config_path() {
-                    if legacy.exists() {
-                        let content = fs::read_to_string(&legacy)?;
-                        let parsed: Self = toml::from_str(&content)?;
-                        tracing::info!(
-                            "Loaded legacy configuration from {} (will migrate on next save)",
-                            legacy.display()
-                        );
-                        return Ok(parsed);
-                    }
-                }
-                Err(ConfigError::Io(err))
-            }
-            Err(err) => Err(ConfigError::Io(err)),
-        }
+        let content = fs::read_to_string(&path)?;
+        Ok(toml::from_str(&content)?)
     }
 
     /// Inserts or updates a named Custom Mode preset (case-insensitive match) and marks it active.
@@ -473,6 +490,8 @@ impl AppConfig {
 
     pub fn save(&self) -> Result<PathBuf, ConfigError> {
         let path = Self::config_path()?;
+        // Validate all existing ancestor directories BEFORE creating any missing directories
+        reject_reparse_point(&path)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -494,7 +513,7 @@ impl AppConfig {
             f.write_all(serialized.as_bytes())?;
             f.sync_all()?;
         }
-        if let Err(err) = fs::rename(&tmp_path, &path) {
+        if let Err(err) = atomic_replace_file(&tmp_path, &path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(ConfigError::Io(err));
         }
@@ -527,12 +546,31 @@ mod tests {
     #[test]
     fn config_path_uses_loqcontrol_org() {
         let path = AppConfig::config_path().expect("config path");
-        let text = path.to_string_lossy().to_ascii_lowercase();
-        assert!(text.contains("loqcontrol"), "path={text}");
+        let normalized = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
         assert!(
-            !text.contains("\\loqcontrol\\") || !text.contains("\\marco\\loqcontrol\\"),
-            "config org must not embed author username: {text}"
+            normalized.ends_with("\\loqcontrol\\loqcontrol\\config\\config.toml")
+                || normalized.ends_with("\\loqcontrol\\config.toml"),
+            "unexpected config path layout: {normalized}"
         );
+    }
+
+    #[test]
+    fn atomic_replace_overwrites_existing_destination() {
+        let dir = std::env::temp_dir().join(format!("loqcontrol_replace_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let dst = dir.join("config.toml");
+        let tmp1 = dir.join("tmp1.tmp");
+        let tmp2 = dir.join("tmp2.tmp");
+        fs::write(&tmp1, "first = 1\n").expect("write tmp1");
+        atomic_replace_file(&tmp1, &dst).expect("first replace");
+        assert_eq!(fs::read_to_string(&dst).expect("read first"), "first = 1\n");
+
+        fs::write(&tmp2, "second = 2\n").expect("write tmp2");
+        atomic_replace_file(&tmp2, &dst).expect("second replace over existing dst");
+        assert_eq!(fs::read_to_string(&dst).expect("read second"), "second = 2\n");
+
+        let _ = fs::remove_file(&dst);
+        let _ = fs::remove_dir(&dir);
     }
 
     #[test]

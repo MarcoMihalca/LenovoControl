@@ -301,9 +301,14 @@ impl HardwareController {
                 if let Ok(tables) = fan::read_fan_table_data(wmi) {
                     let has_255 = tables.iter().any(|t| t.mode == 255);
                     let has_224 = tables.iter().any(|t| t.mode == 224);
-                    // Only pick legacy 224 when BIOS explicitly advertises mode 224 without 255
-                    let custom_code = if has_255 || !has_224 { 255 } else { 224 };
-                    let encoding = detect_fan_encoding(&tables);
+                    // Only allow custom fan-table writes when the BIOS actually advertises mode 255 or 224
+                    let (custom_code, encoding) = if has_255 {
+                        (255, detect_fan_encoding(&tables))
+                    } else if has_224 {
+                        (224, detect_fan_encoding(&tables))
+                    } else {
+                        (255, FanTableEncoding::Unsupported)
+                    };
                     gz_caps.custom_mode_code = custom_code;
                     let curve = FanCurve::from_bios_rows(&tables, custom_code as u16);
                     (tables, encoding, custom_code, curve)

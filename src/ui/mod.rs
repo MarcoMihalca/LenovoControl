@@ -174,9 +174,12 @@ impl LoqApp {
         // 1. Apply matching AC / Battery automation rule on startup (LLT RunOnStartup parity)
         let mut startup_hw_changed = false;
         if config.automation.enabled && config.automation.run_on_startup {
-            if let Some(summary) =
-                crate::automation::apply_power_source_rule(&config.automation, &hw, snap.on_ac)
-            {
+            if let Some(summary) = crate::automation::apply_power_source_rule(
+                &config.automation,
+                &hw,
+                &snap,
+                snap.on_ac,
+            ) {
                 if !summary.actions.is_empty() {
                     startup_hw_changed = true;
                 }
@@ -997,6 +1000,7 @@ impl LoqApp {
                     if let Some(summary) = crate::automation::apply_power_source_rule(
                         &self.config.automation,
                         &self.hw,
+                        &self.snap,
                         on_ac,
                     ) {
                         if summary.errors.is_empty() {
@@ -2321,6 +2325,7 @@ impl eframe::App for LoqApp {
                                             crate::automation::apply_power_source_rule(
                                                 &self.config.automation,
                                                 &self.hw,
+                                                &self.snap,
                                                 on_ac,
                                             )
                                         {

@@ -50,15 +50,8 @@ pub fn detect_fan_encoding(rows: &[FanTableRow]) -> FanTableEncoding {
         return FanTableEncoding::RpmDiv100;
     }
 
-    // Fallback heuristic: tables whose speed entries are small (<= 100) represent RPM/100
-    let has_full_rpm = valid_rows
-        .iter()
-        .any(|r| r.fan_speeds.iter().any(|&v| v > 100));
-    if has_full_rpm {
-        FanTableEncoding::LevelIndices
-    } else {
-        FanTableEncoding::RpmDiv100
-    }
+    // Unknown fan-table schema: refuse blind writes rather than guessing level vs RPM/100 encoding
+    FanTableEncoding::Unsupported
 }
 
 #[derive(Debug, Clone)]
@@ -624,6 +617,7 @@ mod tests {
         let b6 = c6
             .to_wmi_bytes(FanTableEncoding::RpmDiv100, &c6.rpm_points)
             .expect("encode gen6");
+        // Payload layout: 6-byte header (FSTM:u8, FSID:u8, FSTL:u32) + 10 x u16 points (offsets 6..26)
         assert_eq!(u16::from_le_bytes([b6[6], b6[7]]), 16);
         assert_eq!(u16::from_le_bytes([b6[24], b6[25]]), 48);
 
@@ -641,6 +635,22 @@ mod tests {
             sensor_temps: vec![60, 70, 73, 77, 79, 82, 85, 92, 97, 100],
         }];
         assert_eq!(detect_fan_encoding(&gen8_rows), FanTableEncoding::LevelIndices);
+
+        // Unrecognized sensor schema must be rejected instead of guessing write encoding
+        let unknown_rows = vec![FanTableRow {
+            mode: 255,
+            fan_id: 9,
+            sensor_id: 99,
+            min_rpm: 0,
+            max_rpm: 5000,
+            rpm_step: 100,
+            design_max_speed_num: 10,
+            start_only_upward: 0,
+            end_only_upward: 0,
+            fan_speeds: vec![1200, 1500, 1800, 2100, 2400, 2700, 3000, 3500, 4200, 5000],
+            sensor_temps: vec![55, 60, 65, 70, 75, 80, 85, 90, 95, 100],
+        }];
+        assert_eq!(detect_fan_encoding(&unknown_rows), FanTableEncoding::Unsupported);
         assert!(c6
             .to_wmi_bytes(FanTableEncoding::Unsupported, &c6.rpm_points)
             .is_err());

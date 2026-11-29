@@ -82,15 +82,16 @@ fn scrub_user_paths(text: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let rest = &text[i..];
-        if rest.len() >= 9
-            && rest.as_bytes()[0].is_ascii_alphabetic()
-            && rest.as_bytes()[1] == b':'
-            && matches!(rest.as_bytes()[2], b'\\' | b'/')
-            && rest[3..8].eq_ignore_ascii_case("users")
-            && matches!(rest.as_bytes()[8], b'\\' | b'/')
+        let rb = rest.as_bytes();
+        if rb.len() >= 9
+            && rb[0].is_ascii_alphabetic()
+            && rb[1] == b':'
+            && matches!(rb[2], b'\\' | b'/')
+            && rb[3..8].eq_ignore_ascii_case(b"users")
+            && matches!(rb[8], b'\\' | b'/')
         {
-            let sep = rest.as_bytes()[2] as char;
-            out.push(rest.as_bytes()[0] as char);
+            let sep = rb[2] as char;
+            out.push(rb[0] as char);
             out.push(':');
             out.push(sep);
             out.push_str("Users");
@@ -118,9 +119,11 @@ fn show_error_dialog(title: &str, msg: &str) {
     let scrubbed = scrub_user_paths(msg);
     if let Ok(cfg_path) = AppConfig::config_path() {
         if let Some(dir) = cfg_path.parent() {
-            let _ = std::fs::create_dir_all(dir);
             let crash_path = dir.join("crash.log");
-            if reject_reparse_point(&crash_path).is_ok() {
+            if reject_reparse_point(&crash_path).is_ok()
+                && std::fs::create_dir_all(dir).is_ok()
+                && reject_reparse_point(&crash_path).is_ok()
+            {
                 let _ = std::fs::write(&crash_path, &scrubbed);
             }
         }
