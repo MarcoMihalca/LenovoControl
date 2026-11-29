@@ -202,33 +202,36 @@ pub fn render_fans_tab(
     };
 
     // 1. Live Fan & Thermal Strip (Row 1) + Fan Speed & Cool Shutdown Controls (Row 2)
+    let has_sensors = hw.capabilities.sensors_backend
+        != crate::hardware::compatibility::SensorsBackend::None;
+    let fs_supported = hw.capabilities.has_other_method || hw.gamezone_caps.fan_cooling_supported;
     card_frame().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            metric_chip(
-                ui,
-                "Fan 1",
-                &format!("{} RPM", telemetry.latest.fan1_rpm),
-                ACCENT_QUIET,
-            );
-            metric_chip(
-                ui,
-                "Fan 2",
-                &format!("{} RPM", telemetry.latest.fan2_rpm),
-                ACCENT_QUIET,
-            );
-            metric_chip(
-                ui,
-                "CPU",
-                &format!("{}°C", telemetry.latest.cpu_temp_c),
-                ACCENT_WARN,
-            );
-            metric_chip(
-                ui,
-                "GPU",
-                &format!("{}°C", telemetry.latest.gpu_temp_c),
-                ACCENT_CUSTOM,
-            );
+            let fan1_str = if has_sensors {
+                format!("{} RPM", telemetry.latest.fan1_rpm)
+            } else {
+                "— RPM".to_string()
+            };
+            let fan2_str = if has_sensors {
+                format!("{} RPM", telemetry.latest.fan2_rpm)
+            } else {
+                "— RPM".to_string()
+            };
+            let cpu_t_str = if has_sensors || telemetry.latest.cpu_temp_c > 0 {
+                format!("{}°C", telemetry.latest.cpu_temp_c)
+            } else {
+                "—°C".to_string()
+            };
+            let gpu_t_str = if has_sensors || telemetry.latest.gpu_temp_c > 0 {
+                format!("{}°C", telemetry.latest.gpu_temp_c)
+            } else {
+                "—°C".to_string()
+            };
+            metric_chip(ui, "Fan 1", &fan1_str, ACCENT_QUIET);
+            metric_chip(ui, "Fan 2", &fan2_str, ACCENT_QUIET);
+            metric_chip(ui, "CPU", &cpu_t_str, ACCENT_WARN);
+            metric_chip(ui, "GPU", &gpu_t_str, ACCENT_CUSTOM);
             if let Some(ssd_temp) = telemetry.latest.disk.temp_c {
                 metric_chip(ui, "SSD", &format!("{ssd_temp}°C"), ACCENT_OK);
             }
@@ -243,7 +246,7 @@ pub fn render_fans_tab(
 
         let render_fan_toggles = |ui: &mut Ui, actions: &mut Vec<FanUiAction>| {
             let fs = hw.gamezone_state.fan_full_speed;
-            let enabled = on_ac || fs;
+            let enabled = fs_supported && (on_ac || fs);
             draw_icon(
                 ui,
                 IconKind::Fan,
@@ -256,7 +259,9 @@ pub fn render_fans_tab(
                     TEXT_DISABLED
                 },
             );
-            let label = if fs {
+            let label = if !fs_supported {
+                "Full Speed (Indisponibil)"
+            } else if fs {
                 "Full Speed (100%)"
             } else if !on_ac {
                 "Full Speed (Necesită AC)"
@@ -304,26 +309,37 @@ pub fn render_fans_tab(
 
         let render_cool_btn = |ui: &mut Ui, actions: &mut Vec<FanUiAction>| {
             let cool_mins = config.ui.cool_shutdown_minutes_clamped();
+            let cool_can_start = cool_shutdown_active || (fs_supported && on_ac);
             let cool_btn_label = if cool_shutdown_active {
                 "Anulează Cool Shutdown".to_string()
             } else {
                 format!("Cool Shutdown ({cool_mins}m)")
             };
+            let cool_tip = if !fs_supported && !cool_shutdown_active {
+                "Indisponibil: necesită suport BIOS pentru Full Speed.".to_string()
+            } else if !on_ac && !cool_shutdown_active {
+                "Conectează încărcătorul (AC) pentru a porni Cool Shutdown cu ventilatoarele la turație maximă.".to_string()
+            } else {
+                format!(
+                    "Pornește ventilatoarele la turație maximă și oprește Windows automat după {cool_mins} min.\nClick-dreapta pentru a selecta alt interval."
+                )
+            };
             let cool_btn = icon_button(
                 ui,
                 IconKind::Snowflake,
                 &cool_btn_label,
-                Some(if cool_shutdown_active {
-                    ACCENT_PERFORMANCE
+                if cool_shutdown_active {
+                    Some(ACCENT_PERFORMANCE)
+                } else if cool_can_start {
+                    Some(ACCENT_QUIET)
                 } else {
-                    ACCENT_QUIET
-                }),
-                true,
+                    None
+                },
+                cool_can_start,
             )
-            .on_hover_text(format!(
-                "Pornește ventilatoarele la turație maximă și oprește Windows automat după {cool_mins} min.\nClick-dreapta pentru a selecta alt interval."
-            ));
-            if cool_btn.clicked() {
+            .on_hover_text(&cool_tip)
+            .on_disabled_hover_text(&cool_tip);
+            if cool_can_start && cool_btn.clicked() {
                 actions.push(FanUiAction::ToggleCoolShutdown);
             }
             cool_btn.context_menu(|ui| {

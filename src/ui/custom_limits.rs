@@ -41,7 +41,8 @@ pub fn render_custom_mode_editor(
     actions: &mut Vec<PowerLimitUiAction>,
 ) {
     let fs = hw.gamezone_state.fan_full_speed;
-    let fs_enabled = on_ac || fs;
+    let fs_supported = hw.capabilities.has_other_method || hw.gamezone_caps.fan_cooling_supported;
+    let fs_enabled = fs_supported && (on_ac || fs);
     let narrow_top = ui.available_width() < 560.0;
 
     // Top bar: Full Speed toggle + optional badges + Fan Curve shortcut (non-wrapping split)
@@ -50,9 +51,23 @@ pub fn render_custom_mode_editor(
             ui,
             IconKind::Fan,
             14.0,
-            if fs { ACCENT_PERFORMANCE } else { ACCENT_QUIET },
+            if fs {
+                ACCENT_PERFORMANCE
+            } else if fs_enabled {
+                ACCENT_QUIET
+            } else {
+                TEXT_MUTED
+            },
         );
-        ui.label(strong_text("Full Speed", 12.5, TEXT_PRIMARY));
+        ui.label(strong_text(
+            if !fs_supported {
+                "Full Speed (Indisponibil)"
+            } else {
+                "Full Speed"
+            },
+            12.5,
+            if fs_enabled { TEXT_PRIMARY } else { TEXT_MUTED },
+        ));
         if toggle_switch(ui, fs, fs_enabled).clicked() && fs_enabled {
             actions.push(PowerLimitUiAction::SetFullSpeed(!fs));
         }

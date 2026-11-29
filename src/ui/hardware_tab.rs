@@ -291,7 +291,12 @@ pub fn render_hardware_tab(
     card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
             draw_icon(ui, IconKind::Monitor, 15.0, ACCENT_QUIET);
-            ui.label(strong_text("Display & Mod GPU (Hybrid / MUX)", 13.5, TEXT_PRIMARY));
+            let display_title = if gpu_mode_supported {
+                "Display & Mod GPU (Hybrid / MUX)"
+            } else {
+                "Display & Ecran"
+            };
+            ui.label(strong_text(display_title, 13.5, TEXT_PRIMARY));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("{}x{}", hw.display.width, hw.display.height))
@@ -580,7 +585,11 @@ pub fn render_hardware_tab(
                         ui.end_row();
 
                         for proc in &dgpu.processes {
-                            ui.label(strong_text(&proc.name, 12.0, TEXT_PRIMARY));
+                            ui.add(
+                                egui::Label::new(strong_text(&proc.name, 12.0, TEXT_PRIMARY))
+                                    .truncate(),
+                            )
+                            .on_hover_text(&proc.name);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.label(
                                     RichText::new(proc.pid.to_string())

@@ -76,8 +76,8 @@ pub struct TraySpawnConfig {
     pub ai_wake: Sender<()>,
 }
 
-/// Starts (or reschedules) Cool Shutdown: enables Fan Full Speed (best-effort) and sets a
-/// Windows shutdown timer for `minutes` (clamped to `1..=60`).
+/// Starts (or reschedules) Cool Shutdown: enables Fan Full Speed and, only if Full Speed
+/// succeeds, arms the Windows shutdown timer for `minutes` (clamped to `1..=60`).
 pub fn start_cool_shutdown(
     hw: &HardwareController,
     current_mode: &RwLock<Option<PowerMode>>,
@@ -86,26 +86,24 @@ pub fn start_cool_shutdown(
 ) -> (String, bool) {
     let mins = minutes.clamp(1, 60);
     let total = Duration::from_secs(mins * 60);
-    let fan_res = hw.set_fan_full_speed(true);
-    if matches!(fan_res, Ok(true)) {
-        *current_mode.write() = Some(PowerMode::Custom);
-    }
-    *state_lock.write() = Some(CoolShutdownState {
-        deadline: Instant::now() + total,
-        total,
-    });
-
-    match fan_res {
-        Ok(true) => (
-            format!("Cool Shutdown pornit: Full Speed activ, oprire Windows în {mins:02}:00."),
-            false,
-        ),
+    match hw.set_fan_full_speed(true) {
+        Ok(true) => {
+            *current_mode.write() = Some(PowerMode::Custom);
+            *state_lock.write() = Some(CoolShutdownState {
+                deadline: Instant::now() + total,
+                total,
+            });
+            (
+                format!("Cool Shutdown pornit: Full Speed activ, oprire Windows în {mins:02}:00."),
+                false,
+            )
+        }
         Ok(false) => (
-            format!("Cool Shutdown pornit ({mins:02}:00), dar BIOS nu a confirmat Full Speed."),
+            "Cool Shutdown anulat: BIOS nu a confirmat activarea Full Speed (necesită AC și suport hardware).".to_string(),
             true,
         ),
         Err(e) => (
-            format!("Cool Shutdown pornit ({mins:02}:00); Full Speed indisponibil: {e}"),
+            format!("Cool Shutdown anulat: Full Speed indisponibil ({e})."),
             true,
         ),
     }

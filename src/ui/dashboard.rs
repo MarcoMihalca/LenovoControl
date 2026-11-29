@@ -87,6 +87,8 @@ pub fn render_dashboard(
 
     // 1. Directly Clickable Power Mode Strip (4 columns wide, 2x2 below 680px)
     let smart_fan_ok = hw.gamezone_caps.smart_fan_supported;
+    let custom_mode_ok = hw.capabilities.custom_mode_backend
+        != crate::hardware::compatibility::CustomModeBackend::Unsupported;
     let modes = [
         (PowerMode::Quiet, "Silențios & autonomie", false),
         (PowerMode::Balanced, "Echilibrat zilnic", false),
@@ -95,7 +97,7 @@ pub fn render_dashboard(
     ];
     let mut render_mode_tile = |col: &mut Ui, mode: PowerMode, desc: &str, needs_ac: bool| {
         let active = hw.gamezone_state.power_mode == Some(mode);
-        let block_reason = if !smart_fan_ok {
+        let block_reason = if !smart_fan_ok || (mode == PowerMode::Custom && !custom_mode_ok) {
             Some(TileBlockReason::Unsupported)
         } else if needs_ac && !on_ac {
             Some(TileBlockReason::NeedsAc)
@@ -1924,6 +1926,8 @@ fn render_fans_card(
         .chain(fan2_hist.iter())
         .copied()
         .fold(0.0_f32, f32::max) as u32;
+    let has_fan_sensors = hw.capabilities.sensors_backend
+        != crate::hardware::compatibility::SensorsBackend::None;
     let bios_table_max = hw.gamezone_caps.fan_max_speed.max(1000);
     let scale_max = bios_table_max.max(peak_rpm).max(hist_peak);
 
@@ -1931,7 +1935,9 @@ fn render_fans_card(
         draw_icon(ui, IconKind::Fan, 14.0, ACCENT_QUIET);
         ui.label(strong_text("Ventilatoare", 13.0, TEXT_PRIMARY));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if hw.gamezone_state.fan_cooling_boost {
+            if !has_fan_sensors {
+                status_badge(ui, "Senzori indisponibili", TEXT_MUTED);
+            } else if hw.gamezone_state.fan_cooling_boost {
                 status_badge(ui, "MAX BOOST", ACCENT_PERFORMANCE);
             } else if hw.gamezone_state.fan_full_speed {
                 status_badge(ui, "FULL SPEED", ACCENT_PERFORMANCE);
@@ -1949,17 +1955,27 @@ fn render_fans_card(
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.label(RichText::new("CPU").size(11.5).color(TEXT_MUTED));
+            let fan1_txt = if has_fan_sensors {
+                format!("{:4} RPM", latest.fan1_rpm)
+            } else {
+                "   — RPM".to_string()
+            };
             ui.label(mono_strong(
-                format!("{:4} RPM", latest.fan1_rpm),
+                fan1_txt,
                 17.0,
-                TEXT_PRIMARY,
+                if has_fan_sensors { TEXT_PRIMARY } else { TEXT_MUTED },
             ));
             ui.add_space(14.0);
             ui.label(RichText::new("GPU").size(11.5).color(TEXT_MUTED));
+            let fan2_txt = if has_fan_sensors {
+                format!("{:4} RPM", latest.fan2_rpm)
+            } else {
+                "   — RPM".to_string()
+            };
             ui.label(mono_strong(
-                format!("{:4} RPM", latest.fan2_rpm),
+                fan2_txt,
                 17.0,
-                TEXT_PRIMARY,
+                if has_fan_sensors { TEXT_PRIMARY } else { TEXT_MUTED },
             ));
         },
     );
@@ -2042,6 +2058,7 @@ fn render_battery_card(
         .fold(60.0_f32, f32::max)
         .ceil();
 
+    let bat_narrow = ui.available_width() < 320.0;
     ui.horizontal(|ui| {
         draw_icon(
             ui,
@@ -2056,9 +2073,17 @@ fn render_battery_card(
         ui.label(strong_text("Baterie & Alimentare", 13.0, TEXT_PRIMARY));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if bat.on_ac {
-                status_badge(ui, "Pe Încărcător (AC)", ACCENT_OK);
+                status_badge(
+                    ui,
+                    if bat_narrow { "AC" } else { "Pe Încărcător (AC)" },
+                    ACCENT_OK,
+                );
             } else {
-                status_badge(ui, "Pe Baterie (DC)", ACCENT_WARN);
+                status_badge(
+                    ui,
+                    if bat_narrow { "Baterie" } else { "Pe Baterie (DC)" },
+                    ACCENT_WARN,
+                );
             }
         });
     });

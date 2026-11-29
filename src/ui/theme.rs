@@ -626,6 +626,7 @@ pub fn multi_sparkline(
     }
 
     // Non-overlapping micro-legend strip above the canvas
+    let show_scale = !(ui.available_width() < 295.0 && series.len() > 1);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         let mono = FontId::new(10.5, FontFamily::Monospace);
@@ -657,15 +658,17 @@ pub fn multi_sparkline(
             );
             ui.label(job);
         }
-        if let Some(scale) = scale_label.filter(|s| !s.is_empty()) {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(scale)
-                        .monospace()
-                        .size(10.0)
-                        .color(TEXT_MUTED),
-                );
-            });
+        if show_scale {
+            if let Some(scale) = scale_label.filter(|s| !s.is_empty()) {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(scale)
+                            .monospace()
+                            .size(10.0)
+                            .color(TEXT_MUTED),
+                    );
+                });
+            }
         }
     });
 

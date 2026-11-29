@@ -817,10 +817,16 @@ impl LoqApp {
             }
         }
         for spec in &self.snap.power_limits {
-            self.draft_limits
-                .entry(spec.id)
-                .and_modify(|v| *v = spec.current_value)
-                .or_insert(spec.current_value);
+            if self.show_custom_editor {
+                self.draft_limits
+                    .entry(spec.id)
+                    .or_insert(spec.current_value);
+            } else {
+                self.draft_limits
+                    .entry(spec.id)
+                    .and_modify(|v| *v = spec.current_value)
+                    .or_insert(spec.current_value);
+            }
         }
     }
 
@@ -3043,6 +3049,14 @@ impl eframe::App for LoqApp {
                                     let c_hov = close_resp.hovered();
                                     if c_hov {
                                         p.rect_filled(close_rect, CornerRadius::same(5), BG_HOVER);
+                                    }
+                                    if close_resp.has_focus() {
+                                        p.rect_stroke(
+                                            close_rect.expand(1.0),
+                                            CornerRadius::same(6),
+                                            Stroke::new(1.5_f32, ACCENT_QUIET),
+                                            egui::StrokeKind::Outside,
+                                        );
                                     }
                                     paint_icon(
                                         p,

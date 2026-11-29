@@ -114,43 +114,49 @@ pub fn render_automation_tab(
                 },
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let startup_pm_lbl = config
-                    .ui
-                    .startup_power_mode
-                    .map(PowerMode::label)
-                    .unwrap_or("Dezactivat (păstrează BIOS)");
-                egui::ComboBox::from_id_salt("startup_power_mode_combo")
-                    .width(combo_w)
-                    .selected_text(startup_pm_lbl)
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_value(
-                                &mut config.ui.startup_power_mode,
-                                None,
-                                "Dezactivat (păstrează BIOS)",
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        for mode in [
-                            PowerMode::Quiet,
-                            PowerMode::Balanced,
-                            PowerMode::Performance,
-                            PowerMode::Custom,
-                        ] {
+                ui.add_enabled_ui(hw.gamezone_caps.smart_fan_supported, |ui| {
+                    let startup_pm_lbl = if !hw.gamezone_caps.smart_fan_supported {
+                        "Indisponibil"
+                    } else {
+                        config
+                            .ui
+                            .startup_power_mode
+                            .map(PowerMode::label)
+                            .unwrap_or("Dezactivat (păstrează BIOS)")
+                    };
+                    egui::ComboBox::from_id_salt("startup_power_mode_combo")
+                        .width(combo_w)
+                        .selected_text(startup_pm_lbl)
+                        .show_ui(ui, |ui| {
                             if ui
                                 .selectable_value(
                                     &mut config.ui.startup_power_mode,
-                                    Some(mode),
-                                    mode.label(),
+                                    None,
+                                    "Dezactivat (păstrează BIOS)",
                                 )
                                 .changed()
                             {
                                 changed = true;
                             }
-                        }
-                    });
+                            for mode in [
+                                PowerMode::Quiet,
+                                PowerMode::Balanced,
+                                PowerMode::Performance,
+                                PowerMode::Custom,
+                            ] {
+                                if ui
+                                    .selectable_value(
+                                        &mut config.ui.startup_power_mode,
+                                        Some(mode),
+                                        mode.label(),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
             });
         });
 
@@ -233,7 +239,7 @@ pub fn render_automation_tab(
             "Pe Baterie (DC)",
             global_enabled,
             &mut config.automation.on_battery,
-            &hw.display.supported_rates,
+            hw,
             false,
             actions,
         ) {
@@ -248,7 +254,7 @@ pub fn render_automation_tab(
             "Pe Încărcător (AC)",
             global_enabled,
             &mut config.automation.on_ac,
-            &hw.display.supported_rates,
+            hw,
             true,
             actions,
         ) {
@@ -264,7 +270,7 @@ pub fn render_automation_tab(
                 "Pe Baterie (DC)",
                 global_enabled,
                 &mut config.automation.on_battery,
-                &hw.display.supported_rates,
+                hw,
                 false,
                 actions,
             ) {
@@ -278,7 +284,7 @@ pub fn render_automation_tab(
                 "Pe Încărcător (AC)",
                 global_enabled,
                 &mut config.automation.on_ac,
-                &hw.display.supported_rates,
+                hw,
                 true,
                 actions,
             ) {
@@ -371,7 +377,6 @@ fn setting_toggle_row(
     enabled: bool,
     disabled_tip: Option<&str>,
 ) -> bool {
-    let mut clicked = false;
     let right_w = 40.0_f32;
     let label_w = (ui.available_width() - right_w - 16.0).max(160.0);
     let title_col = if enabled { TEXT_PRIMARY } else { TEXT_DISABLED };
@@ -388,8 +393,25 @@ fn setting_toggle_row(
             },
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if toggle_switch(ui, value, enabled).clicked() && enabled {
-                clicked = true;
+            // Paint the pill non-interactively so the entire row is one single keyboard focus stop
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(34.0, 18.0), egui::Sense::hover());
+            if ui.is_rect_visible(rect) {
+                let anim = ui.ctx().animate_bool(
+                    ui.id().with(("setting_pill_anim", title)),
+                    value,
+                );
+                let track = if !enabled {
+                    Color32::from_rgb(26, 32, 42)
+                } else if value {
+                    ACCENT_QUIET
+                } else {
+                    Color32::from_rgb(44, 54, 70)
+                };
+                let painter = ui.painter();
+                painter.rect_filled(rect, CornerRadius::same(9), track);
+                let cx = egui::lerp((rect.left() + 9.0)..=(rect.right() - 9.0), anim);
+                let knob = if enabled { TEXT_PRIMARY } else { TEXT_DISABLED };
+                painter.circle_filled(egui::Pos2::new(cx, rect.center().y), 6.5, knob);
             }
         });
     });
@@ -403,16 +425,24 @@ fn setting_toggle_row(
         },
     );
     if enabled {
+        if interact.has_focus() {
+            ui.painter().rect_stroke(
+                row_resp.response.rect.expand(2.0),
+                CornerRadius::same(6),
+                Stroke::new(1.5_f32, ACCENT_QUIET),
+                egui::StrokeKind::Outside,
+            );
+        }
         if interact.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if interact.clicked() {
-            clicked = true;
+        interact.clicked()
+    } else {
+        if let Some(tip) = disabled_tip {
+            interact.on_hover_text(tip);
         }
-    } else if let Some(tip) = disabled_tip {
-        interact.on_hover_text(tip);
+        false
     }
-    clicked
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -424,7 +454,7 @@ fn render_rule_card(
     title: &str,
     global_enabled: bool,
     rule: &mut PowerAutomationRule,
-    supported_rates: &[u32],
+    hw: &FullHardwareSnapshot,
     on_ac: bool,
     actions: &mut Vec<AutomationUiAction>,
 ) -> bool {
@@ -462,7 +492,7 @@ fn render_rule_card(
         ui.add_space(8.0);
 
         ui.add_enabled_ui(global_enabled, |ui| {
-            if edit_power_rule(ui, id_salt, rule, supported_rates, global_enabled) {
+            if edit_power_rule(ui, id_salt, rule, hw, global_enabled) {
                 changed = true;
             }
 
@@ -503,12 +533,17 @@ fn edit_power_rule(
     ui: &mut Ui,
     id_salt: &str,
     rule: &mut PowerAutomationRule,
-    supported_rates: &[u32],
+    hw: &FullHardwareSnapshot,
     global_enabled: bool,
 ) -> bool {
     let mut changed = false;
+    let supported_rates = &hw.display.supported_rates;
+    let smart_fan_ok = hw.gamezone_caps.smart_fan_supported;
+    let od_ok = hw.gamezone_caps.overdrive_supported;
+    let kb_ok = hw.keyboard_backlight.supported;
+    let fs_ok = hw.capabilities.has_other_method || hw.gamezone_caps.fan_cooling_supported;
     let card_w = ui.available_width();
-    let combo_w = (card_w - 122.0).clamp(116.0, 185.0);
+    let combo_w = (card_w - 126.0).clamp(110.0, 185.0);
 
     ui.horizontal(|ui| {
         ui.label(RichText::new("Regulă activă").size(12.5).color(TEXT_PRIMARY));
@@ -530,34 +565,39 @@ fn edit_power_rule(
         ui.horizontal(|ui| {
             ui.label(RichText::new("Power Mode").size(12.0).color(TEXT_MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let current_label = rule
-                    .power_mode
-                    .map(PowerMode::label)
-                    .unwrap_or("Neschimbat");
-                egui::ComboBox::from_id_salt((id_salt, "pm"))
-                    .width(combo_w)
-                    .selected_text(current_label)
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_value(&mut rule.power_mode, None, "Neschimbat")
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        for mode in [
-                            PowerMode::Quiet,
-                            PowerMode::Balanced,
-                            PowerMode::Performance,
-                            PowerMode::Custom,
-                        ] {
+                ui.add_enabled_ui(smart_fan_ok, |ui| {
+                    let current_label = if !smart_fan_ok {
+                        "Indisponibil"
+                    } else {
+                        rule.power_mode
+                            .map(PowerMode::label)
+                            .unwrap_or("Neschimbat")
+                    };
+                    egui::ComboBox::from_id_salt((id_salt, "pm"))
+                        .width(combo_w)
+                        .selected_text(current_label)
+                        .show_ui(ui, |ui| {
                             if ui
-                                .selectable_value(&mut rule.power_mode, Some(mode), mode.label())
+                                .selectable_value(&mut rule.power_mode, None, "Neschimbat")
                                 .changed()
                             {
                                 changed = true;
                             }
-                        }
-                    });
+                            for mode in [
+                                PowerMode::Quiet,
+                                PowerMode::Balanced,
+                                PowerMode::Performance,
+                                PowerMode::Custom,
+                            ] {
+                                if ui
+                                    .selectable_value(&mut rule.power_mode, Some(mode), mode.label())
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
             });
         });
 
@@ -615,25 +655,31 @@ fn edit_power_rule(
                     "Reduce timpul de răspuns al ecranului LCD (mai puțin ghosting în jocuri).",
                 );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let od_label = match rule.overdrive {
-                    None => "Neschimbat",
-                    Some(true) => "Pornit",
-                    Some(false) => "Oprit",
-                };
-                egui::ComboBox::from_id_salt((id_salt, "od"))
-                    .width(combo_w)
-                    .selected_text(od_label)
-                    .show_ui(ui, |ui| {
-                        for (val, lbl) in [
-                            (None, "Neschimbat"),
-                            (Some(true), "Pornit"),
-                            (Some(false), "Oprit"),
-                        ] {
-                            if ui.selectable_value(&mut rule.overdrive, val, lbl).changed() {
-                                changed = true;
-                            }
+                ui.add_enabled_ui(od_ok, |ui| {
+                    let od_label = if !od_ok {
+                        "Indisponibil"
+                    } else {
+                        match rule.overdrive {
+                            None => "Neschimbat",
+                            Some(true) => "Pornit",
+                            Some(false) => "Oprit",
                         }
-                    });
+                    };
+                    egui::ComboBox::from_id_salt((id_salt, "od"))
+                        .width(combo_w)
+                        .selected_text(od_label)
+                        .show_ui(ui, |ui| {
+                            for (val, lbl) in [
+                                (None, "Neschimbat"),
+                                (Some(true), "Pornit"),
+                                (Some(false), "Oprit"),
+                            ] {
+                                if ui.selectable_value(&mut rule.overdrive, val, lbl).changed() {
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
             });
         });
 
@@ -645,33 +691,40 @@ fn edit_power_rule(
                     .color(TEXT_MUTED),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let kb_label = match rule.keyboard_brightness {
-                    None => "Neschimbat",
-                    Some(level) => WhiteKeyboardBacklight::from_level_index(level).label(),
-                };
-                egui::ComboBox::from_id_salt((id_salt, "kb"))
-                    .width(combo_w)
-                    .selected_text(kb_label)
-                    .show_ui(ui, |ui| {
-                        for (val, lbl) in [
-                            (None, "Neschimbat"),
-                            (Some(0), WhiteKeyboardBacklight::Off.label()),
-                            (Some(1), WhiteKeyboardBacklight::Low.label()),
-                            (Some(2), WhiteKeyboardBacklight::High.label()),
-                        ] {
-                            if ui
-                                .selectable_value(&mut rule.keyboard_brightness, val, lbl)
-                                .changed()
-                            {
-                                changed = true;
-                            }
+                ui.add_enabled_ui(kb_ok, |ui| {
+                    let kb_label = if !kb_ok {
+                        "Indisponibil"
+                    } else {
+                        match rule.keyboard_brightness {
+                            None => "Neschimbat",
+                            Some(level) => WhiteKeyboardBacklight::from_level_index(level).label(),
                         }
-                    });
+                    };
+                    egui::ComboBox::from_id_salt((id_salt, "kb"))
+                        .width(combo_w)
+                        .selected_text(kb_label)
+                        .show_ui(ui, |ui| {
+                            for (val, lbl) in [
+                                (None, "Neschimbat"),
+                                (Some(0), WhiteKeyboardBacklight::Off.label()),
+                                (Some(1), WhiteKeyboardBacklight::Low.label()),
+                                (Some(2), WhiteKeyboardBacklight::High.label()),
+                            ] {
+                                if ui
+                                    .selectable_value(&mut rule.keyboard_brightness, val, lbl)
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
             });
         });
 
         ui.add_space(2.0);
         let toggle_label_w = (card_w - 40.0 - 12.0).max(120.0);
+        let fs_fields_enabled = fields_enabled && fs_ok;
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(
                 Vec2::new(toggle_label_w, 0.0),
@@ -681,13 +734,13 @@ fn edit_power_rule(
                     ui.label(
                         RichText::new("Oprește Full Speed automat")
                             .size(12.0)
-                            .color(TEXT_MUTED),
+                            .color(if fs_ok { TEXT_MUTED } else { TEXT_DISABLED }),
                     );
                 },
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if toggle_switch(ui, rule.disable_full_speed, fields_enabled).clicked()
-                    && fields_enabled
+                if toggle_switch(ui, rule.disable_full_speed, fs_fields_enabled).clicked()
+                    && fs_fields_enabled
                 {
                     rule.disable_full_speed = !rule.disable_full_speed;
                     changed = true;
