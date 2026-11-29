@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Compatibility & Documentation
+    url: https://github.com/MarcoMihalca/LenovoControl#readme
+    about: Check the README for supported models, SmartScreen notes, and troubleshooting before opening an issue.
