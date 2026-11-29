@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-lint:
+    name: Test & Clippy (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify UI static invariants (no Unicode emojis or hardcoded model names)
+        shell: pwsh
+        run: |
+          $emojis = Get-ChildItem src/ui/*.rs, src/tray.rs |
+            Select-String -Pattern '[\u2600-\u27BF]|[\uD83C-\uDBFF][\uDC00-\uDFFF]'
+          if ($emojis) {
+            Write-Error "Unicode emojis found in UI/tray source:`n$($emojis -join "`n")"
+            exit 1
+          }
+
+          $hardcoded = Get-ChildItem src/ui/*.rs, src/tray.rs, src/main.rs |
+            Select-String -Pattern '15APH8|7640HS|760M|4060'
+          if ($hardcoded) {
+            Write-Error "Hardcoded laptop model/GPU strings found in UI/tray/main:`n$($hardcoded -join "`n")"
+            exit 1
+          }
+
+          Write-Host "UI static checks passed."
+
+      - name: Run unit tests
+        run: cargo test --lib --locked
+
+      - name: Run Clippy (warnings as errors)
+        run: cargo clippy --all-targets --locked -- -D warnings
