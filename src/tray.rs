@@ -37,7 +37,7 @@ use crate::hardware::telemetry::{TelemetrySnapshot, TelemetryStore};
 use crate::hardware::{trigger_windows_shutdown, HardwareController};
 use crate::ui::dashboard::preferred_low_refresh_rate;
 
-pub const MAIN_WINDOW_TITLE: &str = "LOQControl — Lenovo LOQ 15APH8";
+pub const MAIN_WINDOW_TITLE: &str = "LOQControl";
 pub const COOL_SHUTDOWN_PRESET_MINS: [u64; 6] = [1, 2, 3, 5, 10, 15];
 
 /// Full Windows 2000–11 `NOTIFYICONDATAW.szTip` capacity (127 UTF-16 code units + trailing NUL).

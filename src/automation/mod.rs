@@ -116,12 +116,12 @@ mod tests {
         let (label_dc, rule_dc) = select_rule(&cfg, false).expect("dc rule");
         assert_eq!(label_dc, "Pe Baterie (DC)");
         assert_eq!(rule_dc.power_mode, Some(PowerMode::Quiet));
-        assert_eq!(rule_dc.refresh_rate_hz, Some(60));
+        assert_eq!(rule_dc.refresh_rate_hz, None);
 
         let (label_ac, rule_ac) = select_rule(&cfg, true).expect("ac rule");
         assert_eq!(label_ac, "Pe Încărcător (AC)");
         assert_eq!(rule_ac.power_mode, Some(PowerMode::Balanced));
-        assert_eq!(rule_ac.refresh_rate_hz, Some(144));
+        assert_eq!(rule_ac.refresh_rate_hz, None);
 
         cfg.enabled = false;
         assert!(select_rule(&cfg, true).is_none());

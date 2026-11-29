@@ -47,13 +47,76 @@ pub struct SystemSpecs {
     pub network_adapters: Vec<String>,
 }
 
+impl SystemSpecs {
+    /// Returns a privacy-safe masked version of the device serial number for UI display
+    /// (e.g. `"PF4XYZ99"` -> `"PF••••••"`).
+    pub fn masked_serial(&self) -> String {
+        let trimmed = self.serial_number.trim();
+        if trimmed.is_empty() {
+            return "—".to_string();
+        }
+        let chars: Vec<char> = trimmed.chars().collect();
+        if chars.len() <= 2 {
+            return "•".repeat(chars.len());
+        }
+        let mut out: String = chars[..2].iter().collect();
+        out.push_str(&"•".repeat(chars.len() - 2));
+        out
+    }
+
+    /// Formats a clean clipboard-ready summary that intentionally omits the device serial number.
+    pub fn format_redacted_summary(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "Model: {} {} ({})\n",
+            self.vendor, self.model_name, self.product_code
+        ));
+        if !self.bios_version.is_empty() {
+            out.push_str(&format!(
+                "BIOS: {} ({})\n",
+                self.bios_version, self.bios_date
+            ));
+        }
+        if !self.os_caption.is_empty() {
+            out.push_str(&format!(
+                "OS: {} (Build {})\n",
+                self.os_caption, self.os_build
+            ));
+        }
+        if !self.cpu_name.is_empty() {
+            out.push_str(&format!(
+                "CPU: {} ({}C/{}T, {} MHz)\n",
+                self.cpu_name, self.cpu_cores, self.cpu_threads, self.cpu_max_mhz
+            ));
+        }
+        for gpu in &self.gpus {
+            out.push_str(&format!(
+                "GPU: {} (Driver {})\n",
+                gpu.name, gpu.driver_version
+            ));
+        }
+        out.push_str(&format!(
+            "RAM: {:.1} GB ({} module)\n",
+            self.ram_total_gb,
+            self.ram_modules.len()
+        ));
+        for disk in &self.disks {
+            out.push_str(&format!(
+                "Disk: {} ({:.0} GB, {})\n",
+                disk.model, disk.size_gb, disk.interface
+            ));
+        }
+        out
+    }
+}
+
 /// Queries full device hardware specifications via COM WMI (`ROOT\CIMV2`).
 /// Must be called on the MTA WMI worker thread (never the main STA GUI thread).
 pub fn read_system_specs() -> SystemSpecs {
     let mut specs = SystemSpecs {
         loaded: true,
         vendor: "LENOVO".into(),
-        model_name: "LOQ 15APH8".into(),
+        model_name: "Lenovo Laptop".into(),
         ..Default::default()
     };
 
@@ -91,7 +154,7 @@ pub fn read_system_specs() -> SystemSpecs {
                     .trim()
                     .to_string();
                 let raw_date = r.get_string("ReleaseDate").unwrap_or_default();
-                if raw_date.len() >= 8 {
+                if raw_date.len() >= 8 && raw_date.is_ascii() {
                     specs.bios_date = format!(
                         "{}-{}-{}",
                         &raw_date[0..4],
@@ -234,4 +297,35 @@ pub fn read_system_specs() -> SystemSpecs {
         .collect();
 
     specs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacted_summary_omits_serial_and_masks_display() {
+        let specs = SystemSpecs {
+            loaded: true,
+            vendor: "LENOVO".into(),
+            model_name: "Legion Slim 5 16APH8".into(),
+            product_code: "82Y9".into(),
+            serial_number: "PF4XYZ99".into(),
+            bios_version: "M3CN42WW".into(),
+            bios_date: "2024-06-15".into(),
+            cpu_name: "AMD Ryzen 7 7840HS".into(),
+            cpu_cores: 8,
+            cpu_threads: 16,
+            cpu_max_mhz: 3801,
+            ram_total_gb: 32.0,
+            ..Default::default()
+        };
+
+        assert_eq!(specs.masked_serial(), "PF••••••");
+        let summary = specs.format_redacted_summary();
+        assert!(summary.contains("Legion Slim 5 16APH8"));
+        assert!(summary.contains("M3CN42WW"));
+        assert!(!summary.contains("PF4XYZ99"), "serial leaked in summary: {summary}");
+        assert!(!summary.contains("Serial"), "serial header leaked in summary: {summary}");
+    }
 }

@@ -857,7 +857,8 @@ pub fn build_probe_report() -> String {
 pub fn trigger_windows_shutdown() {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new("shutdown.exe")
+    let shutdown_exe = crate::automation::autostart::system32_exe("shutdown.exe");
+    let _ = std::process::Command::new(shutdown_exe)
         .args(["/s", "/t", "0", "/c", "LOQControl Cool Shutdown"])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();

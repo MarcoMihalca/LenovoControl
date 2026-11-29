@@ -281,9 +281,9 @@ fn default_on_battery() -> PowerAutomationRule {
     PowerAutomationRule {
         enabled: true,
         power_mode: Some(PowerMode::Quiet),
-        refresh_rate_hz: Some(60),
-        overdrive: Some(false),
-        keyboard_brightness: Some(0),
+        refresh_rate_hz: None,
+        overdrive: None,
+        keyboard_brightness: None,
         disable_full_speed: true,
     }
 }
@@ -292,8 +292,8 @@ fn default_on_ac() -> PowerAutomationRule {
     PowerAutomationRule {
         enabled: true,
         power_mode: Some(PowerMode::Balanced),
-        refresh_rate_hz: Some(144),
-        overdrive: Some(true),
+        refresh_rate_hz: None,
+        overdrive: None,
         keyboard_brightness: None,
         disable_full_speed: false,
     }
@@ -355,11 +355,48 @@ impl Default for AppConfig {
     }
 }
 
+/// Rejects symlinks, junctions, and NTFS reparse points before elevated file writes.
+pub fn reject_reparse_point(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        for candidate in [Some(path), path.parent()].into_iter().flatten() {
+            match fs::symlink_metadata(candidate) {
+                Ok(meta) => {
+                    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "Refusing elevated write through reparse point: {}",
+                                candidate.display()
+                            ),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 impl AppConfig {
     pub fn config_path() -> Result<PathBuf, ConfigError> {
-        let dirs = ProjectDirs::from("io", "marco", "LOQControl")
+        let dirs = ProjectDirs::from("io", "loqcontrol", "LOQControl")
             .ok_or(ConfigError::NoConfigDir)?;
         Ok(dirs.config_dir().join("config.toml"))
+    }
+
+    fn legacy_config_path() -> Option<PathBuf> {
+        ProjectDirs::from("io", "marco", "LOQControl")
+            .map(|dirs| dirs.config_dir().join("config.toml"))
     }
 
     pub fn load_or_default() -> Self {
@@ -377,8 +414,24 @@ impl AppConfig {
 
     pub fn load() -> Result<Self, ConfigError> {
         let path = Self::config_path()?;
-        let content = fs::read_to_string(path)?;
-        Ok(toml::from_str(&content)?)
+        match fs::read_to_string(&path) {
+            Ok(content) => Ok(toml::from_str(&content)?),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(legacy) = Self::legacy_config_path() {
+                    if legacy.exists() {
+                        let content = fs::read_to_string(&legacy)?;
+                        let parsed: Self = toml::from_str(&content)?;
+                        tracing::info!(
+                            "Loaded legacy configuration from {} (will migrate on next save)",
+                            legacy.display()
+                        );
+                        return Ok(parsed);
+                    }
+                }
+                Err(ConfigError::Io(err))
+            }
+            Err(err) => Err(ConfigError::Io(err)),
+        }
     }
 
     /// Inserts or updates a named Custom Mode preset (case-insensitive match) and marks it active.
@@ -423,8 +476,28 @@ impl AppConfig {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        reject_reparse_point(&path)?;
         let serialized = toml::to_string_pretty(self)?;
-        fs::write(&path, serialized)?;
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = path.with_file_name(format!("config.{pid}.{nanos}.tmp"));
+        reject_reparse_point(&tmp_path)?;
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            f.write_all(serialized.as_bytes())?;
+            f.sync_all()?;
+        }
+        if let Err(err) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ConfigError::Io(err));
+        }
         Ok(path)
     }
 }
@@ -441,13 +514,25 @@ mod tests {
         assert_eq!(cfg, parsed);
         assert!(parsed.automation.run_on_startup);
         assert_eq!(parsed.automation.on_battery.power_mode, Some(PowerMode::Quiet));
-        assert_eq!(parsed.automation.on_ac.refresh_rate_hz, Some(144));
+        assert_eq!(parsed.automation.on_ac.refresh_rate_hz, None);
+        assert_eq!(parsed.automation.on_battery.refresh_rate_hz, None);
         assert_eq!(parsed.custom_presets.len(), 3);
 
         // Legacy config.toml without `run_on_startup` must default to `true`
         let legacy_auto = "[automation]\nenabled = true\n";
         let legacy_parsed: AppConfig = toml::from_str(legacy_auto).expect("parse legacy");
         assert!(legacy_parsed.automation.run_on_startup);
+    }
+
+    #[test]
+    fn config_path_uses_loqcontrol_org() {
+        let path = AppConfig::config_path().expect("config path");
+        let text = path.to_string_lossy().to_ascii_lowercase();
+        assert!(text.contains("loqcontrol"), "path={text}");
+        assert!(
+            !text.contains("\\loqcontrol\\") || !text.contains("\\marco\\loqcontrol\\"),
+            "config org must not embed author username: {text}"
+        );
     }
 
     #[test]
