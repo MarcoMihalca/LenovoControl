@@ -6,17 +6,17 @@ use egui::{
 };
 
 use crate::config::AppConfig;
-use crate::hardware::fan::FanCurve;
+use crate::hardware::fan::{FanCurve, FanTableEncoding};
 use crate::hardware::gamezone::PowerMode;
 use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::FullHardwareSnapshot;
 use crate::tray::COOL_SHUTDOWN_PRESET_MINS;
 use crate::ui::icons::{draw_icon, paint_icon, IconKind};
 use crate::ui::theme::{
-    card_frame, icon_button, mode_color, page_header, segmented_button, status_badge, strong_text,
-    toggle_switch, well_frame, ACCENT_CUSTOM, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET,
-    ACCENT_WARN, BG_CARD, BG_HOVER, BG_WELL, BORDER_STRONG, BORDER_SUBTLE, TEXT_DISABLED,
-    TEXT_MUTED, TEXT_PRIMARY,
+    card_frame, close_icon_button, icon_button, mode_color, mono_strong, optical_galley_y,
+    page_header, segmented_button, status_badge, strong_text, toggle_switch, well_frame,
+    ACCENT_CUSTOM, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN, BG_CARD, BG_HOVER,
+    BG_WELL, BORDER_STRONG, BORDER_SUBTLE, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -36,12 +36,7 @@ pub fn cool_shutdown_context_menu(
     ui.set_min_width(210.0);
     ui.horizontal(|ui| {
         draw_icon(ui, IconKind::Snowflake, 13.0, ACCENT_QUIET);
-        ui.label(
-            RichText::new("Interval Cool Shutdown")
-                .size(12.0)
-                .strong()
-                .color(TEXT_PRIMARY),
-        );
+        ui.label(strong_text("Interval Cool Shutdown", 12.0, TEXT_PRIMARY));
     });
     ui.separator();
 
@@ -138,6 +133,14 @@ fn context_menu_row(
         if response.hovered() {
             p.rect_filled(rect, CornerRadius::same(5), BG_HOVER);
         }
+        if response.has_focus() {
+            p.rect_stroke(
+                rect.expand(1.0),
+                CornerRadius::same(6),
+                Stroke::new(1.5_f32, ACCENT_QUIET),
+                egui::StrokeKind::Inside,
+            );
+        }
         let icon_slot_x = rect.left() + 14.0;
         if let Some((icon, icon_col)) = leading_icon {
             let icon_rect =
@@ -149,13 +152,8 @@ fn context_menu_row(
             FontId::new(12.0, FontFamily::Proportional),
             text_color,
         );
-        let text_cy = if galley.mesh_bounds.is_finite() {
-            galley.mesh_bounds.center().y
-        } else {
-            galley.size().y * 0.5
-        };
         p.galley(
-            Pos2::new(rect.left() + 28.0, (rect.center().y - text_cy).round()),
+            Pos2::new(rect.left() + 28.0, optical_galley_y(&galley, rect.center().y)),
             galley,
             text_color,
         );
@@ -265,18 +263,17 @@ pub fn render_fans_tab(
             } else {
                 "Full Speed"
             };
-            ui.label(
-                RichText::new(label)
-                    .size(12.5)
-                    .strong()
-                    .color(if fs {
-                        ACCENT_PERFORMANCE
-                    } else if enabled {
-                        TEXT_PRIMARY
-                    } else {
-                        TEXT_DISABLED
-                    }),
-            );
+            ui.label(strong_text(
+                label,
+                12.5,
+                if fs {
+                    ACCENT_PERFORMANCE
+                } else if enabled {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_DISABLED
+                },
+            ));
             if toggle_switch(ui, fs, enabled).clicked() && enabled {
                 actions.push(FanUiAction::SetFullSpeed(!fs));
             }
@@ -297,7 +294,7 @@ pub fn render_fans_tab(
                         }),
                 );
                 let sw = toggle_switch(ui, boost, b_enabled).on_hover_text(
-                    "LENOVO_GAMEZONE_DATA::SetFanCooling — mod hardware de răcire maximă / degajare praf (independent de 0x04020000)",
+                    "Mod hardware de răcire maximă / degajare praf oferit direct de BIOS",
                 );
                 if sw.clicked() && b_enabled {
                     actions.push(FanUiAction::SetFanCoolingBoost(!boost));
@@ -369,6 +366,8 @@ pub fn render_fans_tab(
     ui.add_space(10.0);
 
     // 2. Curve Viewer (BIOS per-mode) & Custom Mode Draggable Editor
+    let fan_tables_supported =
+        !hw.fan_tables.is_empty() && hw.fan_encoding != FanTableEncoding::Unsupported;
     let active_mode = hw.gamezone_state.power_mode;
     let is_custom_view = *viewed_mode == PowerMode::Custom;
     let curve_accent = mode_color(*viewed_mode);
@@ -384,6 +383,44 @@ pub fn render_fans_tab(
     };
 
     card_frame().show(ui, |ui| {
+        if !fan_tables_supported {
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(
+                    ACCENT_WARN.r(),
+                    ACCENT_WARN.g(),
+                    ACCENT_WARN.b(),
+                    18,
+                ))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(
+                        ACCENT_WARN.r(),
+                        ACCENT_WARN.g(),
+                        ACCENT_WARN.b(),
+                        110,
+                    ),
+                ))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_icon(ui, IconKind::Warning, 15.0, ACCENT_WARN);
+                        ui.label(strong_text(
+                            "Curbele personalizate de ventilatoare nu sunt disponibile pe acest model",
+                            12.5,
+                            ACCENT_WARN,
+                        ));
+                    });
+                    ui.add_space(4.0);
+                    let reason = if !hw.is_elevated {
+                        "Pornește aplicația cu drepturi de Administrator (UAC), apoi apasă Reîmprospătează."
+                    } else {
+                        "BIOS-ul acestui dispozitiv nu expune tabelele de ventilatoare Lenovo — citirea turației rămâne disponibilă mai sus, dar scrierea curbei este dezactivată pentru siguranță."
+                    };
+                    ui.label(RichText::new(reason).size(11.5).color(TEXT_MUTED));
+                });
+            return;
+        }
         // Non-wrapping flex split for Curve Title + Mode Selector
         let stack_mode_selector = ui.available_width() < 540.0;
         let render_mode_selector = |ui: &mut Ui, viewed_mode: &mut PowerMode| {
@@ -447,9 +484,13 @@ pub fn render_fans_tab(
         ui.add_space(4.0);
         if is_custom_view {
             ui.label(
-                RichText::new(
-                    "Trage orice punct vertical sau editează direct valorile RPM din tabel (trepte BIOS 1..10, 0–5200 RPM). Protecție termică automată la 97–100°C.",
-                )
+                RichText::new(format!(
+                    "Trage orice punct vertical sau editează direct valorile RPM din tabel (trepte BIOS 1..10, {}–{} RPM). Protecție termică automată la {}–{}°C.",
+                    custom_curve.min_rpm,
+                    custom_curve.max_rpm.max(1000),
+                    custom_curve.cpu_temps[8],
+                    custom_curve.cpu_temps[9],
+                ))
                 .size(11.5)
                 .color(TEXT_MUTED),
             );
@@ -506,7 +547,7 @@ pub fn render_fans_tab(
             .striped(true)
             .spacing([col_gap, 5.0])
             .show(ui, |ui| {
-                ui.label(RichText::new("Treaptă").size(11.5).strong().color(TEXT_MUTED));
+                ui.label(strong_text("Treaptă", 11.5, TEXT_MUTED));
                 for i in 0..10 {
                     ui.label(
                         RichText::new(format!("#{:<2}", i + 1))
@@ -535,25 +576,14 @@ pub fn render_fans_tab(
                 }
                 ui.end_row();
 
-                ui.label(
-                    RichText::new("Țintă RPM")
-                        .size(11.5)
-                        .strong()
-                        .color(curve_accent),
-                );
+                ui.label(strong_text("Țintă RPM", 11.5, curve_accent));
                 if let Some(rpms) = ro_rpms {
                     for rpm in rpms {
-                        ui.label(
-                            RichText::new(format!("{rpm:4}"))
-                                .monospace()
-                                .strong()
-                                .size(11.5)
-                                .color(TEXT_PRIMARY),
-                        );
+                        ui.label(mono_strong(format!("{rpm:4}"), 11.5, TEXT_PRIMARY));
                     }
                 } else {
                     let min_rpm = custom_curve.min_rpm;
-                    let max_rpm = custom_curve.max_rpm.max(5200);
+                    let max_rpm = custom_curve.max_rpm.max(1000);
                     for i in 0..10 {
                         let raw_id = ui.id().with(("fan_rpm_drag", i));
                         let mut raw: u16 = ui
@@ -604,7 +634,7 @@ pub fn render_fans_tab(
         let rpm_step2 = ro_rpms.map_or(custom_curve.rpm_points[1], |r| r[1]);
         ui.label(
             RichText::new(format!(
-                "Valori citite direct din tabela BIOS LENOVO_FAN_TABLE_DATA. EC-ul folosește cel mai cald dintre cei 3 senzori (CPU, GPU, IC/VRM) — ex. când IC/VRM depășește {}°C, ventilatoarele urcă în treapta #2 ({} RPM).",
+                "Valori citite direct din tabela BIOS. EC-ul folosește cel mai cald dintre cei 3 senzori (CPU, GPU, IC/VRM) — ex. când IC/VRM depășește {}°C, ventilatoarele urcă în treapta #2 ({} RPM).",
                 ic_temps[0], rpm_step2
             ))
             .size(11.0)
@@ -631,7 +661,7 @@ pub fn render_fans_tab(
                 {
                     let src_mode = *viewed_mode;
                     custom_curve.rpm_points = ro_curve.rpm_points;
-                    custom_curve.sanitize_after_drag(9);
+                    custom_curve.sanitize_all();
                     actions.push(FanUiAction::LoadBiosModePreset(src_mode));
                     *viewed_mode = PowerMode::Custom;
                 }
@@ -789,13 +819,13 @@ fn render_custom_mode_footer(
                                 "Doar curbă".to_string()
                             };
                             ui.vertical(|ui| {
+                                ui.set_max_width(145.0);
                                 ui.spacing_mut().item_spacing.y = 0.0;
-                                ui.label(
-                                    RichText::new(&preset.name)
-                                        .size(12.0)
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
-                                );
+                                ui.add(
+                                    egui::Label::new(strong_text(&preset.name, 12.0, TEXT_PRIMARY))
+                                        .truncate(),
+                                )
+                                .on_hover_text(&preset.name);
                                 ui.label(
                                     RichText::new(summary)
                                         .monospace()
@@ -852,7 +882,7 @@ fn render_custom_mode_footer(
                                         name: preset.name.clone(),
                                     });
                                 }
-                            } else if fan_close_icon_button(
+                            } else if close_icon_button(
                                 ui,
                                 &format!(
                                     "Șterge profilul '{}' (click x2 pentru confirmare)",
@@ -945,33 +975,6 @@ fn render_custom_mode_footer(
     }
 }
 
-fn fan_close_icon_button(ui: &mut Ui, tooltip: &str) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
-        let p = ui.painter();
-        if hovered {
-            p.rect_filled(rect, CornerRadius::same(4), BG_HOVER);
-            p.rect_stroke(
-                rect,
-                CornerRadius::same(4),
-                Stroke::new(1.0_f32, BORDER_STRONG),
-                egui::StrokeKind::Inside,
-            );
-        }
-        let icon_col = if hovered {
-            ACCENT_PERFORMANCE
-        } else {
-            TEXT_MUTED
-        };
-        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(11.0));
-        paint_icon(p, icon_rect, IconKind::Close, icon_col);
-    }
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tooltip)
-}
-
 /// Renders an optically centered telemetry pill using `galley.mesh_bounds` so dot, proportional
 /// Segoe UI label, and monospace Consolas reading share the exact same visual vertical center.
 fn metric_chip(ui: &mut Ui, label: &str, value: &str, dot_color: Color32) {
@@ -1006,21 +1009,15 @@ fn metric_chip(ui: &mut Ui, label: &str, value: &str, dot_color: Color32) {
         x += dot_d + gap1;
 
         let lbl_w = label_galley.size().x;
-        let lbl_cy = if label_galley.mesh_bounds.is_finite() {
-            label_galley.mesh_bounds.center().y
-        } else {
-            label_galley.size().y * 0.5
-        };
-        p.galley(Pos2::new(x, (cy - lbl_cy).round()), label_galley, TEXT_MUTED);
+        p.galley(
+            Pos2::new(x, optical_galley_y(&label_galley, cy)),
+            label_galley,
+            TEXT_MUTED,
+        );
         x += lbl_w + gap2;
 
-        let val_cy = if value_galley.mesh_bounds.is_finite() {
-            value_galley.mesh_bounds.center().y
-        } else {
-            value_galley.size().y * 0.5
-        };
         p.galley(
-            Pos2::new(x, (cy - val_cy).round()),
+            Pos2::new(x, optical_galley_y(&value_galley, cy)),
             value_galley,
             TEXT_PRIMARY,
         );
@@ -1084,7 +1081,7 @@ fn draw_fan_curve_plot(
         Pos2::new(rect.right() - right_pad, rect.bottom() - bottom_pad),
     );
 
-    let max_rpm = curve.max_rpm.max(5200) as f32;
+    let max_rpm = curve.max_rpm.max(1000) as f32;
 
     // Y-axis unit label ("RPM")
     painter.text(
@@ -1137,8 +1134,8 @@ fn draw_fan_curve_plot(
 
     // Translucent thermal safety floor zones under points #9 (65%) and #10 (80%) when editable
     if editable {
-        let floor8_rpm = curve.snap_rpm((curve.max_rpm as f32 * 0.65) as u16) as f32;
-        let floor9_rpm = curve.snap_rpm((curve.max_rpm as f32 * 0.80) as u16) as f32;
+        let floor8_rpm = curve.snap_rpm_ceil(((curve.max_rpm as u32 * 65) / 100) as u16) as f32;
+        let floor9_rpm = curve.snap_rpm_ceil(((curve.max_rpm as u32 * 80) / 100) as u16) as f32;
         let y_floor8 = plot.bottom() - (floor8_rpm / max_rpm).clamp(0.0, 1.0) * plot.height();
         let y_floor9 = plot.bottom() - (floor9_rpm / max_rpm).clamp(0.0, 1.0) * plot.height();
         let half_step = (pts[9].x - pts[8].x) * 0.5;
@@ -1261,7 +1258,7 @@ fn draw_fan_curve_plot(
             }
         }
 
-        if response.drag_stopped() {
+        if response.drag_stopped() || !response.dragged() {
             ui.data_mut(|d| d.remove::<Option<usize>>(drag_id));
         }
     }

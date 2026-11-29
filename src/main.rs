@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -201,7 +201,7 @@ fn main() -> eframe::Result<()> {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let window_visible = Arc::new(AtomicBool::new(!start_min));
     let dgpu_force_refresh = Arc::new(AtomicBool::new(false));
-    let dgpu_nvml_paused = Arc::new(AtomicBool::new(false));
+    let dgpu_nvml_paused = Arc::new(AtomicUsize::new(0));
 
     let _tel_handle = spawn_telemetry_thread(
         Arc::clone(&telemetry),

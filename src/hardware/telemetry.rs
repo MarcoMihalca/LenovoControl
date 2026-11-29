@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1043,7 +1043,7 @@ pub fn spawn_telemetry_thread(
     interval_ms: Arc<AtomicU64>,
     window_visible: Arc<AtomicBool>,
     dgpu_force_refresh: Arc<AtomicBool>,
-    dgpu_nvml_paused: Arc<AtomicBool>,
+    dgpu_nvml_paused: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
@@ -1184,7 +1184,7 @@ pub fn spawn_telemetry_thread(
                 };
 
                 // 3. Sleep-safe dGPU NVML sampling with automatic handle release & 6s Optimus sleep grace.
-                let nvml_paused = dgpu_nvml_paused.load(Ordering::Acquire);
+                let nvml_paused = dgpu_nvml_paused.load(Ordering::Acquire) > 0;
                 let is_visible = window_visible.load(Ordering::Relaxed);
                 let in_cooldown = nvml_inactive_cooldown_until
                     .is_some_and(|until| Instant::now() < until);

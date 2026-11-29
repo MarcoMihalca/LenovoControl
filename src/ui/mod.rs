@@ -7,7 +7,7 @@ pub mod icons;
 pub mod theme;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,7 @@ use egui::{
 use parking_lot::RwLock;
 use windows::Win32::Foundation::COLORREF;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-use windows::Win32::Graphics::Gdi::CreateSolidBrush;
+use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, HBRUSH};
 use windows::Win32::UI::WindowsAndMessaging::{
     SetClassLongPtrW, ShowWindow, GCLP_HBRBACKGROUND, SW_HIDE,
 };
@@ -27,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::automation::ai_engine::{self, AiEngineHandle};
 use crate::automation::autostart::{self, AutostartMode};
 use crate::config::{AppConfig, CustomPreset};
+use crate::hardware::compatibility::SupportTier;
 use crate::hardware::events::{spawn_event_watchers, HardwareEvent};
 use crate::hardware::fan::FanCurve;
 use crate::hardware::gamezone::{GpuWorkingMode, PowerMode};
@@ -48,10 +49,36 @@ use crate::ui::fans::{
 use crate::ui::hardware_tab::{render_hardware_tab, HardwareUiAction};
 use crate::ui::icons::{draw_icon, paint_icon, IconKind};
 use crate::ui::theme::{
-    apply_loq_theme, icon_button, meter_bar, mode_color, status_badge, strong_text, ACCENT_OK,
-    ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN, BG_ACTIVE, BG_CANVAS, BG_CARD, BG_HOVER,
-    BG_SIDEBAR, BG_WELL, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+    apply_loq_theme, close_icon_button, icon_button, meter_bar, mode_color, optical_galley_y,
+    status_badge, strong_text, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN,
+    BG_ACTIVE, BG_CANVAS, BG_CARD, BG_HOVER, BG_SIDEBAR, BG_WELL, BORDER_STRONG, BORDER_SUBTLE,
+    TEXT_MUTED, TEXT_PRIMARY,
 };
+
+/// Reference-counted RAII guard that pauses telemetry NVML polling while any dGPU mode switch,
+/// PCIe eject retry loop, or SetupAPI dGPU restart is in flight.
+struct NvmlPauseGuard {
+    counter: Arc<AtomicUsize>,
+    force_refresh: Arc<AtomicBool>,
+}
+
+impl NvmlPauseGuard {
+    fn acquire(counter: Arc<AtomicUsize>, force_refresh: Arc<AtomicBool>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        force_refresh.store(true, Ordering::Release);
+        Self {
+            counter,
+            force_refresh,
+        }
+    }
+}
+
+impl Drop for NvmlPauseGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+        self.force_refresh.store(true, Ordering::Release);
+    }
+}
 
 #[derive(Debug, Clone)]
 struct StatusToast {
@@ -76,7 +103,7 @@ pub struct LoqApp {
     telemetry: Arc<RwLock<TelemetryStore>>,
     telemetry_interval_ms: Arc<AtomicU64>,
     dgpu_force_refresh: Arc<AtomicBool>,
-    dgpu_nvml_paused: Arc<AtomicBool>,
+    dgpu_nvml_paused: Arc<AtomicUsize>,
     dgpu_restarting: Arc<AtomicBool>,
     gpu_mode_switching: Arc<AtomicBool>,
     dgpu_eject_gen: Arc<AtomicU64>,
@@ -89,6 +116,12 @@ pub struct LoqApp {
     refresh_tx: Sender<FullHardwareSnapshot>,
     refresh_rx: Receiver<FullHardwareSnapshot>,
     refresh_in_flight: Arc<AtomicBool>,
+    specs_tx: Sender<SystemSpecs>,
+    specs_rx: Receiver<SystemSpecs>,
+    specs_loading: Arc<AtomicBool>,
+    diag_tx: Sender<String>,
+    diag_rx: Receiver<String>,
+    diag_loading: Arc<AtomicBool>,
     dark_surface_applied: bool,
     pending_start_minimized: bool,
     shared_power_mode: Arc<RwLock<Option<PowerMode>>>,
@@ -109,6 +142,8 @@ pub struct LoqApp {
     show_custom_editor: bool,
     customize_dashboard: bool,
     show_specs_modal: bool,
+    reveal_serial: bool,
+    compat_banner_dismissed: bool,
     system_specs: Option<SystemSpecs>,
     status_toast: Option<StatusToast>,
 }
@@ -122,19 +157,11 @@ impl LoqApp {
         telemetry_interval_ms: Arc<AtomicU64>,
         window_visible: Arc<AtomicBool>,
         dgpu_force_refresh: Arc<AtomicBool>,
-        dgpu_nvml_paused: Arc<AtomicBool>,
+        dgpu_nvml_paused: Arc<AtomicUsize>,
         stop_flag: Arc<AtomicBool>,
         start_minimized: bool,
     ) -> Self {
         apply_loq_theme(&cc.egui_ctx);
-
-        let (evt_tx, event_rx) = unbounded();
-        let _evt_handles = spawn_event_watchers(
-            evt_tx,
-            cc.egui_ctx.clone(),
-            Arc::clone(&window_visible),
-            Arc::clone(&stop_flag),
-        );
 
         let mut config = AppConfig::load_or_default();
         config.ui.ensure_all_cards();
@@ -192,6 +219,16 @@ impl LoqApp {
             }
         }
 
+        // Spawn event watchers AFTER startup automation completes so initial mode changes never
+        // emit a spurious "Fn+Q detectat" toast on launch.
+        let (evt_tx, event_rx) = unbounded();
+        let _evt_handles = spawn_event_watchers(
+            evt_tx,
+            cc.egui_ctx.clone(),
+            Arc::clone(&window_visible),
+            Arc::clone(&stop_flag),
+        );
+
         let shared_power_mode = Arc::new(RwLock::new(snap.gamezone_state.power_mode));
         let cool_shutdown_state = Arc::new(RwLock::new(None));
         let cool_shutdown_default_mins =
@@ -208,6 +245,10 @@ impl LoqApp {
         let (tray_tx, tray_rx) = unbounded();
         let (refresh_tx, refresh_rx) = unbounded();
         let refresh_in_flight = Arc::new(AtomicBool::new(false));
+        let (specs_tx, specs_rx) = unbounded();
+        let specs_loading = Arc::new(AtomicBool::new(false));
+        let (diag_tx, diag_rx) = unbounded();
+        let diag_loading = Arc::new(AtomicBool::new(false));
         let dgpu_restarting = Arc::new(AtomicBool::new(false));
         let gpu_mode_switching = Arc::new(AtomicBool::new(false));
         let dgpu_eject_gen = Arc::new(AtomicU64::new(0));
@@ -240,7 +281,6 @@ impl LoqApp {
             autostart::upgrade_legacy_task_if_needed();
         }
         let autostart_mode = autostart::current_autostart_mode();
-        let diagnostic_text = hw.build_probe_report();
 
         if start_minimized {
             telemetry_interval_ms.store(config.ui.tray_telemetry_interval_ms, Ordering::Relaxed);
@@ -257,6 +297,7 @@ impl LoqApp {
                 Arc::clone(&hw),
                 Arc::clone(&dgpu_eject_gen),
                 gen,
+                snap.gamezone_state.gpu_mode,
                 Arc::clone(&dgpu_nvml_paused),
                 Arc::clone(&dgpu_force_refresh),
                 Arc::clone(&stop_flag),
@@ -286,6 +327,12 @@ impl LoqApp {
             refresh_tx,
             refresh_rx,
             refresh_in_flight,
+            specs_tx,
+            specs_rx,
+            specs_loading,
+            diag_tx,
+            diag_rx,
+            diag_loading,
             dark_surface_applied: false,
             pending_start_minimized: start_minimized,
             shared_power_mode,
@@ -301,11 +348,13 @@ impl LoqApp {
             fan_curve,
             new_preset_name: String::new(),
             draft_limits,
-            diagnostic_text,
+            diagnostic_text: String::new(),
             pending_gpu_reboot_mode: None,
             show_custom_editor: false,
             customize_dashboard: false,
             show_specs_modal: false,
+            reveal_serial: false,
+            compat_banner_dismissed: false,
             system_specs: None,
             status_toast: None,
         };
@@ -415,14 +464,11 @@ impl LoqApp {
             .name("loq-dgpu-restart".into())
             .spawn(move || {
                 // Release LOQControl's own NVML handle cleanly before SetupAPI disable/enable
-                nvml_paused.store(true, Ordering::Release);
-                force_ref.store(true, Ordering::Release);
+                let _pause = NvmlPauseGuard::acquire(nvml_paused, Arc::clone(&force_ref));
                 std::thread::sleep(Duration::from_millis(250));
 
                 let res = crate::hardware::dgpu::restart_nvidia_dgpu();
 
-                nvml_paused.store(false, Ordering::Release);
-                force_ref.store(true, Ordering::Release);
                 flag.store(false, Ordering::Release);
                 match res {
                     Ok(msg) => {
@@ -461,8 +507,8 @@ impl LoqApp {
             .spawn(move || {
                 // Pause telemetry NVML and drop any open handle BEFORE calling Lenovo BIOS WMI
                 // so LOQControl itself never vetoes Windows ACPI PCIe hot-eject!
-                nvml_paused.store(true, Ordering::Release);
-                force_ref.store(true, Ordering::Release);
+                let _pause =
+                    NvmlPauseGuard::acquire(Arc::clone(&nvml_paused), Arc::clone(&force_ref));
                 std::thread::sleep(Duration::from_millis(300));
 
                 let set_res = hw.set_gpu_mode(target);
@@ -480,11 +526,12 @@ impl LoqApp {
                                 ),
                                 false,
                             ));
-                            // Keep NVML paused while LLT EnsureDGPUEjectedIfNeeded retry loop completes
+                            // Spawn eject loop (which acquires its own NvmlPauseGuard before _pause drops)
                             spawn_ensure_dgpu_ejected(
                                 hw,
                                 eject_gen,
                                 gen,
+                                Some(actual),
                                 nvml_paused,
                                 force_ref,
                                 stop_flag,
@@ -493,8 +540,6 @@ impl LoqApp {
                                 true,
                             );
                         } else {
-                            nvml_paused.store(false, Ordering::Release);
-                            force_ref.store(true, Ordering::Release);
                             let msg = if actual == GpuWorkingMode::HybridAuto && on_ac {
                                 "Mod GPU → Hybrid-Auto (dGPU se deconectează automat pe baterie; pe AC rămâne disponibil)".into()
                             } else {
@@ -511,8 +556,6 @@ impl LoqApp {
                         }
                     }
                     Err(err) => {
-                        nvml_paused.store(false, Ordering::Release);
-                        force_ref.store(true, Ordering::Release);
                         let _ = toast_tx.send((format!("Eroare Mod GPU: {err}"), true));
                     }
                 }
@@ -561,7 +604,7 @@ impl LoqApp {
             self.snap.gamezone_caps.custom_mode_code,
         );
         self.fan_curve.rpm_points = bios_curve.rpm_points;
-        self.fan_curve.sanitize_after_drag(9);
+        self.fan_curve.sanitize_all();
         self.config.active_preset = None;
 
         if mode == PowerMode::Custom {
@@ -597,7 +640,7 @@ impl LoqApp {
         };
 
         self.fan_curve.rpm_points = preset.fan_rpm;
-        self.fan_curve.sanitize_after_drag(9);
+        self.fan_curve.sanitize_all();
 
         let limit_map = preset.limits_to_id_map();
         let mut loaded_limits = 0usize;
@@ -781,11 +824,6 @@ impl LoqApp {
         }
     }
 
-    fn refresh_hardware(&mut self) {
-        let snap = self.hw.refresh_all();
-        self.apply_hardware_snapshot(snap);
-    }
-
     /// Triggers a non-blocking hardware refresh on a short background thread so reopening the
     /// window from System Tray paints the dark frame immediately (<2ms) without freezing/flickering.
     fn request_async_refresh(&self, ctx: &egui::Context) {
@@ -801,6 +839,42 @@ impl LoqApp {
             .spawn(move || {
                 let snap = hw.refresh_all();
                 let _ = tx.send(snap);
+                flag.store(false, Ordering::Release);
+                ctx.request_repaint();
+            });
+    }
+
+    fn request_async_specs(&self, ctx: &egui::Context) {
+        if self.specs_loading.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let hw = Arc::clone(&self.hw);
+        let tx = self.specs_tx.clone();
+        let flag = Arc::clone(&self.specs_loading);
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("loq-specs-load".into())
+            .spawn(move || {
+                let specs = hw.read_system_specs();
+                let _ = tx.send(specs);
+                flag.store(false, Ordering::Release);
+                ctx.request_repaint();
+            });
+    }
+
+    fn request_async_diagnostic(&self, ctx: &egui::Context) {
+        if self.diag_loading.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let hw = Arc::clone(&self.hw);
+        let tx = self.diag_tx.clone();
+        let flag = Arc::clone(&self.diag_loading);
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("loq-diag-probe".into())
+            .spawn(move || {
+                let report = hw.build_probe_report();
+                let _ = tx.send(report);
                 flag.store(false, Ordering::Release);
                 ctx.request_repaint();
             });
@@ -839,20 +913,30 @@ impl LoqApp {
             // COLORREF is 0x00BBGGRR for BG_CANVAS (#0C0F14 -> R=0x0C, G=0x0F, B=0x14)
             let dark_brush = CreateSolidBrush(COLORREF(0x0014_0F0C));
             if !dark_brush.is_invalid() {
-                let _ = SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, dark_brush.0 as isize);
+                let prev = SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, dark_brush.0 as isize);
+                // Values <= 32 are Windows system COLOR_*+1 pseudo-brushes and must not be deleted
+                if prev > 32 {
+                    let _ = DeleteObject(HBRUSH(prev as *mut _));
+                }
             }
         }
         self.dark_surface_applied = true;
     }
 
     fn process_background_events(&mut self, ctx: &egui::Context) {
-        // 0. Completed async hardware refreshes
+        // 0. Completed async hardware refreshes, specs & diagnostics
         let mut latest_snap = None;
         while let Ok(snap) = self.refresh_rx.try_recv() {
             latest_snap = Some(snap);
         }
         if let Some(snap) = latest_snap {
             self.apply_hardware_snapshot(snap);
+        }
+        while let Ok(specs) = self.specs_rx.try_recv() {
+            self.system_specs = Some(specs);
+        }
+        while let Ok(report) = self.diag_rx.try_recv() {
+            self.diagnostic_text = report;
         }
 
         // 0b. Completed background dGPU actions (Restart dGPU / GPU Mode switch)
@@ -887,6 +971,7 @@ impl LoqApp {
                             Arc::clone(&self.hw),
                             Arc::clone(&self.dgpu_eject_gen),
                             gen,
+                            self.snap.gamezone_state.gpu_mode,
                             Arc::clone(&self.dgpu_nvml_paused),
                             Arc::clone(&self.dgpu_force_refresh),
                             Arc::clone(&self.stop_flag),
@@ -895,7 +980,6 @@ impl LoqApp {
                             false,
                         );
                     } else {
-                        self.dgpu_nvml_paused.store(false, Ordering::Release);
                         spawn_notify_dgpu_later(
                             Arc::clone(&self.hw),
                             Arc::clone(&self.dgpu_eject_gen),
@@ -1089,13 +1173,8 @@ fn sidebar_nav_item(ui: &mut Ui, icon: IconKind, label: &str, selected: bool) ->
             FontId::new(13.0, FontFamily::Proportional),
             text_color,
         );
-        let text_cy = if galley.mesh_bounds.is_finite() {
-            galley.mesh_bounds.center().y
-        } else {
-            galley.size().y * 0.5
-        };
         painter.galley(
-            Pos2::new(rect.left() + 34.0, (rect.center().y - text_cy).round()),
+            Pos2::new(rect.left() + 34.0, optical_galley_y(&galley, rect.center().y)),
             galley,
             text_color,
         );
@@ -1167,13 +1246,8 @@ fn sidebar_action_row(
             FontId::new(12.0, FontFamily::Proportional),
             color,
         );
-        let text_cy = if galley.mesh_bounds.is_finite() {
-            galley.mesh_bounds.center().y
-        } else {
-            galley.size().y * 0.5
-        };
         painter.galley(
-            Pos2::new(rect.left() + 30.0, (rect.center().y - text_cy).round()),
+            Pos2::new(rect.left() + 30.0, optical_galley_y(&galley, rect.center().y)),
             galley,
             color,
         );
@@ -1298,13 +1372,22 @@ impl eframe::App for LoqApp {
                             paint_icon(p, emblem_rect.shrink(6.0), IconKind::Power, mode_accent);
 
                             ui.add_space(2.0);
+                            let model_sub = if self.snap.machine.model_name.trim().is_empty() {
+                                "Specificații sistem"
+                            } else {
+                                self.snap.machine.model_name.trim()
+                            };
                             ui.vertical(|ui| {
+                                ui.set_max_width(114.0);
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 ui.label(strong_text("LOQControl", 15.5, TEXT_PRIMARY));
-                                ui.label(
-                                    RichText::new("Specificații sistem")
-                                        .size(10.5)
-                                        .color(if header_hov { ACCENT_QUIET } else { TEXT_MUTED }),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(model_sub)
+                                            .size(10.5)
+                                            .color(if header_hov { ACCENT_QUIET } else { TEXT_MUTED }),
+                                    )
+                                    .truncate(),
                                 );
                             });
                             ui.with_layout(
@@ -1322,15 +1405,27 @@ impl eframe::App for LoqApp {
                     });
                 let header_click = ui
                     .interact(header_frame.response.rect, header_id, Sense::click())
-                    .on_hover_text("Vezi specificațiile complete (CPU, GPU, RAM, SSD, BIOS)");
+                    .on_hover_text(format!(
+                        "{} — clic pentru specificațiile complete (CPU, GPU, RAM, SSD, BIOS)",
+                        self.snap.machine.model_name
+                    ));
+                if header_click.has_focus() {
+                    ui.painter().rect_stroke(
+                        header_frame.response.rect.expand(1.5),
+                        CornerRadius::same(9),
+                        Stroke::new(1.5_f32, ACCENT_QUIET),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 ui.data_mut(|d| d.insert_temp(header_id, header_click.hovered()));
                 if header_click.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if header_click.clicked() {
                     if self.system_specs.is_none() {
-                        self.system_specs = Some(self.hw.read_system_specs());
+                        self.request_async_specs(ctx);
                     }
+                    self.reveal_serial = false;
                     self.show_specs_modal = true;
                 }
 
@@ -1379,6 +1474,9 @@ impl eframe::App for LoqApp {
                 for (tab, icon, label) in nav_items {
                     if sidebar_nav_item(ui, icon, label, self.tab == tab).clicked() {
                         self.tab = tab;
+                        if tab == Tab::Automation && self.diagnostic_text.is_empty() {
+                            self.request_async_diagnostic(ctx);
+                        }
                     }
                     ui.add_space(2.0);
                 }
@@ -1398,8 +1496,8 @@ impl eframe::App for LoqApp {
                     ui.add_space(2.0);
                     if sidebar_action_row(ui, IconKind::Refresh, "Reîmprospătează", None).clicked()
                     {
-                        self.refresh_hardware();
-                        self.notify("Stare hardware reîncărcată.", false);
+                        self.request_async_refresh(ctx);
+                        self.notify("Se reîmprospătează starea hardware...", false);
                     }
                     ui.add_space(2.0);
                     let cool_label = if let Some(rem) = cool_remaining {
@@ -1511,6 +1609,57 @@ impl eframe::App for LoqApp {
                                             self.allow_close = true;
                                             self.stop_flag.store(true, Ordering::Relaxed);
                                             ctx.send_viewport_cmd(ViewportCommand::Close);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
+
+                // Non-blocking compatibility notice on machines without Lenovo GameZone WMI
+                if self.snap.machine.support_tier == SupportTier::Unsupported
+                    && !self.compat_banner_dismissed
+                {
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            ACCENT_QUIET.r(),
+                            ACCENT_QUIET.g(),
+                            ACCENT_QUIET.b(),
+                            18,
+                        ))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(
+                                ACCENT_QUIET.r(),
+                                ACCENT_QUIET.g(),
+                                ACCENT_QUIET.b(),
+                                110,
+                            ),
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                draw_icon(ui, IconKind::Info, 15.0, ACCENT_QUIET);
+                                let text_w = (ui.available_width() - 48.0).max(160.0);
+                                ui.add_sized(
+                                    Vec2::new(text_w, 0.0),
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{} nu expune interfața Lenovo WMI GameZone — telemetria live rămâne activă, iar controalele specifice Lenovo sunt dezactivate.",
+                                            self.snap.machine.model_name
+                                        ))
+                                        .size(12.0)
+                                        .color(TEXT_PRIMARY),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if close_icon_button(ui, "Ascunde mesajul").clicked() {
+                                            self.compat_banner_dismissed = true;
                                         }
                                     },
                                 );
@@ -2120,13 +2269,23 @@ impl eframe::App for LoqApp {
                         }
 
                         Tab::Automation => {
+                            if self.diagnostic_text.is_empty() {
+                                self.request_async_diagnostic(ctx);
+                            }
+                            let diag_view = if self.diagnostic_text.is_empty()
+                                && self.diag_loading.load(Ordering::Acquire)
+                            {
+                                "Se colectează raportul de diagnostic hardware (read-only)..."
+                            } else {
+                                &self.diagnostic_text
+                            };
                             let mut actions = Vec::new();
                             render_automation_tab(
                                 ui,
                                 &mut self.config,
                                 self.autostart_mode,
                                 &self.snap,
-                                &self.diagnostic_text,
+                                diag_view,
                                 &mut actions,
                             );
                             for act in actions {
@@ -2159,7 +2318,7 @@ impl eframe::App for LoqApp {
                                                 on_ac,
                                             )
                                         {
-                                            self.refresh_hardware();
+                                            self.request_async_refresh(ctx);
                                             if summary.errors.is_empty() {
                                                 self.notify(
                                                     format!(
@@ -2184,9 +2343,9 @@ impl eframe::App for LoqApp {
                                         }
                                     }
                                     AutomationUiAction::RefreshDiagnostic => {
-                                        self.refresh_hardware();
-                                        self.diagnostic_text = self.hw.build_probe_report();
-                                        self.notify("Raport diagnostic actualizat.", false);
+                                        self.request_async_refresh(ctx);
+                                        self.request_async_diagnostic(ctx);
+                                        self.notify("Se actualizează raportul de diagnostic...", false);
                                     }
                                     AutomationUiAction::NotifyCopied => {
                                         self.notify(
@@ -2228,16 +2387,25 @@ impl eframe::App for LoqApp {
         let screen_rect = ctx.screen_rect();
         let screen_size = screen_rect.size();
 
-        // Blocking backdrop scrim behind any open modal (swallows clicks to background panels)
+        // Blocking backdrop scrim behind any open modal (swallows clicks to background panels;
+        // clicking scrim closes non-destructive Specificații modal)
         if any_modal_open {
             egui::Area::new(egui::Id::new("loq_modal_backdrop_scrim"))
                 .order(egui::Order::Middle)
                 .fixed_pos(screen_rect.min)
                 .interactable(true)
                 .show(ctx, |ui| {
-                    let (rect, _) = ui.allocate_exact_size(screen_size, Sense::click());
+                    let (rect, scrim_resp) = ui.allocate_exact_size(screen_size, Sense::click());
                     ui.painter()
                         .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(135));
+                    if scrim_resp.clicked()
+                        && self.show_specs_modal
+                        && self.pending_gpu_reboot_mode.is_none()
+                        && !self.show_custom_editor
+                    {
+                        self.show_specs_modal = false;
+                        self.reveal_serial = false;
+                    }
                 });
         }
 
@@ -2511,8 +2679,57 @@ impl eframe::App for LoqApp {
                                             .to_string()
                                         };
                                         spec_row(ui, "Model", &model_line);
+                                        spec_row(
+                                            ui,
+                                            "Compatibilitate",
+                                            &format!(
+                                                "{} ({})",
+                                                self.snap.machine.support_tier.label(),
+                                                self.snap.machine.generation.label()
+                                            ),
+                                        );
                                         if !specs.serial_number.trim().is_empty() {
-                                            spec_row(ui, "Serial", &specs.serial_number);
+                                            ui.label(
+                                                RichText::new("Serial")
+                                                    .size(11.5)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                let serial_display = if self.reveal_serial {
+                                                    specs.serial_number.trim().to_string()
+                                                } else {
+                                                    specs.masked_serial()
+                                                };
+                                                ui.label(
+                                                    RichText::new(serial_display)
+                                                        .monospace()
+                                                        .size(11.5)
+                                                        .color(TEXT_PRIMARY),
+                                                );
+                                                let toggle_lbl = if self.reveal_serial {
+                                                    "Ascunde"
+                                                } else {
+                                                    "Arată"
+                                                };
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(toggle_lbl)
+                                                                .size(10.5)
+                                                                .color(ACCENT_QUIET),
+                                                        )
+                                                        .small(),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .on_hover_text(
+                                                        "Serialul este mascat implicit și nu este inclus în Copiază / --probe.",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.reveal_serial = !self.reveal_serial;
+                                                }
+                                            });
+                                            ui.end_row();
                                         }
                                         let bios_str = if specs.bios_date.trim().is_empty() {
                                             specs.bios_version.clone()
@@ -2710,17 +2927,33 @@ impl eframe::App for LoqApp {
                                     },
                                 );
                             });
+                    } else if self.specs_loading.load(Ordering::Acquire) {
+                        ui.add_space(28.0);
+                        ui.vertical_centered(|ui| {
+                            ui.spinner();
+                            ui.add_space(8.0);
+                            ui.label(strong_text(
+                                "Se citesc specificațiile sistemului...",
+                                13.0,
+                                TEXT_PRIMARY,
+                            ));
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Interogare Windows CIM / NVML în fundal.")
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
                     } else {
                         ui.add_space(24.0);
                         ui.vertical_centered(|ui| {
                             draw_icon(ui, IconKind::Info, 22.0, TEXT_MUTED);
                             ui.add_space(8.0);
-                            ui.label(
-                                RichText::new("Nu s-au putut încărca specificațiile sistemului.")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            );
+                            ui.label(strong_text(
+                                "Nu s-au putut încărca specificațiile sistemului.",
+                                13.0,
+                                TEXT_PRIMARY,
+                            ));
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new("Apasă 'Reîncarcă' pentru a interoga Windows CIM.")
@@ -2732,16 +2965,22 @@ impl eframe::App for LoqApp {
                 });
 
             self.show_specs_modal = open;
+            if !open {
+                self.reveal_serial = false;
+            }
             if copy_specs {
                 if let Some(ref specs) = self.system_specs {
                     let summary =
                         format_system_specs_summary(specs, &self.snap, &tel_snapshot);
                     ctx.copy_text(summary);
-                    self.notify("Specificațiile sistemului au fost copiate în clipboard.", false);
+                    self.notify(
+                        "Specificațiile sistemului au fost copiate în clipboard (fără serial).",
+                        false,
+                    );
                 }
             }
             if reload_specs {
-                self.system_specs = Some(self.hw.read_system_specs());
+                self.request_async_specs(ctx);
             }
         }
 
@@ -2858,45 +3097,16 @@ fn format_system_specs_summary(
     snap: &FullHardwareSnapshot,
     telemetry: &TelemetryStore,
 ) -> String {
-    let mut out = Vec::new();
-    out.push("=== Specificații Sistem ===".to_string());
-    let model = if specs.product_code.trim().is_empty() {
-        format!("{} {}", specs.vendor, specs.model_name)
-    } else {
+    // Base summary intentionally omits Serial Number via SystemSpecs::format_redacted_summary()
+    let mut out = vec![
+        "=== Specificații Sistem ===".to_string(),
+        specs.format_redacted_summary().trim_end().to_string(),
         format!(
-            "{} {} ({})",
-            specs.vendor, specs.model_name, specs.product_code
-        )
-    };
-    out.push(format!("Model: {}", model.trim()));
-    if !specs.serial_number.trim().is_empty() {
-        out.push(format!("Serial: {}", specs.serial_number.trim()));
-    }
-    let bios = if specs.bios_date.trim().is_empty() {
-        specs.bios_version.clone()
-    } else {
-        format!("{} ({})", specs.bios_version, specs.bios_date)
-    };
-    out.push(format!("BIOS: {bios}"));
-    out.push(format!("Sistem OS: {} (Build {})", specs.os_caption, specs.os_build));
-    out.push(format!(
-        "CPU: {} ({} nuclee / {} fire, bază {} MHz)",
-        specs.cpu_name, specs.cpu_cores, specs.cpu_threads, specs.cpu_max_mhz
-    ));
-    for (idx, gpu) in specs.gpus.iter().enumerate() {
-        let mut detail = gpu.name.clone();
-        if gpu.name.contains("NVIDIA") {
-            if let Some(total_mb) = telemetry.latest.dgpu.vram_total_mb {
-                detail.push_str(&format!(" ({:.0} GB VRAM)", total_mb as f32 / 1024.0));
-            }
-        } else if let Some(vram) = gpu.vram_gb {
-            detail.push_str(&format!(" ({vram:.1} GB)"));
-        }
-        if !gpu.driver_version.is_empty() {
-            detail.push_str(&format!(" · drv {}", gpu.driver_version));
-        }
-        out.push(format!("GPU #{}: {detail}", idx + 1));
-    }
+            "Compatibilitate: {} ({})",
+            snap.machine.support_tier.label(),
+            snap.machine.generation.label()
+        ),
+    ];
     let rates: Vec<String> = snap
         .display
         .supported_rates
@@ -2910,41 +3120,6 @@ fn format_system_specs_summary(
         snap.display.current_hz,
         rates.join("/")
     ));
-    let ram_total = if specs.ram_total_gb > 0.0 {
-        specs.ram_total_gb
-    } else {
-        telemetry.latest.ram_total_gb
-    };
-    out.push(format!(
-        "RAM: {ram_total:.0} GB ({} module)",
-        specs.ram_modules.len()
-    ));
-    for (idx, m) in specs.ram_modules.iter().enumerate() {
-        out.push(format!(
-            "  Slot #{}: {:.0} GB {} @ {} MHz ({})",
-            idx + 1,
-            m.capacity_gb,
-            m.manufacturer,
-            m.speed_mhz,
-            m.part_number
-        ));
-    }
-    for (idx, d) in specs.disks.iter().enumerate() {
-        let temp_s = telemetry
-            .latest
-            .disk
-            .temp_c
-            .or(specs.disk_temp_c)
-            .map(|t| format!(" · {t}°C"))
-            .unwrap_or_default();
-        out.push(format!(
-            "Disk #{}: {} ({:.0} GB, {}){temp_s}",
-            idx + 1,
-            d.model,
-            d.size_gb,
-            d.interface
-        ));
-    }
     for p in &specs.partitions {
         out.push(format!("  Partiție: {p}"));
     }
@@ -3024,30 +3199,30 @@ fn spawn_ensure_dgpu_ejected(
     hw: Arc<HardwareController>,
     eject_gen: Arc<AtomicU64>,
     my_gen: u64,
-    nvml_paused: Arc<AtomicBool>,
+    initial_mode: Option<GpuWorkingMode>,
+    nvml_paused: Arc<AtomicUsize>,
     force_refresh: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     toast_tx: Sender<(String, bool)>,
     ctx: egui::Context,
     report_outcome: bool,
 ) {
+    // Acquire refcounted pause synchronously before returning to caller so there is zero gap
+    let pause_guard = NvmlPauseGuard::acquire(nvml_paused, Arc::clone(&force_refresh));
     let _ = std::thread::Builder::new()
         .name("loq-dgpu-eject".into())
         .spawn(move || {
-            nvml_paused.store(true, Ordering::Release);
-            force_refresh.store(true, Ordering::Release);
+            let _pause = pause_guard;
             // Give the telemetry thread a brief beat to drop any open NVML handle first
             std::thread::sleep(Duration::from_millis(300));
-            if stop_flag.load(Ordering::Relaxed) {
-                nvml_paused.store(false, Ordering::Release);
-                return;
-            }
-            if eject_gen.load(Ordering::Acquire) != my_gen {
+            if stop_flag.load(Ordering::Relaxed) || eject_gen.load(Ordering::Acquire) != my_gen {
                 return;
             }
 
             let mut ejected = !crate::hardware::dgpu::is_dgpu_display_interface_available();
-            let mut active_mode_lbl = "Hybrid-iGPU Only";
+            let mut active_mode_lbl = initial_mode
+                .map(GpuWorkingMode::label)
+                .unwrap_or("Hybrid-iGPU Only");
 
             if ejected {
                 let _ = hw.notify_dgpu_status();
@@ -3055,11 +3230,9 @@ fn spawn_ensure_dgpu_ejected(
                 const MAX_RETRIES: usize = 5;
                 for retry in 1..=MAX_RETRIES {
                     for _ in 0..25 {
-                        if stop_flag.load(Ordering::Relaxed) {
-                            nvml_paused.store(false, Ordering::Release);
-                            return;
-                        }
-                        if eject_gen.load(Ordering::Acquire) != my_gen {
+                        if stop_flag.load(Ordering::Relaxed)
+                            || eject_gen.load(Ordering::Acquire) != my_gen
+                        {
                             return;
                         }
                         std::thread::sleep(Duration::from_millis(200));
@@ -3101,25 +3274,21 @@ fn spawn_ensure_dgpu_ejected(
                 }
             }
 
-            if eject_gen.load(Ordering::Acquire) == my_gen {
-                nvml_paused.store(false, Ordering::Release);
-                force_refresh.store(true, Ordering::Release);
-                if report_outcome {
-                    if ejected {
-                        let _ = toast_tx.send((
-                            format!("dGPU deconectat complet ({active_mode_lbl} · 0 W)."),
-                            false,
-                        ));
-                    } else {
-                        let _ = toast_tx.send((
-                            format!(
-                                "{active_mode_lbl} setat în BIOS, dar o aplicație (ex. NVIDIA Overlay) sau un monitor extern împiedică deconectarea dGPU."
-                            ),
-                            true,
-                        ));
-                    }
-                    ctx.request_repaint();
+            if eject_gen.load(Ordering::Acquire) == my_gen && report_outcome {
+                if ejected {
+                    let _ = toast_tx.send((
+                        format!("dGPU deconectat complet ({active_mode_lbl} · 0 W)."),
+                        false,
+                    ));
+                } else {
+                    let _ = toast_tx.send((
+                        format!(
+                            "{active_mode_lbl} setat în BIOS, dar o aplicație (ex. NVIDIA Overlay) sau un monitor extern împiedică deconectarea dGPU."
+                        ),
+                        true,
+                    ));
                 }
+                ctx.request_repaint();
             }
         });
 }

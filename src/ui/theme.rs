@@ -65,12 +65,48 @@ pub fn mono_strong(text: impl Into<String>, size: f32, color: Color32) -> RichTe
 }
 
 /// Returns the Y origin that places a galley's optical ink center at `target_cy`.
-fn optical_galley_y(galley: &egui::Galley, target_cy: f32) -> f32 {
+pub fn optical_galley_y(galley: &egui::Galley, target_cy: f32) -> f32 {
     if galley.mesh_bounds.is_finite() && galley.mesh_bounds.height() > 0.0 {
         target_cy - galley.mesh_bounds.center().y
     } else {
         target_cy - galley.size().y * 0.5
     }
+}
+
+/// Compact 20x20 close/delete icon button with hover highlight, focus ring, and pointing hand cursor.
+pub fn close_icon_button(ui: &mut Ui, tooltip: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let p = ui.painter();
+        if hovered {
+            p.rect_filled(rect, CornerRadius::same(4), BG_HOVER);
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0_f32, BORDER_STRONG),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if response.has_focus() {
+            p.rect_stroke(
+                rect.expand(1.5),
+                CornerRadius::same(5),
+                Stroke::new(1.5_f32, ACCENT_QUIET),
+                egui::StrokeKind::Middle,
+            );
+        }
+        let icon_col = if hovered {
+            ACCENT_PERFORMANCE
+        } else {
+            TEXT_MUTED
+        };
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(11.0));
+        paint_icon(p, icon_rect, IconKind::Close, icon_col);
+    }
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
 }
 
 pub fn apply_loq_theme(ctx: &egui::Context) {
@@ -154,13 +190,18 @@ pub fn apply_loq_theme(ctx: &egui::Context) {
 }
 
 /// Loads native Windows 11 fonts (`Segoe UI`, `Segoe UI Semibold`, `Consolas`, `Consolas Bold`)
-/// directly from `C:\Windows\Fonts` for crisp diacritics, true 600/700 weight hierarchy, and
+/// directly from `%WINDIR%\Fonts` for crisp diacritics, true 600/700 weight hierarchy, and
 /// tabular numeric stability without bloating the executable.
 fn install_native_windows_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
+    let fonts_dir = std::env::var_os("WINDIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join("Fonts");
 
     let mut has_segoe = false;
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+    if let Ok(bytes) = std::fs::read(fonts_dir.join("segoeui.ttf")) {
         fonts
             .font_data
             .insert("segoe_ui".to_owned(), Arc::new(FontData::from_owned(bytes)));
@@ -173,7 +214,7 @@ fn install_native_windows_fonts(ctx: &egui::Context) {
     }
 
     let mut has_consolas = false;
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
+    if let Ok(bytes) = std::fs::read(fonts_dir.join("consola.ttf")) {
         fonts
             .font_data
             .insert("consolas".to_owned(), Arc::new(FontData::from_owned(bytes)));
@@ -186,7 +227,7 @@ fn install_native_windows_fonts(ctx: &egui::Context) {
     }
 
     let mut semibold_chain = Vec::new();
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf") {
+    if let Ok(bytes) = std::fs::read(fonts_dir.join("seguisb.ttf")) {
         fonts.font_data.insert(
             "segoe_ui_semibold".to_owned(),
             Arc::new(FontData::from_owned(bytes)),
@@ -206,7 +247,7 @@ fn install_native_windows_fonts(ctx: &egui::Context) {
     fonts.families.insert(font_semibold(), semibold_chain);
 
     let mut mono_bold_chain = Vec::new();
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\consolab.ttf") {
+    if let Ok(bytes) = std::fs::read(fonts_dir.join("consolab.ttf")) {
         fonts.font_data.insert(
             "consolas_bold".to_owned(),
             Arc::new(FontData::from_owned(bytes)),
