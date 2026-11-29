@@ -27,27 +27,52 @@ pub enum FanTableEncoding {
 }
 
 /// Detects the safe `Fan_Set_Table` byte encoding from live `LENOVO_FAN_TABLE_DATA` rows.
+/// Requires BOTH the expected `(fan_id, sensor_id)` schema AND matching firmware speed units
+/// so mismatched/unknown fan tables are safely refused rather than misencoded.
 pub fn detect_fan_encoding(rows: &[FanTableRow]) -> FanTableEncoding {
     let valid_rows: Vec<&FanTableRow> = rows.iter().filter(|r| r.fan_speeds.len() >= 10).collect();
     if valid_rows.is_empty() {
         return FanTableEncoding::Unsupported;
     }
 
-    // Gen 8+ schema uses sensor IDs 4 (CPU) / 5 (GPU) and level indices 1..=10
-    if valid_rows
+    // Gen 8+ schema: sensor IDs 4 (CPU) / 5 (GPU) with full-RPM ladder values (> 100..=10_000 RPM)
+    let gen8_rows: Vec<&&FanTableRow> = valid_rows
         .iter()
-        .any(|r| (r.fan_id == 1 && r.sensor_id == 4) || (r.fan_id == 2 && r.sensor_id == 5))
-    {
-        return FanTableEncoding::LevelIndices;
+        .filter(|r| (r.fan_id == 1 && r.sensor_id == 4) || (r.fan_id == 2 && r.sensor_id == 5))
+        .collect();
+    if !gen8_rows.is_empty() {
+        let all_full_rpm_ladder = gen8_rows.iter().all(|r| {
+            let max_v = r.fan_speeds.iter().copied().max().unwrap_or(0);
+            let monotonic = r.fan_speeds.windows(2).all(|w| w[1] >= w[0]);
+            max_v > 100 && max_v <= 10_000 && monotonic
+        });
+        return if all_full_rpm_ladder {
+            FanTableEncoding::LevelIndices
+        } else {
+            FanTableEncoding::Unsupported
+        };
     }
 
-    // Gen 6/7 schema uses sensor IDs 0 (CPU) / 1 (GPU) / 3 (IC) and RPM/100 values
-    if valid_rows.iter().any(|r| {
-        (r.fan_id == 1 && r.sensor_id == 0)
-            || (r.fan_id == 2 && r.sensor_id == 1)
-            || (r.fan_id == 1 && r.sensor_id == 3)
-    }) {
-        return FanTableEncoding::RpmDiv100;
+    // Gen 6/7 schema: sensor IDs 0 (CPU) / 1 (GPU) / 3 (IC) with RPM/100 entries (1..=100)
+    let gen67_rows: Vec<&&FanTableRow> = valid_rows
+        .iter()
+        .filter(|r| {
+            (r.fan_id == 1 && r.sensor_id == 0)
+                || (r.fan_id == 2 && r.sensor_id == 1)
+                || (r.fan_id == 1 && r.sensor_id == 3)
+        })
+        .collect();
+    if !gen67_rows.is_empty() {
+        let all_rpm_div100 = gen67_rows.iter().all(|r| {
+            let max_v = r.fan_speeds.iter().copied().max().unwrap_or(0);
+            let monotonic = r.fan_speeds.windows(2).all(|w| w[1] >= w[0]);
+            (10..=100).contains(&max_v) && monotonic
+        });
+        return if all_rpm_div100 {
+            FanTableEncoding::RpmDiv100
+        } else {
+            FanTableEncoding::Unsupported
+        };
     }
 
     // Unknown fan-table schema: refuse blind writes rather than guessing level vs RPM/100 encoding
@@ -636,7 +661,7 @@ mod tests {
         }];
         assert_eq!(detect_fan_encoding(&gen8_rows), FanTableEncoding::LevelIndices);
 
-        // Unrecognized sensor schema must be rejected instead of guessing write encoding
+        // Unrecognized sensor schema or mismatched speed units must be rejected instead of guessing
         let unknown_rows = vec![FanTableRow {
             mode: 255,
             fan_id: 9,
@@ -651,6 +676,24 @@ mod tests {
             sensor_temps: vec![55, 60, 65, 70, 75, 80, 85, 90, 95, 100],
         }];
         assert_eq!(detect_fan_encoding(&unknown_rows), FanTableEncoding::Unsupported);
+
+        let mismatched_gen8_units = vec![FanTableRow {
+            mode: 255,
+            fan_id: 1,
+            sensor_id: 4,
+            min_rpm: 0,
+            max_rpm: 100,
+            rpm_step: 10,
+            design_max_speed_num: 10,
+            start_only_upward: 0,
+            end_only_upward: 0,
+            fan_speeds: vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
+            sensor_temps: vec![55, 60, 65, 70, 75, 80, 85, 90, 95, 100],
+        }];
+        assert_eq!(
+            detect_fan_encoding(&mismatched_gen8_units),
+            FanTableEncoding::Unsupported
+        );
         assert!(c6
             .to_wmi_bytes(FanTableEncoding::Unsupported, &c6.rpm_points)
             .is_err());

@@ -10,14 +10,33 @@ use crate::config::reject_reparse_point;
 const TASK_NAME: &str = r"\LOQControl_AutoStart";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Resolves an absolute binary path under `%SystemRoot%\System32\<name>` so elevated processes
-/// never rely on `PATH` or the current working directory.
+fn known_folder_path(folder_id: &windows::core::GUID) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+
+    unsafe {
+        let pwstr = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None).ok()?;
+        let slice = pwstr.as_wide();
+        let path = PathBuf::from(OsString::from_wide(slice));
+        CoTaskMemFree(Some(pwstr.0.cast()));
+        if path.is_absolute() {
+            Some(path)
+        } else {
+            None
+        }
+    }
+}
+
+/// Resolves an absolute binary path under the OS-verified `System32` directory via
+/// `SHGetKnownFolderPath(FOLDERID_System)` so elevated processes never trust `PATH`,
+/// the current working directory, or the caller-controlled `SystemRoot` environment variable.
 pub fn system32_exe(name: &str) -> PathBuf {
-    let root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    root.join("System32").join(name)
+    use windows::Win32::UI::Shell::FOLDERID_System;
+    let sys_dir =
+        known_folder_path(&FOLDERID_System).unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"));
+    sys_dir.join(name)
 }
 
 fn decode_schtasks_output(bytes: &[u8]) -> String {
@@ -197,9 +216,8 @@ fn encode_utf16le_bom(s: &str) -> Vec<u8> {
 }
 
 fn secure_xml_staging_dir() -> PathBuf {
-    let base = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
+    use windows::Win32::UI::Shell::FOLDERID_ProgramData;
+    let base = known_folder_path(&FOLDERID_ProgramData)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
     base.join("LOQControl")
 }
@@ -240,7 +258,10 @@ pub fn set_autostart_mode(mode: AutostartMode) -> Result<(), AutostartError> {
             let xml = build_task_xml(&exe.to_string_lossy(), mode == AutostartMode::Minimized);
 
             let stage_dir = secure_xml_staging_dir();
+            // Validate all existing ancestors BEFORE creating the staging directory
+            reject_reparse_point(&stage_dir)?;
             std::fs::create_dir_all(&stage_dir)?;
+            reject_reparse_point(&stage_dir)?;
             let pid = std::process::id();
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
