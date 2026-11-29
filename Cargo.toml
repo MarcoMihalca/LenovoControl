@@ -2,8 +2,12 @@
 name = "loq-control"
 version = "0.1.0"
 edition = "2021"
-description = "Lightweight native Rust hardware controller for Lenovo LOQ 15APH8"
-authors = ["marco"]
+description = "Lightweight native Rust hardware controller for Lenovo LOQ, Legion, and IdeaPad Gaming laptops"
+authors = ["MarcoMihalca"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/MarcoMihalca/LenovoControl"
+keywords = ["lenovo", "loq", "legion", "fan-control", "hardware"]
+categories = ["hardware-support", "gui"]
 
 [lib]
 name = "loq_control"

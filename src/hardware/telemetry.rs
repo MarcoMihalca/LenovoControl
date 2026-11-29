@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,7 @@ const IOCTL_EMI_GET_METADATA_SIZE: u32 = 0x0022_4004;
 const IOCTL_EMI_GET_METADATA: u32 = 0x0022_4008;
 const IOCTL_EMI_GET_MEASUREMENT: u32 = 0x0022_400C;
 const IOCTL_DISK_PERFORMANCE: u32 = 0x0007_0020;
+const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
 const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
 const STORAGE_DEVICE_TEMPERATURE_PROPERTY: u32 = 51;
 const DRIVE_FIXED: u32 = 3;
@@ -223,7 +224,7 @@ fn query_win32_battery_ioctl() -> Option<(BATTERY_INFORMATION, BATTERY_STATUS)> 
             return None;
         }
 
-        let mut buf = vec![0u8; needed as usize];
+        let mut buf = vec![0u32; (needed as usize).div_ceil(size_of::<u32>())];
         let detail_ptr = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
         (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
 
@@ -457,7 +458,10 @@ pub fn parse_emi_v2_package_channel(meta: &[u8]) -> Option<(usize, usize)> {
                 return Some((channel_count, idx));
             }
             if fallback.is_none()
-                && (upper.contains("PKG") || upper.contains("PACKAGE"))
+                && (upper.contains("PKG")
+                    || upper.contains("PACKAGE")
+                    || upper.ends_with("_PP0")
+                    || upper == "PP0")
                 && !upper.contains("CORE")
             {
                 fallback = Some(idx);
@@ -632,7 +636,7 @@ fn open_emi_package_device() -> Option<(windows::Win32::Foundation::HANDLE, usiz
                 continue;
             }
 
-            let mut buf = vec![0u8; needed as usize];
+            let mut buf = vec![0u32; (needed as usize).div_ceil(size_of::<u32>())];
             let detail_ptr = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
             (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
             if SetupDiGetDeviceInterfaceDetailW(
@@ -709,8 +713,9 @@ fn open_emi_package_device() -> Option<(windows::Win32::Foundation::HANDLE, usiz
             )
             .is_ok();
             if meta_ok {
+                let valid_len = (returned as usize).min(meta.len());
                 if let Some((ch_count, pkg_ch)) =
-                    parse_emi_v2_package_channel(&meta[..returned as usize])
+                    parse_emi_v2_package_channel(&meta[..valid_len])
                 {
                     return Some((handle, ch_count, pkg_ch));
                 }
@@ -801,8 +806,56 @@ struct StorageTemperatureDataDescriptor {
     temperature_info: [StorageTemperatureInfo; 4],
 }
 
-fn read_disk_perf_raw() -> Option<DiskPerfRaw> {
-    let path: Vec<u16> = r"\\.\PhysicalDrive0"
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct StorageDeviceNumber {
+    device_type: u32,
+    device_number: u32,
+    partition_number: u32,
+}
+
+/// Resolves the physical drive index backing the Windows OS volume (`%SystemDrive%`, e.g. `C:`)
+/// so laptops whose OS NVMe is on `PhysicalDrive1` still report accurate disk activity.
+fn resolve_os_physical_drive_index() -> u32 {
+    let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let vol_path = format!(r"\\.\{}", sys_drive.trim_end_matches('\\'));
+    let wide: Vec<u16> = vol_path.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let Ok(handle) = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        ) else {
+            return 0;
+        };
+        let mut dev_num = StorageDeviceNumber::default();
+        let mut returned = 0u32;
+        let ok = DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            None,
+            0,
+            Some(&mut dev_num as *mut _ as *mut _),
+            size_of::<StorageDeviceNumber>() as u32,
+            Some(&mut returned),
+            None,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if ok && returned as usize >= size_of::<StorageDeviceNumber>() {
+            dev_num.device_number
+        } else {
+            0
+        }
+    }
+}
+
+fn read_disk_perf_raw(drive_index: u32) -> Option<DiskPerfRaw> {
+    let path: Vec<u16> = format!(r"\\.\PhysicalDrive{drive_index}")
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -990,7 +1043,7 @@ pub fn spawn_telemetry_thread(
     interval_ms: Arc<AtomicU64>,
     window_visible: Arc<AtomicBool>,
     dgpu_force_refresh: Arc<AtomicBool>,
-    dgpu_nvml_paused: Arc<AtomicBool>,
+    dgpu_nvml_paused: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
@@ -1002,16 +1055,24 @@ pub fn spawn_telemetry_thread(
                     .with_memory(MemoryRefreshKind::everything()),
             );
             let mut prev_times = read_system_times();
-            let mut prev_disk = read_disk_perf_raw();
+            let os_drive_idx = resolve_os_physical_drive_index();
+            let mut prev_disk = read_disk_perf_raw(os_drive_idx);
             let mut last_slow_disk_check = Instant::now() - Duration::from_secs(60);
             let mut cached_drives = read_drives_space();
             let mut cached_disk_temp = read_nvme_temperature_c();
             let wmi = WmiClient::connect_root_wmi().ok();
-            // Cache LENOVO_OTHER_METHOD instance path once; never poll LENOVO_GAMEZONE_DATA
-            // on Gen 8 laptops because GameZone ACPI queries wake a D3Cold RTX 4060!
+            // Cache LENOVO_OTHER_METHOD & GameZone handles once with 30s backoff when absent
+            // so Gen 6/7 or non-Lenovo machines never hammer WMI class enumeration every second.
             let mut cached_other_path = wmi
                 .as_ref()
                 .and_then(|c| c.first_instance_path(CLASS_OTHER_METHOD).ok());
+            let mut last_other_probe = Instant::now();
+            let mut cached_gz = if cached_other_path.is_none() {
+                wmi.as_ref().and_then(|c| GameZone::open(c).ok())
+            } else {
+                None
+            };
+            let mut last_gz_probe = Instant::now();
             let mut igpu_monitor = IgpuMonitor::new();
             let mut cpu_power_monitor = CpuPowerMonitor::new();
             let mut pnp_monitor = DgpuPnpMonitor::new();
@@ -1047,7 +1108,7 @@ pub fn spawn_telemetry_thread(
                 let swap_total_gb = sys.total_swap() as f32 / gib;
 
                 // Disk activity % and throughput via Win32 IOCTL_DISK_PERFORMANCE
-                let curr_disk = read_disk_perf_raw();
+                let curr_disk = read_disk_perf_raw(os_drive_idx);
                 let (disk_util, disk_r, disk_w) = match (prev_disk, curr_disk) {
                     (Some(p), Some(c)) => compute_disk_delta(p, c),
                     _ => (0.0, 0.0, 0.0),
@@ -1087,10 +1148,10 @@ pub fn spawn_telemetry_thread(
                 let pnp_power = pnp_info.as_ref().map(|i| i.power);
                 let dgpu_awake_d0 = pnp_power == Some(DgpuPnpPower::AwakeD0);
 
-                // 2. Read Gen 8 live sensors from cached LENOVO_OTHER_METHOD ONLY (skipping GPU temp
-                //    0x0505_0000 when dGPU is sleeping/disconnected so EC/BIOS never wakes the RTX 4060!).
-                //    Only fall back to LENOVO_GAMEZONE_DATA if LENOVO_OTHER_METHOD is unavailable.
-                if cached_other_path.is_none() {
+                // 2. Read live Lenovo sensors: prefer cached LENOVO_OTHER_METHOD (Gen 8+), fall back
+                //    to cached LENOVO_GAMEZONE_DATA (Gen 6/7), skipping GPU temp when dGPU sleeps!
+                if cached_other_path.is_none() && last_other_probe.elapsed() >= Duration::from_secs(30) {
+                    last_other_probe = Instant::now();
                     cached_other_path = wmi
                         .as_ref()
                         .and_then(|c| c.first_instance_path(CLASS_OTHER_METHOD).ok());
@@ -1105,17 +1166,25 @@ pub fn spawn_telemetry_thread(
                         ),
                         Err(_) => {
                             cached_other_path = None;
+                            last_other_probe = Instant::now();
                             (0, 0, 0, 0)
                         }
                     },
-                    (Some(c), None) => GameZone::open(c)
-                        .map(|gz| gz.get_telemetry_fast(dgpu_awake_d0))
-                        .unwrap_or((0, 0, 0, 0)),
+                    (Some(c), None) => {
+                        if cached_gz.is_none() && last_gz_probe.elapsed() >= Duration::from_secs(30) {
+                            last_gz_probe = Instant::now();
+                            cached_gz = GameZone::open(c).ok();
+                        }
+                        cached_gz
+                            .as_ref()
+                            .map(|gz| gz.get_telemetry_fast(dgpu_awake_d0))
+                            .unwrap_or((0, 0, 0, 0))
+                    }
                     _ => (0, 0, 0, 0),
                 };
 
                 // 3. Sleep-safe dGPU NVML sampling with automatic handle release & 6s Optimus sleep grace.
-                let nvml_paused = dgpu_nvml_paused.load(Ordering::Acquire);
+                let nvml_paused = dgpu_nvml_paused.load(Ordering::Acquire) > 0;
                 let is_visible = window_visible.load(Ordering::Relaxed);
                 let in_cooldown = nvml_inactive_cooldown_until
                     .is_some_and(|until| Instant::now() < until);
@@ -1306,5 +1375,73 @@ mod tests {
             decide_nvml_poll_action(Some(DgpuPnpPower::AwakeD0), false, true, true, true),
             NvmlPollAction::QueryNvml
         );
+    }
+
+    #[test]
+    fn emi_v2_parses_intel_ppm_and_malformed_metadata() {
+        // Too short or zero channel count -> None
+        assert_eq!(parse_emi_v2_package_channel(&[0u8; 32]), None);
+        let empty_ch = vec![0u8; 68];
+        assert_eq!(parse_emi_v2_package_channel(&empty_ch), None);
+
+        // Intel PPM exposing PP0 without PKG
+        let mut meta = vec![0u8; 68];
+        meta[66..68].copy_from_slice(&1u16.to_le_bytes());
+        meta.extend_from_slice(&0u32.to_le_bytes());
+        let name = "RAPL_Package0_PP0";
+        let mut utf16 = Vec::new();
+        for u in name.encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        utf16.extend_from_slice(&0u16.to_le_bytes());
+        meta.extend_from_slice(&(utf16.len() as u16).to_le_bytes());
+        meta.extend_from_slice(&utf16);
+        assert_eq!(parse_emi_v2_package_channel(&meta), Some((1, 0)));
+
+        // Truncated name_size past buffer end -> safely returns None
+        let mut bad = vec![0u8; 68];
+        bad[66..68].copy_from_slice(&1u16.to_le_bytes());
+        bad.extend_from_slice(&0u32.to_le_bytes());
+        bad.extend_from_slice(&5000u16.to_le_bytes());
+        assert_eq!(parse_emi_v2_package_channel(&bad), None);
+    }
+
+    #[test]
+    fn compute_disk_delta_handles_wrap_and_zero_dt() {
+        let prev = DiskPerfRaw {
+            bytes_read: 500,
+            bytes_written: 500,
+            read_time: 100,
+            write_time: 100,
+            query_time: 10_000_000,
+            ..Default::default()
+        };
+        // Zero dt & backwards counters must not panic or produce NaN/negative
+        let wrapped = DiskPerfRaw {
+            bytes_read: 100,
+            bytes_written: 100,
+            read_time: 50,
+            write_time: 50,
+            query_time: 10_000_000,
+            ..Default::default()
+        };
+        let (util, r, w) = compute_disk_delta(prev, wrapped);
+        assert_eq!(util, 0.0);
+        assert_eq!(r, 0.0);
+        assert_eq!(w, 0.0);
+    }
+
+    #[test]
+    fn telemetry_store_evicts_at_max_history() {
+        let mut store = TelemetryStore::default();
+        for i in 0..(MAX_HISTORY + 15) {
+            store.push(TelemetrySnapshot {
+                cpu_temp_c: i as u32,
+                ..Default::default()
+            });
+        }
+        assert_eq!(store.history.len(), MAX_HISTORY);
+        assert_eq!(store.latest.cpu_temp_c, (MAX_HISTORY + 14) as u32);
+        assert_eq!(store.history.front().unwrap().cpu_temp_c, 15);
     }
 }

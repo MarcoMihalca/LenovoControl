@@ -1,0 +1,69 @@
+name: Add / Verify Laptop Model
+description: Report a tested Lenovo model for the Compatibility table or request support for a new model
+title: "[Model]: "
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Help expand LOQControl's verified compatibility table!
+        Run `loq-control.exe --probe` in an elevated PowerShell/Command Prompt (or click **Copiază Raport** in the **Automatizări & Diagnostic** tab) and paste the output below.
+        **Privacy note:** `--probe` intentionally omits your laptop's serial number and personal paths.
+
+  - type: input
+    id: model_name
+    attributes:
+      label: Laptop Model Name
+      description: Commercial model name shown in Lenovo Vantage or Windows System Information.
+      placeholder: e.g. Lenovo Legion Slim 5 16APH8 / LOQ 15IRX9
+    validations:
+      required: true
+
+  - type: input
+    id: mtm_bios
+    attributes:
+      label: MTM / Product Code & BIOS Version
+      description: First 4 characters of MTM are enough (no need for full serial). Example: 82XT / LYCN50WW
+      placeholder: e.g. 82XT, BIOS LYCN50WW
+    validations:
+      required: true
+
+  - type: input
+    id: cpu_gpu
+    attributes:
+      label: CPU & GPU
+      placeholder: e.g. AMD Ryzen 7 7840HS + NVIDIA RTX 4060 Laptop GPU
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: working_features
+    attributes:
+      label: Which features worked on your laptop?
+      options:
+        - label: Power Modes (Quiet / Balanced / Performance / Custom) & Fn+Q sync
+        - label: Live Telemetry (CPU/GPU temp, Fan RPM, Battery, RAM, SSD)
+        - label: Custom Fan Curves & Full Speed toggle
+        - label: Custom Power Limits (CPU/GPU Wattage & Temp sliders)
+        - label: Battery Modes (Conservation / Rapid Charge / Night Charge) & Fn Lock
+        - label: GPU Working Mode (Hybrid / Hybrid-iGPU Only / Hybrid-Auto / dGPU MUX)
+        - label: Display Refresh Rate & Overdrive
+        - label: White Keyboard Backlight
+        - label: AC / Battery Automation & System Tray
+
+  - type: textarea
+    id: probe_output
+    attributes:
+      label: Hardware Probe Output (`loq-control.exe --probe`)
+      description: Paste the full output of `loq-control.exe --probe` here (contains no serial number).
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional Notes / Non-working Features
+      description: Mention any feature that behaved differently or was missing.
+    validations:
+      required: false

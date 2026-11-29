@@ -281,9 +281,9 @@ fn default_on_battery() -> PowerAutomationRule {
     PowerAutomationRule {
         enabled: true,
         power_mode: Some(PowerMode::Quiet),
-        refresh_rate_hz: Some(60),
-        overdrive: Some(false),
-        keyboard_brightness: Some(0),
+        refresh_rate_hz: None,
+        overdrive: None,
+        keyboard_brightness: None,
         disable_full_speed: true,
     }
 }
@@ -292,8 +292,8 @@ fn default_on_ac() -> PowerAutomationRule {
     PowerAutomationRule {
         enabled: true,
         power_mode: Some(PowerMode::Balanced),
-        refresh_rate_hz: Some(144),
-        overdrive: Some(true),
+        refresh_rate_hz: None,
+        overdrive: None,
         keyboard_brightness: None,
         disable_full_speed: false,
     }
@@ -355,9 +355,79 @@ impl Default for AppConfig {
     }
 }
 
+/// Rejects symlinks, junctions, and NTFS reparse points along the target path and all of its
+/// existing ancestors before privileged directory creation or file writes.
+pub fn reject_reparse_point(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        for candidate in path.ancestors() {
+            if candidate.as_os_str().is_empty() {
+                continue;
+            }
+            match fs::symlink_metadata(candidate) {
+                Ok(meta) => {
+                    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "Refusing elevated write through reparse point: {}",
+                                candidate.display()
+                            ),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+
+        let src_w: Vec<u16> = src
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            MoveFileExW(
+                PCWSTR(src_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+            .map_err(|e| std::io::Error::other(e.to_string()))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
+    }
+}
+
 impl AppConfig {
     pub fn config_path() -> Result<PathBuf, ConfigError> {
-        let dirs = ProjectDirs::from("io", "marco", "LOQControl")
+        let dirs = ProjectDirs::from("io", "loqcontrol", "LOQControl")
             .ok_or(ConfigError::NoConfigDir)?;
         Ok(dirs.config_dir().join("config.toml"))
     }
@@ -377,7 +447,7 @@ impl AppConfig {
 
     pub fn load() -> Result<Self, ConfigError> {
         let path = Self::config_path()?;
-        let content = fs::read_to_string(path)?;
+        let content = fs::read_to_string(&path)?;
         Ok(toml::from_str(&content)?)
     }
 
@@ -420,11 +490,33 @@ impl AppConfig {
 
     pub fn save(&self) -> Result<PathBuf, ConfigError> {
         let path = Self::config_path()?;
+        // Validate all existing ancestor directories BEFORE creating any missing directories
+        reject_reparse_point(&path)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        reject_reparse_point(&path)?;
         let serialized = toml::to_string_pretty(self)?;
-        fs::write(&path, serialized)?;
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = path.with_file_name(format!("config.{pid}.{nanos}.tmp"));
+        reject_reparse_point(&tmp_path)?;
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            f.write_all(serialized.as_bytes())?;
+            f.sync_all()?;
+        }
+        if let Err(err) = atomic_replace_file(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ConfigError::Io(err));
+        }
         Ok(path)
     }
 }
@@ -441,13 +533,44 @@ mod tests {
         assert_eq!(cfg, parsed);
         assert!(parsed.automation.run_on_startup);
         assert_eq!(parsed.automation.on_battery.power_mode, Some(PowerMode::Quiet));
-        assert_eq!(parsed.automation.on_ac.refresh_rate_hz, Some(144));
+        assert_eq!(parsed.automation.on_ac.refresh_rate_hz, None);
+        assert_eq!(parsed.automation.on_battery.refresh_rate_hz, None);
         assert_eq!(parsed.custom_presets.len(), 3);
 
         // Legacy config.toml without `run_on_startup` must default to `true`
         let legacy_auto = "[automation]\nenabled = true\n";
         let legacy_parsed: AppConfig = toml::from_str(legacy_auto).expect("parse legacy");
         assert!(legacy_parsed.automation.run_on_startup);
+    }
+
+    #[test]
+    fn config_path_uses_loqcontrol_org() {
+        let path = AppConfig::config_path().expect("config path");
+        let normalized = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        assert!(
+            normalized.ends_with("\\loqcontrol\\loqcontrol\\config\\config.toml")
+                || normalized.ends_with("\\loqcontrol\\config.toml"),
+            "unexpected config path layout: {normalized}"
+        );
+    }
+
+    #[test]
+    fn atomic_replace_overwrites_existing_destination() {
+        let dir = std::env::temp_dir().join(format!("loqcontrol_replace_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let dst = dir.join("config.toml");
+        let tmp1 = dir.join("tmp1.tmp");
+        let tmp2 = dir.join("tmp2.tmp");
+        fs::write(&tmp1, "first = 1\n").expect("write tmp1");
+        atomic_replace_file(&tmp1, &dst).expect("first replace");
+        assert_eq!(fs::read_to_string(&dst).expect("read first"), "first = 1\n");
+
+        fs::write(&tmp2, "second = 2\n").expect("write tmp2");
+        atomic_replace_file(&tmp2, &dst).expect("second replace over existing dst");
+        assert_eq!(fs::read_to_string(&dst).expect("read second"), "second = 2\n");
+
+        let _ = fs::remove_file(&dst);
+        let _ = fs::remove_dir(&dir);
     }
 
     #[test]

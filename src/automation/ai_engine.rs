@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +17,7 @@ use windows::Win32::System::Registry::{
     REG_SZ, REG_VALUE_TYPE,
 };
 
+use crate::config::reject_reparse_point;
 use crate::hardware::gamezone::{IntelligentOpEntry, PowerMode};
 use crate::hardware::telemetry::read_ac_online;
 use crate::hardware::HardwareController;
@@ -116,7 +117,7 @@ pub fn write_llt_ai_mode_if_present(enabled: bool) -> bool {
     let Some(path) = llt_balance_mode_path() else {
         return false;
     };
-    if !path.exists() {
+    if !path.exists() || reject_reparse_point(&path).is_err() {
         return false;
     }
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
@@ -203,8 +204,8 @@ pub fn normalize_exe_stem(name_or_path: &str) -> Option<String> {
 /// 3. Otherwise, no game is running (`None` -> SubMode `0`).
 pub fn match_running_game(
     running_stems: &HashSet<String>,
-    op_list: &HashMap<String, (String, u32)>,
-    game_store: &HashMap<String, String>,
+    op_list: &BTreeMap<String, (String, u32)>,
+    game_store: &BTreeMap<String, String>,
 ) -> Option<(u32, String)> {
     // Pass 1: firmware-tuned game list (gives optimal SubMode 1..4 per title)
     for (stem, (display_name, submode)) in op_list {
@@ -222,10 +223,10 @@ pub fn match_running_game(
 }
 
 /// Reads installed games from `HKCU\System\GameConfigStore\Children\*\MatchedExeFullPath`
-/// (exact native Rust equivalent of LLT's `GameConfigStoreDetector.cs`), filtering to executables
-/// that currently exist on disk.
-pub fn read_game_config_store() -> HashMap<String, String> {
-    let mut games = HashMap::new();
+/// (exact native Rust equivalent of LLT's `GameConfigStoreDetector.cs`), filtering to local
+/// executables that currently exist on disk (skipping UNC/network paths to avoid stalls).
+pub fn read_game_config_store() -> BTreeMap<String, String> {
+    let mut games = BTreeMap::new();
     let subkey_w: Vec<u16> = "System\\GameConfigStore\\Children\0"
         .encode_utf16()
         .collect();
@@ -309,7 +310,9 @@ pub fn read_game_config_store() -> HashMap<String, String> {
                         wide.pop();
                     }
                     let full_path = String::from_utf16_lossy(&wide);
-                    if !full_path.is_empty() && Path::new(&full_path).exists() {
+                    let is_network_path =
+                        full_path.starts_with("\\\\") || full_path.starts_with("//");
+                    if !full_path.is_empty() && !is_network_path && Path::new(&full_path).exists() {
                         if let Some(stem) = normalize_exe_stem(&full_path) {
                             let display = Path::new(&full_path)
                                 .file_name()
@@ -363,8 +366,8 @@ fn snapshot_running_process_stems() -> HashSet<String> {
     stems
 }
 
-fn build_op_list_map(entries: Vec<IntelligentOpEntry>) -> HashMap<String, (String, u32)> {
-    let mut map = HashMap::with_capacity(entries.len());
+fn build_op_list_map(entries: Vec<IntelligentOpEntry>) -> BTreeMap<String, (String, u32)> {
+    let mut map = BTreeMap::new();
     for entry in entries {
         if entry.submode == 0 {
             continue;
@@ -448,7 +451,12 @@ fn run_ai_engine_loop(
     }
 
     let op_list = build_op_list_map(hw.read_intelligent_op_list());
-    let mut game_store = read_game_config_store();
+    let mut game_store = if enabled.load(Ordering::Relaxed) {
+        read_game_config_store()
+    } else {
+        BTreeMap::new()
+    };
+    let mut store_loaded = enabled.load(Ordering::Relaxed);
     let mut last_store_refresh = Instant::now();
     let mut last_seen_llt_mtime = *last_written_llt_mtime.read();
 
@@ -472,13 +480,6 @@ fn run_ai_engine_loop(
     let mut last_enabled = enabled.load(Ordering::Relaxed);
 
     while !stop_flag.load(Ordering::Relaxed) {
-        // Refresh GameConfigStore periodically (catches newly launched games added by Windows Game Bar)
-        if last_store_refresh.elapsed() >= Duration::from_secs(30) {
-            game_store = read_game_config_store();
-            last_store_refresh = Instant::now();
-            status.write().game_store_count = game_store.len();
-        }
-
         // Two-way sync if user changed AIModeEnabled directly in Lenovo Legion Toolkit
         if let Some(disk_mtime) = llt_balance_mode_mtime() {
             let written_mtime = *last_written_llt_mtime.read();
@@ -499,6 +500,16 @@ fn run_ai_engine_loop(
 
         // Purely local checks first (zero WMI traffic when idle so Lenovo ACPI WMI never wakes dGPU!)
         let is_enabled = enabled.load(Ordering::Relaxed);
+
+        // Only scan Windows GameConfigStore when AI Engine is actually enabled
+        if is_enabled && (!store_loaded || last_store_refresh.elapsed() >= Duration::from_secs(30))
+        {
+            game_store = read_game_config_store();
+            store_loaded = true;
+            last_store_refresh = Instant::now();
+            status.write().game_store_count = game_store.len();
+        }
+
         let on_ac = read_ac_online();
         let power_mode = *shared_power_mode.read();
 
@@ -529,6 +540,8 @@ fn run_ai_engine_loop(
                 &shared_power_mode,
                 is_enabled,
                 on_ac,
+                &op_list,
+                &game_store,
                 matched,
                 &status,
             );
@@ -536,6 +549,9 @@ fn run_ai_engine_loop(
             last_on_ac = on_ac;
             last_enabled = is_enabled;
         } else {
+            last_power_mode = power_mode;
+            last_on_ac = on_ac;
+            last_enabled = is_enabled;
             let mut st = status.write();
             st.enabled = is_enabled;
             st.detected_game = matched.map(|(_, g)| g);
@@ -563,8 +579,9 @@ fn run_ai_engine_loop(
 }
 
 /// Pure transition guard matching Lenovo Legion Toolkit's event-driven `AIController.cs`:
-/// avoids calling `LENOVO_GAMEZONE_DATA` WMI methods on idle 2.5s ticks (which on LOQ 15APH8
-/// BIOS wakes the RTX 4060 from D3Cold sleep), syncing firmware ONLY on real state transitions.
+/// avoids calling `LENOVO_GAMEZONE_DATA` WMI methods on idle 2.5s ticks (which on Lenovo
+/// BIOSes can wake the dGPU from D3Cold sleep), syncing firmware ONLY on real state transitions
+/// and skipping WMI completely while AI Engine is disabled and SubMode is already 0.
 #[allow(clippy::too_many_arguments)]
 pub fn should_sync_ai_wmi(
     force_eval: bool,
@@ -577,24 +594,36 @@ pub fn should_sync_ai_wmi(
     desired_submode: u32,
     cached_submode: u32,
 ) -> bool {
+    if !is_enabled && cached_submode == 0 {
+        return false;
+    }
     if desired_submode != cached_submode {
         return true;
     }
     if is_enabled != last_enabled || on_ac != last_on_ac || power_mode != last_power_mode {
         return true;
     }
-    if force_eval && (cached_submode != 0 || (is_enabled && on_ac && power_mode == Some(PowerMode::Balanced) && desired_submode != 0)) {
+    if force_eval
+        && (cached_submode != 0
+            || (is_enabled
+                && on_ac
+                && power_mode == Some(PowerMode::Balanced)
+                && desired_submode != 0))
+    {
         return true;
     }
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_once(
     hw: &HardwareController,
     shared_power_mode: &RwLock<Option<PowerMode>>,
     is_enabled: bool,
     on_ac: bool,
-    matched: Option<(u32, String)>,
+    op_list: &BTreeMap<String, (String, u32)>,
+    game_store: &BTreeMap<String, String>,
+    pre_matched: Option<(u32, String)>,
     status: &RwLock<AiEngineStatus>,
 ) -> u32 {
     let power_mode = hw
@@ -613,7 +642,14 @@ fn evaluate_once(
 
     let current_submode = hw.get_intelligent_submode().unwrap_or(0);
 
-    let effective_match = if is_enabled && on_ac { matched } else { None };
+    let effective_match = if is_enabled && on_ac {
+        pre_matched.or_else(|| {
+            let running = snapshot_running_process_stems();
+            match_running_game(&running, op_list, game_store)
+        })
+    } else {
+        None
+    };
 
     let (final_submode, final_game) = match effective_match {
         Some((target_submode, game_name)) => {
@@ -704,7 +740,7 @@ mod tests {
                 submode: 2,
             },
         ]);
-        let mut store = HashMap::new();
+        let mut store = BTreeMap::new();
         store.insert("dota2".into(), "dota2.exe".into());
         store.insert("eldenring".into(), "eldenring.exe".into());
 
@@ -777,8 +813,36 @@ mod tests {
             0,
             0,
         ));
-        // User toggles AI Engine off -> triggers WMI sync
+        // User toggles AI Engine off while SubMode active -> triggers WMI reset
         assert!(should_sync_ai_wmi(
+            false,
+            false,
+            true,
+            true,
+            true,
+            Some(PowerMode::Balanced),
+            Some(PowerMode::Balanced),
+            0,
+            1,
+        ));
+    }
+
+    #[test]
+    fn ai_engine_skips_wmi_when_disabled_and_submode_zero() {
+        // When AI Engine is disabled and SubMode is already 0, neither AC changes nor power mode
+        // changes nor force_eval should trigger WMI traffic (never wake sleeping dGPU).
+        assert!(!should_sync_ai_wmi(
+            true,
+            false,
+            false,
+            false,
+            true,
+            Some(PowerMode::Quiet),
+            Some(PowerMode::Balanced),
+            0,
+            0,
+        ));
+        assert!(!should_sync_ai_wmi(
             false,
             false,
             true,

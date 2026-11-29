@@ -262,20 +262,26 @@ impl<'a> GameZone<'a> {
     }
 
     pub fn get_gpu_mode(&self) -> Option<GpuWorkingMode> {
-        let gsync = self.get_gsync_status().ok();
-        let igpu = self.get_igpu_mode_status().ok();
-
-        // Lenovo GameZone convention (verified from LenovoLegionToolkit HybridModeFeature):
-        // - GetGSyncStatus == 1 => GSyncState.On => dGPU Only (MUX)
-        // - GetGSyncStatus == 0 => GSyncState.Off => Hybrid mode, refined by GetIGPUModeStatus:
-        //     0 = Hybrid (Default), 1 = Hybrid-iGPU Only, 2 = Hybrid-Auto
-        match (gsync, igpu) {
-            (Some(1), _) => Some(GpuWorkingMode::DGpuOnly),
-            (_, Some(1)) => Some(GpuWorkingMode::HybridIGpuOnly),
-            (_, Some(2)) => Some(GpuWorkingMode::HybridAuto),
-            (Some(0), _) | (_, Some(0)) => Some(GpuWorkingMode::Hybrid),
-            _ => None,
+        let gsync_supported = self.call_get_u32("IsSupportGSync").unwrap_or(0) > 0;
+        let igpu_supported = self.call_get_u32("IsSupportIGPUMode").unwrap_or(0) > 0;
+        if !gsync_supported && !igpu_supported {
+            return None;
         }
+        let gsync = if gsync_supported {
+            self.get_gsync_status().ok()
+        } else {
+            None
+        };
+        let igpu = if igpu_supported {
+            self.get_igpu_mode_status().ok()
+        } else {
+            None
+        };
+        decode_gpu_mode(gsync, igpu, gsync_supported, igpu_supported)
+    }
+
+    pub fn get_touchpad_status(&self) -> Result<bool, WmiError> {
+        Ok(self.call_get_u32("GetTPStatus")? > 0)
     }
 
     /// Sends Lenovo's ACPI/BIOS dGPU presence handshake (`LENOVO_GAMEZONE_DATA::NotifyDGPUStatus`),
@@ -373,7 +379,9 @@ impl<'a> GameZone<'a> {
         let cur_igpu = self.get_igpu_mode_status().ok();
 
         let mut gsync_changed = false;
-        if cur_gsync != Some(target_gsync) {
+        // Only write SetGSyncStatus when the laptop actually exposes a MUX (cur_gsync is Some)
+        // and the current state differs from target — prevents errors on MUX-less IdeaPad/LOQ models.
+        if cur_gsync.is_some() && cur_gsync != Some(target_gsync) {
             self.call_set_u32("SetGSyncStatus", target_gsync)?;
             gsync_changed = true;
         }
@@ -390,6 +398,28 @@ impl<'a> GameZone<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// Decodes Lenovo GameZone GPU working mode from live `GetGSyncStatus` / `GetIGPUModeStatus`
+/// values gated by `IsSupportGSync` / `IsSupportIGPUMode` (returns `None` on iGPU-only models).
+pub fn decode_gpu_mode(
+    gsync: Option<u32>,
+    igpu: Option<u32>,
+    gsync_supported: bool,
+    igpu_supported: bool,
+) -> Option<GpuWorkingMode> {
+    if !gsync_supported && !igpu_supported {
+        return None;
+    }
+    let effective_gsync = if gsync_supported { gsync } else { None };
+    let effective_igpu = if igpu_supported { igpu } else { None };
+    match (effective_gsync, effective_igpu) {
+        (Some(1), _) => Some(GpuWorkingMode::DGpuOnly),
+        (_, Some(1)) => Some(GpuWorkingMode::HybridIGpuOnly),
+        (_, Some(2)) => Some(GpuWorkingMode::HybridAuto),
+        (Some(0), _) | (_, Some(0)) => Some(GpuWorkingMode::Hybrid),
+        _ => None,
     }
 }
 
@@ -412,5 +442,29 @@ mod tests {
         assert!(GpuWorkingMode::DGpuOnly.requires_reboot_from(GpuWorkingMode::Hybrid));
         assert!(GpuWorkingMode::Hybrid.requires_reboot_from(GpuWorkingMode::DGpuOnly));
         assert!(!GpuWorkingMode::HybridIGpuOnly.requires_reboot_from(GpuWorkingMode::Hybrid));
+    }
+
+    #[test]
+    fn gpu_mode_decoding_handles_muxless_and_igpu_only() {
+        // iGPU-only laptop: neither GSync nor iGPU mode supported -> None (never falsely Hybrid)
+        assert_eq!(decode_gpu_mode(Some(0), Some(0), false, false), None);
+        // MUX-less laptop with iGPU mode support only
+        assert_eq!(
+            decode_gpu_mode(None, Some(2), false, true),
+            Some(GpuWorkingMode::HybridAuto)
+        );
+        assert_eq!(
+            decode_gpu_mode(Some(1), Some(1), false, true),
+            Some(GpuWorkingMode::HybridIGpuOnly)
+        );
+        // Full MUX + iGPU mode laptop
+        assert_eq!(
+            decode_gpu_mode(Some(1), Some(0), true, true),
+            Some(GpuWorkingMode::DGpuOnly)
+        );
+        assert_eq!(
+            decode_gpu_mode(Some(0), Some(0), true, true),
+            Some(GpuWorkingMode::Hybrid)
+        );
     }
 }

@@ -1,5 +1,6 @@
 use egui::{RichText, Ui};
 
+use crate::hardware::compatibility::short_gpu_label;
 use crate::hardware::dgpu::DgpuPowerState;
 use crate::hardware::energy_drv::{AlwaysOnUsbMode, BatteryChargeMode};
 use crate::hardware::gamezone::GpuWorkingMode;
@@ -13,8 +14,13 @@ use crate::ui::theme::{
     ACCENT_QUIET, ACCENT_WARN, TEXT_MUTED, TEXT_PRIMARY,
 };
 
-const ENERGY_DRV_UNAVAILABLE_TIP: &str =
-    "Indisponibil: necesită driverul Lenovo ACPIVPC (EnergyDrv) și drepturi de Administrator (UAC).";
+fn energy_unavailable_tip(is_elevated: bool) -> &'static str {
+    if is_elevated {
+        "Indisponibil: driverul Lenovo ACPIVPC (EnergyDrv) nu a fost detectat pe acest dispozitiv."
+    } else {
+        "Indisponibil: necesită driverul Lenovo ACPIVPC (EnergyDrv) și drepturi de Administrator (UAC)."
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum HardwareUiAction {
@@ -48,6 +54,12 @@ pub fn render_hardware_tab(
     );
 
     let energy_avail = hw.energy_state.available;
+    let energy_tip = energy_unavailable_tip(hw.is_elevated);
+    let energy_sub_unavail = if hw.is_elevated {
+        "Driver ACPIVPC nedetectat pe acest sistem"
+    } else {
+        "Necesită driver ACPIVPC și drepturi de Administrator"
+    };
 
     // 1. Battery & EnergyDrv Card
     card_frame().show(ui, |ui| {
@@ -58,6 +70,8 @@ pub fn render_hardware_tab(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if energy_avail {
                     status_badge(ui, "ACPIVPC Conectat", ACCENT_OK);
+                } else if hw.is_elevated {
+                    status_badge(ui, "Driver ACPIVPC nedetectat", ACCENT_WARN);
                 } else {
                     status_badge(ui, "Necesită Administrator", ACCENT_WARN);
                 }
@@ -82,7 +96,7 @@ pub fn render_hardware_tab(
                             BatteryChargeMode::Normal => ACCENT_QUIET,
                         };
                         let resp = segmented_button(ui, mode.label(), selected, accent)
-                            .on_disabled_hover_text(ENERGY_DRV_UNAVAILABLE_TIP);
+                            .on_disabled_hover_text(energy_tip);
                         if resp.clicked() && !selected {
                             actions.push(HardwareUiAction::SetBatteryMode(mode));
                         }
@@ -139,7 +153,7 @@ pub fn render_hardware_tab(
         let night_supported = hw.energy_state.night_charge_enabled.is_some();
         let night_on = hw.energy_state.night_charge_enabled.unwrap_or(false);
         let night_sub = if !energy_avail {
-            "Necesită driver ACPIVPC (Administrator)"
+            energy_sub_unavail
         } else if !night_supported {
             "Raportat nesuportat de firmware-ul bateriei"
         } else if night_on {
@@ -169,46 +183,56 @@ pub fn render_hardware_tab(
         });
         ui.add_space(10.0);
 
+        let fn_supported = hw.energy_state.fn_lock.is_some();
         let fn_lock = hw.energy_state.fn_lock.unwrap_or(false);
+        let usb_supported = hw.energy_state.always_on_usb.is_some();
         let win_lock = hw.gamezone_state.win_key_locked;
         let tp_lock = hw.gamezone_state.touchpad_locked;
+        let win_supported = hw.gamezone_caps.win_key_supported;
+        let tp_supported = hw.gamezone_caps.touchpad_supported;
         let switches = [
             (
                 IconKind::Keyboard,
                 "Fn Lock",
                 if !energy_avail {
-                    "Necesită ACPIVPC (Administrator)"
+                    energy_sub_unavail
+                } else if !fn_supported {
+                    "Raportat nesuportat de firmware"
                 } else if fn_lock {
                     "Taste F1–F12 directe"
                 } else {
                     "Multimedia implicit"
                 },
                 fn_lock,
-                energy_avail,
+                energy_avail && fn_supported,
                 HardwareUiAction::SetFnLock(!fn_lock),
             ),
             (
                 IconKind::Lock,
                 "Win Key Lock",
-                if win_lock {
+                if !win_supported {
+                    "Nesuportat de BIOS"
+                } else if win_lock {
                     "Tasta Windows blocată"
                 } else {
                     "Activă"
                 },
                 win_lock,
-                true,
+                win_supported,
                 HardwareUiAction::SetWinKeyLock(!win_lock),
             ),
             (
                 IconKind::Lock,
                 "Touchpad Lock",
-                if tp_lock {
+                if !tp_supported {
+                    "Nesuportat de BIOS"
+                } else if tp_lock {
                     "Touchpad dezactivat"
                 } else {
                     "Activ"
                 },
                 tp_lock,
-                true,
+                tp_supported,
                 HardwareUiAction::SetTouchpadLock(!tp_lock),
             ),
         ];
@@ -227,13 +251,19 @@ pub fn render_hardware_tab(
         }
 
         ui.add_space(10.0);
+        let usb_avail = energy_avail && usb_supported;
+        let usb_tip = if !energy_avail {
+            energy_tip
+        } else {
+            "Indisponibil: firmware-ul nu a raportat starea Always-On USB."
+        };
         ui.horizontal_wrapped(|ui| {
             let usb_lbl = ui.label(RichText::new("Always-On USB").size(12.5).color(TEXT_MUTED));
-            if !energy_avail {
-                usb_lbl.on_hover_text(ENERGY_DRV_UNAVAILABLE_TIP);
+            if !usb_avail {
+                usb_lbl.on_hover_text(usb_tip);
             }
             ui.add_space(6.0);
-            ui.add_enabled_ui(energy_avail, |ui| {
+            ui.add_enabled_ui(usb_avail, |ui| {
                 well_frame().show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
@@ -245,7 +275,7 @@ pub fn render_hardware_tab(
                         ] {
                             let selected = cur_usb == Some(mode);
                             let resp = segmented_button(ui, mode.label(), selected, ACCENT_QUIET)
-                                .on_disabled_hover_text(ENERGY_DRV_UNAVAILABLE_TIP);
+                                .on_disabled_hover_text(usb_tip);
                             if resp.clicked() && !selected {
                                 actions.push(HardwareUiAction::SetAlwaysOnUsb(mode));
                             }
@@ -259,10 +289,24 @@ pub fn render_hardware_tab(
     ui.add_space(10.0);
 
     // 3. Display & GPU Working Mode
+    let dgpu = &telemetry.latest.dgpu;
+    let dgpu_short_name = dgpu
+        .name
+        .as_deref()
+        .map(short_gpu_label)
+        .filter(|s| !s.is_empty());
+    let gsync_supported = hw.gamezone_caps.gsync_supported;
+    let igpu_mode_supported = hw.gamezone_caps.igpu_mode_supported;
+    let gpu_mode_supported = gsync_supported || igpu_mode_supported;
     card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
             draw_icon(ui, IconKind::Monitor, 15.0, ACCENT_QUIET);
-            ui.label(strong_text("Display & Mod GPU (Hybrid / MUX)", 13.5, TEXT_PRIMARY));
+            let display_title = if gpu_mode_supported {
+                "Display & Mod GPU (Hybrid / MUX)"
+            } else {
+                "Display & Ecran"
+            };
+            ui.label(strong_text(display_title, 13.5, TEXT_PRIMARY));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("{}x{}", hw.display.width, hw.display.height))
@@ -280,88 +324,105 @@ pub fn render_hardware_tab(
             .spacing([12.0, 8.0])
             .show(ui, |ui| {
                 ui.label(RichText::new("Refresh Rate").size(12.5).color(TEXT_MUTED));
-                well_frame().show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        for &hz in &hw.display.supported_rates {
-                            let selected = hw.display.current_hz == hz;
-                            if segmented_button(ui, &format!("{hz} Hz"), selected, ACCENT_QUIET)
-                                .clicked()
-                                && !selected
-                            {
-                                actions.push(HardwareUiAction::SetRefreshRate(hz));
+                if hw.display.supported_rates.is_empty() {
+                    status_badge(ui, "Indisponibil", TEXT_MUTED);
+                } else {
+                    well_frame().show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            for &hz in &hw.display.supported_rates {
+                                let selected = hw.display.current_hz == hz;
+                                if segmented_button(ui, &format!("{hz} Hz"), selected, ACCENT_QUIET)
+                                    .clicked()
+                                    && !selected
+                                {
+                                    actions.push(HardwareUiAction::SetRefreshRate(hz));
+                                }
                             }
-                        }
+                        });
                     });
-                });
+                }
                 ui.end_row();
 
-                ui.label(RichText::new("Mod GPU").size(12.5).color(TEXT_MUTED));
-                well_frame().show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        let cur_gpu = hw.gamezone_state.gpu_mode;
-                        for mode in [
-                            GpuWorkingMode::Hybrid,
-                            GpuWorkingMode::HybridIGpuOnly,
-                            GpuWorkingMode::HybridAuto,
-                            GpuWorkingMode::DGpuOnly,
-                        ] {
-                            let selected = cur_gpu == Some(mode);
-                            let accent = if mode == GpuWorkingMode::DGpuOnly {
-                                ACCENT_PERFORMANCE
-                            } else {
-                                ACCENT_QUIET
-                            };
-                            let mode_tip = match mode {
-                                GpuWorkingMode::Hybrid => {
-                                    "Hybrid Mode: dGPU NVIDIA stă în D3Cold sleep (0 W) când nu rulează aplicații 3D și pornește automat la jocuri."
-                                }
-                                GpuWorkingMode::HybridIGpuOnly => {
-                                    "Hybrid-iGPU Only: deconectează complet dGPU NVIDIA de pe magistrala PCIe (0 W). Necesită lipsa unui monitor extern pe dGPU și închiderea aplicațiilor care țin placa activă."
-                                }
-                                GpuWorkingMode::HybridAuto => {
-                                    "Hybrid-Auto: deconectează automat dGPU doar pe baterie (DC) și îl reconectează automat când laptopul este pe încărcător (AC)."
-                                }
-                                GpuWorkingMode::DGpuOnly => {
-                                    "dGPU Only (MUX): conectează ecranul laptopului direct la RTX 4060 (necesită repornirea Windows)."
-                                }
-                            };
-                            let resp = ui
-                                .add_enabled_ui(!gpu_mode_switching, |ui| {
-                                    segmented_button(ui, mode.label(), selected, accent)
-                                })
-                                .inner
-                                .on_hover_text(mode_tip)
-                                .on_disabled_hover_text(
-                                    "Se aplică schimbarea modului GPU — așteaptă finalizarea operațiunii.",
-                                );
-                            if resp.clicked() && !selected {
-                                actions.push(HardwareUiAction::RequestGpuMode(mode));
+                if gpu_mode_supported {
+                    ui.label(RichText::new("Mod GPU").size(12.5).color(TEXT_MUTED));
+                    well_frame().show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            let cur_gpu = hw.gamezone_state.gpu_mode;
+                            let mut available_modes = vec![GpuWorkingMode::Hybrid];
+                            if igpu_mode_supported {
+                                available_modes.push(GpuWorkingMode::HybridIGpuOnly);
+                                available_modes.push(GpuWorkingMode::HybridAuto);
                             }
-                        }
+                            if gsync_supported {
+                                available_modes.push(GpuWorkingMode::DGpuOnly);
+                            }
+                            let dgpu_tip_target = dgpu_short_name
+                                .as_deref()
+                                .unwrap_or("placa video dedicată (dGPU)");
+                            for mode in available_modes {
+                                let selected = cur_gpu == Some(mode);
+                                let accent = if mode == GpuWorkingMode::DGpuOnly {
+                                    ACCENT_PERFORMANCE
+                                } else {
+                                    ACCENT_QUIET
+                                };
+                                let mode_tip = match mode {
+                                    GpuWorkingMode::Hybrid => {
+                                        "Hybrid Mode: dGPU NVIDIA stă în D3Cold sleep (0 W) când nu rulează aplicații 3D și pornește automat la jocuri.".to_string()
+                                    }
+                                    GpuWorkingMode::HybridIGpuOnly => {
+                                        "Hybrid-iGPU Only: deconectează complet dGPU NVIDIA de pe magistrala PCIe (0 W). Necesită lipsa unui monitor extern pe dGPU și închiderea aplicațiilor care țin placa activă.".to_string()
+                                    }
+                                    GpuWorkingMode::HybridAuto => {
+                                        "Hybrid-Auto: deconectează automat dGPU doar pe baterie (DC) și îl reconectează automat când laptopul este pe încărcător (AC).".to_string()
+                                    }
+                                    GpuWorkingMode::DGpuOnly => {
+                                        format!("dGPU Only (MUX): conectează ecranul laptopului direct la {dgpu_tip_target} (necesită repornirea Windows).")
+                                    }
+                                };
+                                let resp = ui
+                                    .add_enabled_ui(!gpu_mode_switching, |ui| {
+                                        segmented_button(ui, mode.label(), selected, accent)
+                                    })
+                                    .inner
+                                    .on_hover_text(mode_tip)
+                                    .on_disabled_hover_text(
+                                        "Se aplică schimbarea modului GPU — așteaptă finalizarea operațiunii.",
+                                    );
+                                if resp.clicked() && !selected {
+                                    actions.push(HardwareUiAction::RequestGpuMode(mode));
+                                }
+                            }
+                        });
                     });
-                });
-                ui.end_row();
+                    ui.end_row();
+                }
             });
 
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            draw_icon(ui, IconKind::Warning, 13.0, ACCENT_WARN);
-            ui.label(
-                RichText::new(
-                    "Trecerea către sau dinspre dGPU Only (MUX) necesită repornirea Windows pentru a intra în efect.",
-                )
-                .size(11.5)
-                .color(TEXT_MUTED),
-            );
-        });
+        if gsync_supported {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                draw_icon(ui, IconKind::Warning, 13.0, ACCENT_WARN);
+                ui.label(
+                    RichText::new(
+                        "Trecerea către sau dinspre dGPU Only (MUX) necesită repornirea Windows pentru a intra în efect.",
+                    )
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+                );
+            });
+        }
 
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(8.0);
+        let od_supported = hw.gamezone_caps.overdrive_supported;
         let od = hw.gamezone_state.overdrive;
-        let od_sub = if od {
+        let od_sub = if !od_supported {
+            "Raportat nesuportat de BIOS pentru acest ecran"
+        } else if od {
             "Timp de răspuns LCD accelerat — mai puțin ghosting și blur în jocuri rapide (Pornit)"
         } else {
             "Reduce timpul de răspuns al pixelilor LCD pentru mai puțin ghosting în jocuri rapide"
@@ -372,7 +433,7 @@ pub fn render_hardware_tab(
             "Overdrive Ecran",
             Some(od_sub),
             od,
-            true,
+            od_supported,
         ) {
             actions.push(HardwareUiAction::SetOverdrive(!od));
         }
@@ -381,53 +442,62 @@ pub fn render_hardware_tab(
     ui.add_space(10.0);
 
     // 4. Dedicated GPU (dGPU) Live State, Running Apps & Restart / Kill Controls
-    let dgpu = &telemetry.latest.dgpu;
+    let no_dgpu = !hw.capabilities.has_nvidia_dgpu && !dgpu.pnp_present;
     let is_mux_only = hw.gamezone_state.gpu_mode == Some(GpuWorkingMode::DGpuOnly);
     let killable_count = dgpu.processes.iter().filter(|p| p.killable).count();
-    let (dgpu_badge, dgpu_col, dgpu_desc) = match dgpu.state {
-        DgpuPowerState::PoweredOff => {
-            if !dgpu.pnp_present {
-                (
-                    "Oprit (iGPU Only)".to_string(),
-                    ACCENT_OK,
-                    "Placa video dedicată NVIDIA este deconectată electric (0 W consum).",
-                )
-            } else {
-                (
-                    "Oprit (D3 Sleep)".to_string(),
-                    ACCENT_OK,
-                    "Placa video dedicată este în sleep D3Cold (0 W) — nicio aplicație activă.",
-                )
+    let (dgpu_badge, dgpu_col, dgpu_desc) = if no_dgpu {
+        (
+            "Fără dGPU".to_string(),
+            TEXT_MUTED,
+            "Nu a fost detectată o placă video dedicată NVIDIA pe acest laptop.",
+        )
+    } else {
+        match dgpu.state {
+            DgpuPowerState::PoweredOff => {
+                if !dgpu.pnp_present {
+                    (
+                        "Oprit (iGPU Only)".to_string(),
+                        ACCENT_OK,
+                        "Placa video dedicată NVIDIA este deconectată electric (0 W consum).",
+                    )
+                } else {
+                    (
+                        "Oprit (D3 Sleep)".to_string(),
+                        ACCENT_OK,
+                        "Placa video dedicată este în sleep D3Cold (0 W) — nicio aplicație activă.",
+                    )
+                }
             }
+            DgpuPowerState::Inactive => (
+                "Inactiv (Fără aplicații)".to_string(),
+                ACCENT_QUIET,
+                "dGPU este alimentat (D0), dar nicio aplicație nu îl folosește. Poți folosi Restart dGPU dacă rămâne treaz.",
+            ),
+            DgpuPowerState::Active => (
+                format!("Activ ({} aplicații)", dgpu.processes.len()),
+                ACCENT_CUSTOM,
+                "Placa video dedicată rulează aplicațiile de mai jos. Oprește-le sau dă Restart dGPU pentru a economisi baterie.",
+            ),
+            DgpuPowerState::MonitorConnected => (
+                "Monitor extern conectat".to_string(),
+                ACCENT_WARN,
+                "Un monitor extern este conectat direct la ieșirea dGPU, deci placa rămâne activă.",
+            ),
         }
-        DgpuPowerState::Inactive => (
-            "Inactiv (Fără aplicații)".to_string(),
-            ACCENT_QUIET,
-            "dGPU este alimentat (D0), dar nicio aplicație nu îl folosește. Poți folosi Restart dGPU dacă rămâne treaz.",
-        ),
-        DgpuPowerState::Active => (
-            format!("Activ ({} aplicații)", dgpu.processes.len()),
-            ACCENT_CUSTOM,
-            "Placa video dedicată rulează aplicațiile de mai jos. Oprește-le sau dă Restart dGPU pentru a economisi baterie.",
-        ),
-        DgpuPowerState::MonitorConnected => (
-            "Monitor extern conectat".to_string(),
-            ACCENT_WARN,
-            "Un monitor extern este conectat direct la ieșirea dGPU, deci placa rămâne activă.",
-        ),
     };
 
     card_frame().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             draw_icon(ui, IconKind::Power, 15.0, dgpu_col);
-            ui.label(strong_text(
+            let card_title = if no_dgpu {
+                "Control dGPU".to_string()
+            } else {
                 format!(
                     "Control dGPU — {}",
-                    dgpu.name.as_deref().unwrap_or("NVIDIA GeForce RTX")
-                ),
-                13.5,
-                TEXT_PRIMARY,
-            ));
+                    dgpu.name.as_deref().unwrap_or("GPU Dedicat")
+                )
+            };
+            ui.label(strong_text(card_title, 13.5, TEXT_PRIMARY));
             status_badge(ui, &dgpu_badge, dgpu_col);
             if dgpu.active {
                 if let Some(t) = dgpu.temp_c {
@@ -441,133 +511,139 @@ pub fn render_hardware_tab(
 
         ui.add_space(4.0);
         ui.label(RichText::new(dgpu_desc).size(11.5).color(TEXT_MUTED));
-        ui.add_space(8.0);
+        if !no_dgpu {
+            ui.add_space(8.0);
 
-        ui.horizontal_wrapped(|ui| {
-            let kill_lbl = if killable_count > 0 {
-                format!("Oprește aplicații dGPU ({killable_count})")
-            } else {
-                "Oprește aplicații dGPU".to_string()
-            };
-            if icon_button(
-                ui,
-                IconKind::Power,
-                &kill_lbl,
-                if killable_count > 0 {
-                    Some(ACCENT_PERFORMANCE)
+            ui.horizontal_wrapped(|ui| {
+                let kill_lbl = if killable_count > 0 {
+                    format!("Oprește aplicații dGPU ({killable_count})")
                 } else {
-                    None
-                },
-                killable_count > 0 && !dgpu_restarting,
-            )
-            .on_hover_text(
-                "Închide toate aplicațiile utilizator care folosesc dGPU (procesele critice de sistem Windows sunt protejate).",
-            )
-            .clicked()
-            {
-                actions.push(HardwareUiAction::KillAllDgpuApps);
-            }
+                    "Oprește aplicații dGPU".to_string()
+                };
+                if icon_button(
+                    ui,
+                    IconKind::Power,
+                    &kill_lbl,
+                    if killable_count > 0 {
+                        Some(ACCENT_PERFORMANCE)
+                    } else {
+                        None
+                    },
+                    killable_count > 0 && !dgpu_restarting,
+                )
+                .on_hover_text(
+                    "Închide toate aplicațiile utilizator care folosesc dGPU (procesele critice de sistem Windows sunt protejate).",
+                )
+                .clicked()
+                {
+                    actions.push(HardwareUiAction::KillAllDgpuApps);
+                }
 
-            let can_restart = dgpu.pnp_present && !is_mux_only && !dgpu_restarting;
-            let restart_lbl = if dgpu_restarting {
-                "Se repornește dGPU..."
+                let can_restart = dgpu.pnp_present && !is_mux_only && !dgpu_restarting;
+                let restart_lbl = if dgpu_restarting {
+                    "Se repornește dGPU..."
+                } else {
+                    "Restart dGPU"
+                };
+                if icon_button(
+                    ui,
+                    IconKind::Refresh,
+                    restart_lbl,
+                    if can_restart { Some(ACCENT_QUIET) } else { None },
+                    can_restart,
+                )
+                .on_hover_text(if is_mux_only {
+                    "Indisponibil în modul dGPU Only (MUX) — placa NVIDIA controlează ecranul principal."
+                } else if !dgpu.pnp_present {
+                    "dGPU este deja oprit electric (Hybrid-iGPU Only)."
+                } else {
+                    "Dezactivează și reactivează placa NVIDIA (exact ca Legion Toolkit) pentru a elibera procesele blocate și a intra în D3 Sleep."
+                })
+                .clicked()
+                {
+                    actions.push(HardwareUiAction::RestartDgpu);
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            if dgpu.processes.is_empty() {
+                ui.label(
+                    RichText::new("Nicio aplicație nu rulează momentan pe placa video dedicată.")
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
             } else {
-                "Restart dGPU"
-            };
-            if icon_button(
-                ui,
-                IconKind::Refresh,
-                restart_lbl,
-                if can_restart { Some(ACCENT_QUIET) } else { None },
-                can_restart,
-            )
-            .on_hover_text(if is_mux_only {
-                "Indisponibil în modul dGPU Only (MUX) — placa NVIDIA controlează ecranul principal."
-            } else if !dgpu.pnp_present {
-                "dGPU este deja oprit electric (Hybrid-iGPU Only)."
-            } else {
-                "Dezactivează și reactivează placa NVIDIA (exact ca Legion Toolkit) pentru a elibera procesele blocate și a intra în D3 Sleep."
-            })
-            .clicked()
-            {
-                actions.push(HardwareUiAction::RestartDgpu);
-            }
-        });
-
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        if dgpu.processes.is_empty() {
-            ui.label(
-                RichText::new("Nicio aplicație nu rulează momentan pe placa video dedicată.")
-                    .size(11.5)
-                    .color(TEXT_MUTED),
-            );
-        } else {
-            ui.label(strong_text("Aplicații active pe dGPU:", 12.0, TEXT_PRIMARY));
-            ui.add_space(4.0);
-            egui::Grid::new("dgpu_processes_grid")
-                .striped(true)
-                .num_columns(4)
-                .min_col_width(56.0)
-                .spacing([14.0, 5.0])
-                .show(ui, |ui| {
-                    ui.label(RichText::new("Aplicație").size(11.0).color(TEXT_MUTED));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new("PID").size(11.0).color(TEXT_MUTED));
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new("VRAM").size(11.0).color(TEXT_MUTED));
-                    });
-                    ui.label(RichText::new("Acțiune").size(11.0).color(TEXT_MUTED));
-                    ui.end_row();
-
-                    for proc in &dgpu.processes {
-                        ui.label(strong_text(&proc.name, 12.0, TEXT_PRIMARY));
+                ui.label(strong_text("Aplicații active pe dGPU:", 12.0, TEXT_PRIMARY));
+                ui.add_space(4.0);
+                egui::Grid::new("dgpu_processes_grid")
+                    .striped(true)
+                    .num_columns(4)
+                    .min_col_width(56.0)
+                    .spacing([14.0, 5.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Aplicație").size(11.0).color(TEXT_MUTED));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(proc.pid.to_string())
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(TEXT_MUTED),
-                            );
+                            ui.label(RichText::new("PID").size(11.0).color(TEXT_MUTED));
                         });
-                        let vram_str = proc
-                            .vram_mb
-                            .map(|m| format!("{m} MB"))
-                            .unwrap_or_else(|| "—".into());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(vram_str)
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(TEXT_MUTED),
-                            );
+                            ui.label(RichText::new("VRAM").size(11.0).color(TEXT_MUTED));
                         });
-                        if proc.killable {
-                            let mut btn = ui.add_enabled(
-                                !dgpu_restarting,
-                                egui::Button::new(
-                                    RichText::new("Oprește").color(ACCENT_PERFORMANCE),
-                                )
-                                .small(),
-                            );
-                            if !dgpu_restarting {
-                                btn = btn.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            }
-                            if btn.clicked() {
-                                actions.push(HardwareUiAction::KillDgpuProcess {
-                                    pid: proc.pid,
-                                    name: proc.name.clone(),
-                                });
-                            }
-                        } else {
-                            status_badge(ui, "Sistem", TEXT_MUTED);
-                        }
+                        ui.label(RichText::new("Acțiune").size(11.0).color(TEXT_MUTED));
                         ui.end_row();
-                    }
-                });
+
+                        for proc in &dgpu.processes {
+                            ui.add(
+                                egui::Label::new(strong_text(&proc.name, 12.0, TEXT_PRIMARY))
+                                    .truncate(),
+                            )
+                            .on_hover_text(&proc.name);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(proc.pid.to_string())
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                            let vram_str = proc
+                                .vram_mb
+                                .map(|m| format!("{m} MB"))
+                                .unwrap_or_else(|| "—".into());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(vram_str)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                            if proc.killable {
+                                let mut btn = ui.add_enabled(
+                                    !dgpu_restarting,
+                                    egui::Button::new(
+                                        RichText::new("Oprește").color(ACCENT_PERFORMANCE),
+                                    )
+                                    .small(),
+                                );
+                                if !dgpu_restarting {
+                                    btn = btn.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                }
+                                if btn.clicked() {
+                                    actions.push(HardwareUiAction::KillDgpuProcess {
+                                        pid: proc.pid,
+                                        name: proc.name.clone(),
+                                    });
+                                }
+                            } else {
+                                status_badge(ui, "Sistem", TEXT_MUTED);
+                            }
+                            ui.end_row();
+                        }
+                    });
+            }
         }
     });
 

@@ -1,16 +1,16 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use egui::{Color32, CornerRadius, Frame, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
 
 use crate::config::AppConfig;
 use crate::hardware::gamezone::PowerMode;
 use crate::hardware::power_limits::PowerLimitSpec;
 use crate::hardware::FullHardwareSnapshot;
-use crate::ui::icons::{draw_icon, paint_icon, IconKind};
+use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    icon_button, mode_color, status_badge, strong_text, toggle_switch, well_frame, ACCENT_CUSTOM,
-    ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN, BG_HOVER, BG_WELL, BORDER_STRONG,
+    close_icon_button, icon_button, mode_color, status_badge, strong_text, toggle_switch,
+    well_frame, ACCENT_CUSTOM, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN, BG_WELL,
     BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
 };
 
@@ -41,7 +41,8 @@ pub fn render_custom_mode_editor(
     actions: &mut Vec<PowerLimitUiAction>,
 ) {
     let fs = hw.gamezone_state.fan_full_speed;
-    let fs_enabled = on_ac || fs;
+    let fs_supported = hw.capabilities.has_other_method || hw.gamezone_caps.fan_cooling_supported;
+    let fs_enabled = fs_supported && (on_ac || fs);
     let narrow_top = ui.available_width() < 560.0;
 
     // Top bar: Full Speed toggle + optional badges + Fan Curve shortcut (non-wrapping split)
@@ -50,14 +51,23 @@ pub fn render_custom_mode_editor(
             ui,
             IconKind::Fan,
             14.0,
-            if fs { ACCENT_PERFORMANCE } else { ACCENT_QUIET },
+            if fs {
+                ACCENT_PERFORMANCE
+            } else if fs_enabled {
+                ACCENT_QUIET
+            } else {
+                TEXT_MUTED
+            },
         );
-        ui.label(
-            RichText::new("Full Speed")
-                .size(12.5)
-                .strong()
-                .color(TEXT_PRIMARY),
-        );
+        ui.label(strong_text(
+            if !fs_supported {
+                "Full Speed (Indisponibil)"
+            } else {
+                "Full Speed"
+            },
+            12.5,
+            if fs_enabled { TEXT_PRIMARY } else { TEXT_MUTED },
+        ));
         if toggle_switch(ui, fs, fs_enabled).clicked() && fs_enabled {
             actions.push(PowerLimitUiAction::SetFullSpeed(!fs));
         }
@@ -305,13 +315,13 @@ fn render_bios_and_profiles_section(
                                 "Doar curbă".to_string()
                             };
                             ui.vertical(|ui| {
+                                ui.set_max_width(145.0);
                                 ui.spacing_mut().item_spacing.y = 0.0;
-                                ui.label(
-                                    RichText::new(&preset.name)
-                                        .size(12.0)
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
-                                );
+                                ui.add(
+                                    egui::Label::new(strong_text(&preset.name, 12.0, TEXT_PRIMARY))
+                                        .truncate(),
+                                )
+                                .on_hover_text(&preset.name);
                                 ui.label(
                                     RichText::new(summary)
                                         .monospace()
@@ -526,22 +536,19 @@ fn render_power_limit_sliders_section(
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     draw_icon(ui, IconKind::Warning, 15.0, ACCENT_WARN);
-                    ui.label(
-                        RichText::new(
-                            "Nu s-au detectat limite configurabile în LENOVO_CAPABILITY_DATA_01.",
-                        )
-                        .strong()
-                        .color(ACCENT_WARN),
-                    );
+                    ui.label(strong_text(
+                        "Nu s-au detectat limite configurabile în BIOS.",
+                        12.5,
+                        ACCENT_WARN,
+                    ));
                 });
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "Asigură-te că aplicația rulează cu drepturi de Administrator (UAC), apoi apasă Reîmprospătează.",
-                    )
-                    .size(12.0)
-                    .color(TEXT_MUTED),
-                );
+                let hint = if hw.is_elevated {
+                    "BIOS-ul acestui model nu expune limite de putere configurabile (Custom Power Limits). Poți folosi în continuare curba de ventilatoare Custom."
+                } else {
+                    "Asigură-te că aplicația rulează cu drepturi de Administrator (UAC), apoi apasă Reîmprospătează."
+                };
+                ui.label(RichText::new(hint).size(12.0).color(TEXT_MUTED));
             });
         return;
     }
@@ -597,8 +604,9 @@ fn render_power_limit_sliders_section(
         );
 
         ui.add_space(4.0);
+        let responsive_slider_w = (ui.available_width() * 0.44).clamp(140.0, 250.0);
         ui.horizontal(|ui| {
-            ui.spacing_mut().slider_width = 250.0;
+            ui.spacing_mut().slider_width = responsive_slider_w;
             let mut val = *entry;
             let slider = egui::Slider::new(&mut val, spec.min..=spec.max)
                 .step_by(spec.step.max(1) as f64)
@@ -648,33 +656,6 @@ fn render_power_limit_sliders_section(
             ui.add_space(5.0);
         }
     }
-}
-
-fn close_icon_button(ui: &mut Ui, tooltip: &str) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
-        let p = ui.painter();
-        if hovered {
-            p.rect_filled(rect, CornerRadius::same(4), BG_HOVER);
-            p.rect_stroke(
-                rect,
-                CornerRadius::same(4),
-                Stroke::new(1.0_f32, BORDER_STRONG),
-                egui::StrokeKind::Inside,
-            );
-        }
-        let icon_col = if hovered {
-            ACCENT_PERFORMANCE
-        } else {
-            TEXT_MUTED
-        };
-        let icon_rect = Rect::from_center_size(Pos2::new(rect.center().x, rect.center().y), Vec2::splat(11.0));
-        paint_icon(p, icon_rect, IconKind::Close, icon_col);
-    }
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tooltip)
 }
 
 /// Formats a rich hover preview listing the real BIOS power/thermal limits that will be loaded

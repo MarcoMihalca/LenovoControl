@@ -1,21 +1,26 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use parking_lot::RwLock;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE,
+};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+use windows::Win32::System::LibraryLoader::SetDllDirectoryW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, MessageBoxW, SetForegroundWindow, ShowWindow, MB_ICONERROR, MB_OK, SW_RESTORE,
+    FindWindowW, MessageBoxW, SetForegroundWindow, ShowWindowAsync, MB_ICONERROR, MB_OK,
+    SW_RESTORE, SW_SHOW,
 };
 
-use loq_control::config::AppConfig;
+use loq_control::config::{reject_reparse_point, AppConfig};
 use loq_control::hardware::telemetry::{spawn_telemetry_thread, TelemetryStore};
 use loq_control::hardware::{build_probe_report, HardwareController};
-use loq_control::tray::{generate_icon_rgba, uncloak_window_for_show};
+use loq_control::tray::{generate_icon_rgba, uncloak_window_for_show, MAIN_WINDOW_TITLE};
 use loq_control::ui::LoqApp;
 
 struct SingleInstanceGuard(HANDLE);
@@ -30,39 +35,101 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+fn focus_existing_instance() {
+    let title: Vec<u16> = MAIN_WINDOW_TITLE
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+            uncloak_window_for_show(hwnd);
+            let _ = ShowWindowAsync(hwnd, SW_SHOW);
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
 fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     let name: Vec<u16> = "Global\\LOQControl_SingleInstance_Mutex\0"
         .encode_utf16()
         .collect();
     unsafe {
-        let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr())).ok()?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let _ = CloseHandle(handle);
-            // Try bringing existing window to foreground
-            let title: Vec<u16> = "LOQControl — Lenovo LOQ 15APH8\0"
-                .encode_utf16()
-                .collect();
-            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
-                uncloak_window_for_show(hwnd);
-                let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_SHOW);
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
+        match CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
+            Ok(handle) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(handle);
+                    focus_existing_instance();
+                    return None;
+                }
+                Some(SingleInstanceGuard(handle))
             }
-            return None;
+            Err(err) => {
+                if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                    focus_existing_instance();
+                }
+                None
+            }
         }
-        Some(SingleInstanceGuard(handle))
     }
 }
 
+/// Replaces Windows user profile paths (`C:\Users\<name>\` or `C:/Users/<name>/`) with
+/// `C:\Users\<USER>\` so `crash.log` and error dialogs never leak the local username.
+fn scrub_user_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let rb = rest.as_bytes();
+        if rb.len() >= 9
+            && rb[0].is_ascii_alphabetic()
+            && rb[1] == b':'
+            && matches!(rb[2], b'\\' | b'/')
+            && rb[3..8].eq_ignore_ascii_case(b"users")
+            && matches!(rb[8], b'\\' | b'/')
+        {
+            let sep = rb[2] as char;
+            out.push(rb[0] as char);
+            out.push(':');
+            out.push(sep);
+            out.push_str("Users");
+            out.push(sep);
+            out.push_str("<USER>");
+            i += 9;
+            while i < bytes.len()
+                && !matches!(
+                    bytes[i],
+                    b'\\' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b':' | b')'
+                )
+            {
+                i += 1;
+            }
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 fn show_error_dialog(title: &str, msg: &str) {
+    let scrubbed = scrub_user_paths(msg);
     if let Ok(cfg_path) = AppConfig::config_path() {
         if let Some(dir) = cfg_path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::write(dir.join("crash.log"), msg);
+            let crash_path = dir.join("crash.log");
+            if reject_reparse_point(&crash_path).is_ok()
+                && std::fs::create_dir_all(dir).is_ok()
+                && reject_reparse_point(&crash_path).is_ok()
+            {
+                let _ = std::fs::write(&crash_path, &scrubbed);
+            }
         }
     }
     let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-    let msg_w: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+    let msg_w: Vec<u16> = scrubbed.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         MessageBoxW(
             None,
@@ -74,6 +141,12 @@ fn show_error_dialog(title: &str, msg: &str) {
 }
 
 fn main() -> eframe::Result<()> {
+    // Remove the current working directory from the Win32 DLL search order (prevents CWD DLL hijacking when elevated).
+    unsafe {
+        let empty = [0u16];
+        let _ = SetDllDirectoryW(PCWSTR(empty.as_ptr()));
+    }
+
     let args: Vec<String> = std::env::args().collect();
     let is_probe = args.iter().any(|a| a == "--probe");
     let start_minimized = args.iter().any(|a| a == "--minimized");
@@ -92,7 +165,10 @@ fn main() -> eframe::Result<()> {
         let report = build_probe_report();
         if let Some(pos) = args.iter().position(|a| a == "--out") {
             if let Some(path) = args.get(pos + 1) {
-                let _ = std::fs::write(path, &report);
+                let out_path = Path::new(path);
+                if reject_reparse_point(out_path).is_ok() {
+                    let _ = std::fs::write(out_path, &report);
+                }
             }
         }
         println!("{report}");
@@ -128,7 +204,7 @@ fn main() -> eframe::Result<()> {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let window_visible = Arc::new(AtomicBool::new(!start_min));
     let dgpu_force_refresh = Arc::new(AtomicBool::new(false));
-    let dgpu_nvml_paused = Arc::new(AtomicBool::new(false));
+    let dgpu_nvml_paused = Arc::new(AtomicUsize::new(0));
 
     let _tel_handle = spawn_telemetry_thread(
         Arc::clone(&telemetry),
@@ -148,7 +224,7 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("LOQControl — Lenovo LOQ 15APH8")
+            .with_title(MAIN_WINDOW_TITLE)
             .with_inner_size([1040.0, 680.0])
             .with_min_inner_size([860.0, 560.0])
             .with_visible(!start_min)
@@ -158,7 +234,7 @@ fn main() -> eframe::Result<()> {
 
     let stop_after = Arc::clone(&stop_flag);
     let res = eframe::run_native(
-        "LOQControl — Lenovo LOQ 15APH8",
+        MAIN_WINDOW_TITLE,
         native_options,
         Box::new(move |cc| {
             Ok(Box::new(LoqApp::new(

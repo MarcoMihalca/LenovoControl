@@ -1,0 +1,111 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --lib --locked
+
+      - name: Run Clippy (warnings as errors)
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Build release binary with remapped paths
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $repoRoot = (Get-Location).Path
+          $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$repoRoot=/src"
+          cargo build --release --locked
+
+      - name: Verify embedded UAC manifest and generate SHA-256 checksum
+        id: package
+        shell: pwsh
+        run: |
+          $exe = "target/release/loq-control.exe"
+          if (-not (Test-Path $exe)) {
+            Write-Error "Release binary not found at $exe"
+            exit 1
+          }
+
+          # Verify UAC requireAdministrator manifest is embedded in the PE binary
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exe))
+          $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+          if ($ascii -notmatch 'requireAdministrator') {
+            Write-Error "Embedded UAC requireAdministrator manifest not found in $exe"
+            exit 1
+          }
+          Write-Host "Verified embedded UAC requireAdministrator manifest."
+
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item $exe "release-assets/loq-control.exe"
+
+          $hash = (Get-FileHash "release-assets/loq-control.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  loq-control.exe" | Set-Content -Path "release-assets/SHA256SUMS.txt" -NoNewline -Encoding ascii
+          "`n" | Add-Content -Path "release-assets/SHA256SUMS.txt" -NoNewline -Encoding ascii
+
+          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "SHA-256: $hash"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: loq-control-windows-x64
+          path: |
+            release-assets/loq-control.exe
+            release-assets/SHA256SUMS.txt
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/loq-control.exe
+            release-assets/SHA256SUMS.txt
+          generate_release_notes: true
+          body: |
+            ## Downloads
+
+            - **`loq-control.exe`** — Portable Windows x64 executable (no installation or Rust toolchain required).
+            - **`SHA256SUMS.txt`** — SHA-256 checksum for integrity verification.
+
+            ### SHA-256 Checksum
+            ```text
+            ${{ steps.package.outputs.sha256 }}  loq-control.exe
+            ```
+
+            Verify in PowerShell after downloading:
+            ```powershell
+            (Get-FileHash .\loq-control.exe -Algorithm SHA256).Hash.ToLower()
+            ```
+
+            ### About Windows SmartScreen (Unsigned Binary)
+            This executable is **not signed with a paid EV code-signing certificate**, so Windows Defender SmartScreen may display *"Windows protected your PC"* on first launch. This is expected for independent open-source releases.
+
+            - The binary attached here is compiled transparently from this exact git tag inside **GitHub Actions** (you can inspect the public build log in the **Actions** tab).
+            - Compare the SHA-256 checksum above with your downloaded file before clicking **More info -> Run anyway**, or build from source with `cargo build --release`.
+
+            ### License & Credits
+            Released under **GNU GPL-3.0-or-later**. Hardware WMI/ACPIVPC documentation builds on the open-source research of [Lenovo Legion Toolkit](https://github.com/BartoszCichecki/LenovoLegionToolkit) (GPL-3.0) and [LenovoLegionLinux](https://github.com/johnfanv2/LenovoLegionLinux) (GPL-2.0).

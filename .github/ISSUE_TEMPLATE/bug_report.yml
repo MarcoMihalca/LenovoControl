@@ -1,0 +1,55 @@
+name: Bug Report
+description: Report an issue, crash, or unexpected behavior in LOQControl
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! Please fill in the details below so we can diagnose it quickly.
+        **Privacy reminder:** Never paste your laptop's serial number or personal Windows file paths. (`loq-control.exe --probe` automatically omits serial numbers.)
+
+  - type: input
+    id: laptop_model
+    attributes:
+      label: Laptop Model & BIOS Version
+      description: Example: Lenovo LOQ 15APH8 (82XT), BIOS LYCN50WW
+      placeholder: Lenovo Legion / LOQ model + BIOS version
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: LOQControl Version & Windows Version
+      placeholder: e.g. v0.1.0 on Windows 11 24H2
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open LOQControl...
+        2. Switch to ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: probe_output
+    attributes:
+      label: Diagnostic Output (Optional)
+      description: You can paste the output of `loq-control.exe --probe` or the Diagnostic panel (serial numbers are automatically excluded).
+      render: text
+    validations:
+      required: false

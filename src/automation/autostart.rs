@@ -1,10 +1,80 @@
+use std::io::Write;
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::Command;
 
 use thiserror::Error;
 
+use crate::config::reject_reparse_point;
+
 const TASK_NAME: &str = r"\LOQControl_AutoStart";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn known_folder_path(folder_id: &windows::core::GUID) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+
+    unsafe {
+        let pwstr = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None).ok()?;
+        let slice = pwstr.as_wide();
+        let path = PathBuf::from(OsString::from_wide(slice));
+        CoTaskMemFree(Some(pwstr.0.cast()));
+        if path.is_absolute() {
+            Some(path)
+        } else {
+            None
+        }
+    }
+}
+
+/// Resolves an absolute binary path under the OS-verified `System32` directory via
+/// `SHGetKnownFolderPath(FOLDERID_System)` so elevated processes never trust `PATH`,
+/// the current working directory, or the caller-controlled `SystemRoot` environment variable.
+pub fn system32_exe(name: &str) -> PathBuf {
+    use windows::Win32::UI::Shell::FOLDERID_System;
+    let sys_dir =
+        known_folder_path(&FOLDERID_System).unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"));
+    sys_dir.join(name)
+}
+
+fn decode_schtasks_output(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn current_user_id() -> Option<String> {
+    let user = std::env::var("USERNAME").ok()?;
+    let user = user.trim();
+    if user.is_empty() {
+        return None;
+    }
+    if let Ok(domain) = std::env::var("USERDOMAIN") {
+        let domain = domain.trim();
+        if !domain.is_empty() {
+            return Some(format!("{domain}\\{user}"));
+        }
+    }
+    Some(user.to_string())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutostartMode {
@@ -36,7 +106,7 @@ pub fn is_autostart_enabled() -> bool {
 }
 
 fn query_task_xml() -> Option<String> {
-    let output = Command::new("schtasks")
+    let output = Command::new(system32_exe("schtasks.exe"))
         .args(["/Query", "/TN", TASK_NAME, "/XML"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -44,7 +114,7 @@ fn query_task_xml() -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    Some(decode_schtasks_output(&output.stdout))
 }
 
 pub fn parse_autostart_mode_from_xml(xml: &str) -> AutostartMode {
@@ -79,25 +149,35 @@ fn xml_escape(input: &str) -> String {
 
 /// Builds a Task Scheduler 1.2 XML definition that runs elevated (`HighestAvailable`) at user
 /// logon **even on battery** (`DisallowStartIfOnBatteries=false`, `StopIfGoingOnBatteries=false`)
-/// and with no execution timeout (`PT0S`).
-pub fn build_task_xml(exe_path: &str, minimized: bool) -> String {
+/// and with no execution timeout (`PT0S`), optionally pinned to a specific Windows user/SID.
+pub fn build_task_xml_for_user(exe_path: &str, minimized: bool, user_id: Option<&str>) -> String {
     let escaped_exe = xml_escape(exe_path);
     let args_tag = if minimized {
         "\r\n      <Arguments>--minimized</Arguments>"
     } else {
         ""
     };
+    let trigger_user_tag = user_id
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(|u| format!("\r\n      <UserId>{}</UserId>", xml_escape(u)))
+        .unwrap_or_default();
+    let principal_user_tag = user_id
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(|u| format!("      <UserId>{}</UserId>\r\n", xml_escape(u)))
+        .unwrap_or_default();
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
 <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
   <Triggers>\r\n\
     <LogonTrigger>\r\n\
-      <Enabled>true</Enabled>\r\n\
+      <Enabled>true</Enabled>{trigger_user_tag}\r\n\
     </LogonTrigger>\r\n\
   </Triggers>\r\n\
   <Principals>\r\n\
     <Principal id=\"Author\">\r\n\
-      <LogonType>InteractiveToken</LogonType>\r\n\
+{principal_user_tag}      <LogonType>InteractiveToken</LogonType>\r\n\
       <RunLevel>HighestAvailable</RunLevel>\r\n\
     </Principal>\r\n\
   </Principals>\r\n\
@@ -122,6 +202,10 @@ pub fn build_task_xml(exe_path: &str, minimized: bool) -> String {
     )
 }
 
+pub fn build_task_xml(exe_path: &str, minimized: bool) -> String {
+    build_task_xml_for_user(exe_path, minimized, current_user_id().as_deref())
+}
+
 fn encode_utf16le_bom(s: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(2 + s.len() * 2);
     bytes.extend_from_slice(&[0xFF, 0xFE]);
@@ -129,6 +213,13 @@ fn encode_utf16le_bom(s: &str) -> Vec<u8> {
         bytes.extend_from_slice(&unit.to_le_bytes());
     }
     bytes
+}
+
+fn secure_xml_staging_dir() -> PathBuf {
+    use windows::Win32::UI::Shell::FOLDERID_ProgramData;
+    let base = known_folder_path(&FOLDERID_ProgramData)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join("LOQControl")
 }
 
 /// Upgrades an older `\LOQControl_AutoStart` task created with default `schtasks /Create` flags
@@ -150,9 +241,10 @@ pub fn upgrade_legacy_task_if_needed() {
 }
 
 pub fn set_autostart_mode(mode: AutostartMode) -> Result<(), AutostartError> {
+    let schtasks = system32_exe("schtasks.exe");
     match mode {
         AutostartMode::Disabled => {
-            let output = Command::new("schtasks")
+            let output = Command::new(&schtasks)
                 .args(["/Delete", "/TN", TASK_NAME, "/F"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output()?;
@@ -164,10 +256,29 @@ pub fn set_autostart_mode(mode: AutostartMode) -> Result<(), AutostartError> {
         AutostartMode::Normal | AutostartMode::Minimized => {
             let exe = std::env::current_exe()?;
             let xml = build_task_xml(&exe.to_string_lossy(), mode == AutostartMode::Minimized);
-            let temp_path = std::env::temp_dir().join("loq_control_autostart_task.xml");
-            std::fs::write(&temp_path, encode_utf16le_bom(&xml))?;
 
-            let output = Command::new("schtasks")
+            let stage_dir = secure_xml_staging_dir();
+            // Validate all existing ancestors BEFORE creating the staging directory
+            reject_reparse_point(&stage_dir)?;
+            std::fs::create_dir_all(&stage_dir)?;
+            reject_reparse_point(&stage_dir)?;
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let temp_path = stage_dir.join(format!("autostart_{pid}_{nanos}.xml"));
+            reject_reparse_point(&temp_path)?;
+            {
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&temp_path)?;
+                f.write_all(&encode_utf16le_bom(&xml))?;
+                f.sync_all()?;
+            }
+
+            let output = Command::new(&schtasks)
                 .args([
                     "/Create",
                     "/TN",
@@ -204,14 +315,32 @@ mod tests {
 
     #[test]
     fn builds_and_parses_battery_safe_task_xml() {
-        let min_xml = build_task_xml(r"C:\Apps\loq-control.exe", true);
+        let min_xml = build_task_xml_for_user(r"C:\Apps\loq-control.exe", true, None);
         assert!(min_xml.contains("<Arguments>--minimized</Arguments>"));
         assert!(min_xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
         assert!(min_xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
         assert_eq!(parse_autostart_mode_from_xml(&min_xml), AutostartMode::Minimized);
 
-        let norm_xml = build_task_xml(r"C:\Apps\loq-control.exe", false);
+        let norm_xml = build_task_xml_for_user(r"C:\Apps\loq-control.exe", false, None);
         assert!(!norm_xml.contains("--minimized"));
         assert_eq!(parse_autostart_mode_from_xml(&norm_xml), AutostartMode::Normal);
+    }
+
+    #[test]
+    fn system32_schtasks_path_is_absolute_and_task_xml_pins_user() {
+        let path = system32_exe("schtasks.exe");
+        assert!(path.is_absolute(), "expected absolute path, got {path:?}");
+        let lowered = path.to_string_lossy().to_ascii_lowercase();
+        assert!(lowered.ends_with(r"\system32\schtasks.exe"), "path={lowered}");
+
+        let xml = build_task_xml_for_user(
+            r"C:\Program Files\LOQControl\loq-control.exe",
+            true,
+            Some(r"PC\Alice"),
+        );
+        assert!(xml.contains(r"<UserId>PC\Alice</UserId>"));
+
+        let utf16 = encode_utf16le_bom(&xml);
+        assert_eq!(decode_schtasks_output(&utf16), xml);
     }
 }

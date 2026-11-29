@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nvml_wrapper::enums::device::UsedGpuMemory;
 use nvml_wrapper::Device;
@@ -25,7 +25,10 @@ use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+};
 
 /// High-level live power & workload state of the NVIDIA discrete GPU (dGPU).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -85,6 +88,9 @@ pub fn is_protected_system_process(pid: u32, name: &str) -> bool {
         return true;
     }
     let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.starts_with("pid ") {
+        return true;
+    }
     matches!(
         lower.as_str(),
         "system"
@@ -95,6 +101,7 @@ pub fn is_protected_system_process(pid: u32, name: &str) -> bool {
             | "winlogon.exe"
             | "services.exe"
             | "lsass.exe"
+            | "lsaiso.exe"
             | "svchost.exe"
             | "dwm.exe"
             | "explorer.exe"
@@ -102,6 +109,12 @@ pub fn is_protected_system_process(pid: u32, name: &str) -> bool {
             | "taskhostw.exe"
             | "fontdrvhost.exe"
             | "audiodg.exe"
+            | "conhost.exe"
+            | "runtimebroker.exe"
+            | "msmpeng.exe"
+            | "securityhealthservice.exe"
+            | "wudfhost.exe"
+            | "amdrsserv.exe"
             | "shellexperiencehost.exe"
             | "startmenuexperiencehost.exe"
             | "searchhost.exe"
@@ -169,11 +182,15 @@ fn probe_dev_inst_power(dev_inst: u32) -> Option<DgpuPnpPower> {
 #[derive(Debug, Default)]
 pub struct DgpuPnpMonitor {
     cached: Option<(String, u32)>,
+    last_miss: Option<Instant>,
 }
 
 impl DgpuPnpMonitor {
     pub fn new() -> Self {
-        Self { cached: None }
+        Self {
+            cached: None,
+            last_miss: None,
+        }
     }
 
     pub fn probe(&mut self, force_rescan: bool) -> Option<DgpuPnpInfo> {
@@ -187,14 +204,24 @@ impl DgpuPnpMonitor {
                     });
                 }
                 self.cached = None;
+            } else if self
+                .last_miss
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+            {
+                // Back off SetupDi enumeration when no NVIDIA dGPU is present (iGPU-only / Hybrid-iGPU Only)
+                return None;
             }
         } else {
             self.cached = None;
+            self.last_miss = None;
         }
 
         let info = probe_nvidia_pnp();
         if let Some(ref i) = info {
             self.cached = Some((i.instance_id.clone(), i.dev_inst));
+            self.last_miss = None;
+        } else {
+            self.last_miss = Some(Instant::now());
         }
         info
     }
@@ -242,7 +269,8 @@ pub fn is_dgpu_display_interface_available() -> bool {
                 continue;
             }
 
-            let mut buf = vec![0u8; needed as usize];
+            let mut buf = vec![0u32; (needed as usize).div_ceil(size_of::<u32>())];
+            let byte_len = buf.len() * size_of::<u32>();
             let detail_ptr = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
             (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
             // Always fetch the matching SP_DEVINFO_DATA directly from this interface so an errored
@@ -265,7 +293,7 @@ pub fn is_dgpu_display_interface_available() -> bool {
             }
 
             let path_ptr = &(*detail_ptr).DevicePath as *const u16;
-            let max_chars = buf.len().saturating_sub(4) / 2;
+            let max_chars = byte_len.saturating_sub(4) / 2;
             let mut len = 0usize;
             while len < max_chars && *path_ptr.add(len) != 0 {
                 len += 1;
@@ -437,7 +465,8 @@ pub fn collect_nvml_processes(dev: &Device<'_>) -> Vec<DgpuProcess> {
     out
 }
 
-/// Terminates a single user process holding the dGPU.
+/// Terminates a single user process holding the dGPU after verifying that the live process image
+/// basename for `pid` still matches `name` (prevents PID-reuse TOCTOU kills when elevated).
 pub fn kill_process_by_pid(pid: u32, name: &str) -> Result<(), String> {
     if is_protected_system_process(pid, name) {
         return Err(format!(
@@ -445,8 +474,44 @@ pub fn kill_process_by_pid(pid: u32, name: &str) -> Result<(), String> {
         ));
     }
     unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE, false, pid)
-            .map_err(|e| format!("Nu am putut deschide '{name}' (PID {pid}): {e}"))?;
+        let handle = OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
+        .map_err(|e| format!("Nu am putut deschide '{name}' (PID {pid}): {e}"))?;
+
+        let mut img_buf = [0u16; 520];
+        let mut img_len = img_buf.len() as u32;
+        let query_ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(img_buf.as_mut_ptr()),
+            &mut img_len,
+        )
+        .is_ok();
+        if !query_ok || img_len == 0 {
+            let _ = CloseHandle(handle);
+            return Err(format!(
+                "Nu s-a putut verifica identitatea procesului '{name}' (PID {pid}) înainte de oprire."
+            ));
+        }
+
+        let full_path = String::from_utf16_lossy(&img_buf[..img_len as usize]);
+        let live_basename = full_path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&full_path)
+            .trim();
+        if !live_basename.eq_ignore_ascii_case(name.trim())
+            || is_protected_system_process(pid, live_basename)
+        {
+            let _ = CloseHandle(handle);
+            return Err(format!(
+                "PID {pid} aparține acum altui proces ('{live_basename}'), oprirea a fost anulată."
+            ));
+        }
+
         let res = TerminateProcess(handle, 1);
         let _ = CloseHandle(handle);
         res.map_err(|e| format!("Nu am putut opri '{name}' (PID {pid}): {e}"))
@@ -609,5 +674,18 @@ mod tests {
         ));
         assert!(!is_protected_system_process(99999, "Discord.exe"));
         assert!(!is_protected_system_process(99998, "Cyberpunk2077.exe"));
+    }
+
+    #[test]
+    fn unresolved_pid_and_system_services_are_not_killable() {
+        assert!(is_protected_system_process(1234, "PID 1234"));
+        assert!(is_protected_system_process(1235, ""));
+        assert!(is_protected_system_process(1236, "lsaiso.exe"));
+        assert!(is_protected_system_process(1237, "MsMpEng.exe"));
+        assert!(is_protected_system_process(1238, "SecurityHealthService.exe"));
+        assert!(is_protected_system_process(1239, "RuntimeBroker.exe"));
+        assert!(is_protected_system_process(1240, "conhost.exe"));
+        assert!(is_protected_system_process(1241, "AMDRSServ.exe"));
+        assert!(is_protected_system_process(1242, "WUDFHost.exe"));
     }
 }

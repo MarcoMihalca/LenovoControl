@@ -3,7 +3,7 @@ pub mod autostart;
 
 use crate::config::{AutomationConfig, PowerAutomationRule};
 use crate::hardware::gamezone::PowerMode;
-use crate::hardware::HardwareController;
+use crate::hardware::{FullHardwareSnapshot, HardwareController};
 
 /// Returns a battery-safe fallback `PowerMode` when the laptop is running on battery (`!on_ac`)
 /// but Lenovo BIOS WMI `GetSmartFanMode()` is still stuck reporting an AC-only mode
@@ -56,13 +56,15 @@ pub fn select_rule(
 pub fn apply_power_source_rule(
     cfg: &AutomationConfig,
     hw: &HardwareController,
+    snap: &FullHardwareSnapshot,
     on_ac: bool,
 ) -> Option<AutomationSummary> {
     let (trigger, rule) = select_rule(cfg, on_ac)?;
     let mut actions = Vec::new();
     let mut errors = Vec::new();
 
-    if rule.disable_full_speed {
+    let fs_supported = snap.capabilities.has_other_method || snap.gamezone_caps.fan_cooling_supported;
+    if rule.disable_full_speed && fs_supported {
         match hw.set_fan_full_speed(false) {
             Ok(_) => actions.push("Full Speed -> Oprit".into()),
             Err(e) => errors.push(format!("Full Speed: {e}")),
@@ -70,31 +72,41 @@ pub fn apply_power_source_rule(
     }
 
     if let Some(mode) = rule.power_mode {
-        match hw.set_power_mode(mode) {
-            Ok(actual) => actions.push(format!("Power Mode -> {}", actual.label())),
-            Err(e) => errors.push(format!("Power Mode: {e}")),
+        if snap.gamezone_caps.smart_fan_supported {
+            match hw.set_power_mode(mode) {
+                Ok(actual) => actions.push(format!("Power Mode -> {}", actual.label())),
+                Err(e) => errors.push(format!("Power Mode: {e}")),
+            }
         }
     }
 
     if let Some(hz) = rule.refresh_rate_hz {
-        match hw.set_refresh_rate(hz) {
-            Ok(()) => actions.push(format!("Refresh Rate -> {hz} Hz")),
-            Err(e) => errors.push(format!("Refresh Rate: {e}")),
+        if snap.display.supported_rates.contains(&hz) {
+            match hw.set_refresh_rate(hz) {
+                Ok(()) => actions.push(format!("Refresh Rate -> {hz} Hz")),
+                Err(e) => errors.push(format!("Refresh Rate: {e}")),
+            }
         }
     }
 
     if let Some(od) = rule.overdrive {
-        match hw.set_overdrive(od) {
-            Ok(()) => actions.push(format!("Overdrive -> {}", if od { "Pornit" } else { "Oprit" })),
-            Err(e) => errors.push(format!("Overdrive: {e}")),
+        if snap.gamezone_caps.overdrive_supported {
+            match hw.set_overdrive(od) {
+                Ok(()) => {
+                    actions.push(format!("Overdrive -> {}", if od { "Pornit" } else { "Oprit" }))
+                }
+                Err(e) => errors.push(format!("Overdrive: {e}")),
+            }
         }
     }
 
     if let Some(level) = rule.keyboard_brightness {
-        let target = crate::hardware::lighting::WhiteKeyboardBacklight::from_level_index(level);
-        match hw.set_keyboard_backlight(target) {
-            Ok(actual) => actions.push(format!("Lumină tastatură -> {}", actual.label())),
-            Err(e) => errors.push(format!("Tastatură: {e}")),
+        if snap.keyboard_backlight.supported {
+            let target = crate::hardware::lighting::WhiteKeyboardBacklight::from_level_index(level);
+            match hw.set_keyboard_backlight(target) {
+                Ok(actual) => actions.push(format!("Lumină tastatură -> {}", actual.label())),
+                Err(e) => errors.push(format!("Tastatură: {e}")),
+            }
         }
     }
 
@@ -116,12 +128,12 @@ mod tests {
         let (label_dc, rule_dc) = select_rule(&cfg, false).expect("dc rule");
         assert_eq!(label_dc, "Pe Baterie (DC)");
         assert_eq!(rule_dc.power_mode, Some(PowerMode::Quiet));
-        assert_eq!(rule_dc.refresh_rate_hz, Some(60));
+        assert_eq!(rule_dc.refresh_rate_hz, None);
 
         let (label_ac, rule_ac) = select_rule(&cfg, true).expect("ac rule");
         assert_eq!(label_ac, "Pe Încărcător (AC)");
         assert_eq!(rule_ac.power_mode, Some(PowerMode::Balanced));
-        assert_eq!(rule_ac.refresh_rate_hz, Some(144));
+        assert_eq!(rule_ac.refresh_rate_hz, None);
 
         cfg.enabled = false;
         assert!(select_rule(&cfg, true).is_none());

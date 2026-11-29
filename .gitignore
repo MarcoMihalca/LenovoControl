@@ -1,5 +1,14 @@
 /target
 *.log
 *.exe
+*.pdb
+*.dmp
+*.bak
+*.old
 probe_report.txt
-
+config.toml
+docs/superpowers/
+.vscode/
+.idea/
+.env
+.env.*
