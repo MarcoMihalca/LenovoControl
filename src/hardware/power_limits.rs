@@ -195,13 +195,16 @@ pub fn extract_bios_mode_presets(
 }
 
 pub fn read_power_limits(wmi: &WmiClient) -> Result<Vec<PowerLimitSpec>, WmiError> {
-    Ok(read_power_limits_and_presets(wmi)?.0)
+    Ok(read_power_limits_and_presets(wmi, false)?.0)
 }
 
 /// Reads both the Custom-mode tunable power/temperature limits AND the real BIOS default values
 /// for Quiet (`0x01`), Balanced (`0x02`), and Performance (`0x03`) in a single WMI pass.
+/// When `dgpu_awake == false`, skips `GetFeatureValue` for GPU capability IDs (`0x02xx`) so
+/// refreshing hardware state never wakes a sleeping D3Cold NVIDIA dGPU.
 pub fn read_power_limits_and_presets(
     wmi: &WmiClient,
+    dgpu_awake: bool,
 ) -> Result<(Vec<PowerLimitSpec>, BiosModePresets), WmiError> {
     let rows = wmi.query_class(CLASS_CAPABILITY_01)?;
     let other_path = wmi.first_instance_path(CLASS_OTHER_METHOD).ok();
@@ -238,15 +241,19 @@ pub fn read_power_limits_and_presets(
         let step = r.get_u32("Step").unwrap_or(1).max(1);
         let default_value = r.get_u32("DefaultValue").unwrap_or(min).clamp(min, max);
         let masked_id = id & 0xFFFF_00FF;
-        let current_value = other_path
-            .as_deref()
-            .and_then(|p| {
-                get_feature_value(wmi, p, masked_id)
-                    .or_else(|_| get_feature_value(wmi, p, id))
-                    .ok()
-            })
-            .filter(|&v| v >= min && v <= max)
-            .unwrap_or(default_value);
+        let current_value = if !dgpu_awake && is_gpu_capability_id(id) {
+            default_value
+        } else {
+            other_path
+                .as_deref()
+                .and_then(|p| {
+                    get_feature_value(wmi, p, masked_id)
+                        .or_else(|_| get_feature_value(wmi, p, id))
+                        .ok()
+                })
+                .filter(|&v| v >= min && v <= max)
+                .unwrap_or(default_value)
+        };
 
         let (name, unit) = describe_capability_id(id);
         specs.push(PowerLimitSpec {

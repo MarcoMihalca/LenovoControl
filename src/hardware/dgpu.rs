@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nvml_wrapper::enums::device::UsedGpuMemory;
 use nvml_wrapper::Device;
@@ -182,11 +182,15 @@ fn probe_dev_inst_power(dev_inst: u32) -> Option<DgpuPnpPower> {
 #[derive(Debug, Default)]
 pub struct DgpuPnpMonitor {
     cached: Option<(String, u32)>,
+    last_miss: Option<Instant>,
 }
 
 impl DgpuPnpMonitor {
     pub fn new() -> Self {
-        Self { cached: None }
+        Self {
+            cached: None,
+            last_miss: None,
+        }
     }
 
     pub fn probe(&mut self, force_rescan: bool) -> Option<DgpuPnpInfo> {
@@ -200,14 +204,24 @@ impl DgpuPnpMonitor {
                     });
                 }
                 self.cached = None;
+            } else if self
+                .last_miss
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+            {
+                // Back off SetupDi enumeration when no NVIDIA dGPU is present (iGPU-only / Hybrid-iGPU Only)
+                return None;
             }
         } else {
             self.cached = None;
+            self.last_miss = None;
         }
 
         let info = probe_nvidia_pnp();
         if let Some(ref i) = info {
             self.cached = Some((i.instance_id.clone(), i.dev_inst));
+            self.last_miss = None;
+        } else {
+            self.last_miss = Some(Instant::now());
         }
         info
     }
@@ -255,7 +269,8 @@ pub fn is_dgpu_display_interface_available() -> bool {
                 continue;
             }
 
-            let mut buf = vec![0u8; needed as usize];
+            let mut buf = vec![0u32; (needed as usize).div_ceil(size_of::<u32>())];
+            let byte_len = buf.len() * size_of::<u32>();
             let detail_ptr = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
             (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
             // Always fetch the matching SP_DEVINFO_DATA directly from this interface so an errored
@@ -278,7 +293,7 @@ pub fn is_dgpu_display_interface_available() -> bool {
             }
 
             let path_ptr = &(*detail_ptr).DevicePath as *const u16;
-            let max_chars = buf.len().saturating_sub(4) / 2;
+            let max_chars = byte_len.saturating_sub(4) / 2;
             let mut len = 0usize;
             while len < max_chars && *path_ptr.add(len) != 0 {
                 len += 1;

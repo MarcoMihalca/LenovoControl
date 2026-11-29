@@ -1,3 +1,4 @@
+pub mod compatibility;
 pub mod dgpu;
 pub mod display;
 pub mod energy_drv;
@@ -12,7 +13,8 @@ pub mod telemetry;
 pub mod wmi_client;
 
 use std::mem::size_of;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::OnceLock;
 
 use crossbeam_channel::{bounded, unbounded, Sender};
 use thiserror::Error;
@@ -23,9 +25,13 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+use crate::hardware::compatibility::{
+    detect_capabilities, read_machine_identity_cim, HardwareCapabilities, MachineInfo,
+    RawMachineIdentity,
+};
 use crate::hardware::display::{DisplayError, DisplayInfo};
 use crate::hardware::energy_drv::{AlwaysOnUsbMode, BatteryChargeMode, EnergyDrvError, EnergyDrvState};
-use crate::hardware::fan::{FanCurve, FanError, FanTableRow};
+use crate::hardware::fan::{detect_fan_encoding, FanCurve, FanError, FanTableEncoding, FanTableRow};
 use crate::hardware::gamezone::{GameZone, GameZoneCapabilities, GameZoneState, GpuWorkingMode, PowerMode};
 use crate::hardware::lighting::{KeyboardBacklightInfo, WhiteKeyboardBacklight};
 use crate::hardware::power_limits::{
@@ -60,9 +66,12 @@ pub struct CustomProfileApplyResult {
 pub struct FullHardwareSnapshot {
     pub is_elevated: bool,
     pub on_ac: bool,
+    pub machine: MachineInfo,
+    pub capabilities: HardwareCapabilities,
     pub gamezone_caps: GameZoneCapabilities,
     pub gamezone_state: GameZoneState,
     pub fan_tables: Vec<FanTableRow>,
+    pub fan_encoding: FanTableEncoding,
     pub active_fan_curve: FanCurve,
     pub bios_default_curve: FanCurve,
     pub capability_flags: Vec<CapabilityFlag>,
@@ -167,9 +176,27 @@ impl WmiWorker {
     }
 }
 
+fn encode_fan_encoding(enc: FanTableEncoding) -> u8 {
+    match enc {
+        FanTableEncoding::Unsupported => 0,
+        FanTableEncoding::LevelIndices => 1,
+        FanTableEncoding::RpmDiv100 => 2,
+    }
+}
+
+fn decode_fan_encoding(raw: u8) -> FanTableEncoding {
+    match raw {
+        1 => FanTableEncoding::LevelIndices,
+        2 => FanTableEncoding::RpmDiv100,
+        _ => FanTableEncoding::Unsupported,
+    }
+}
+
 pub struct HardwareController {
     wmi: WmiWorker,
-    custom_mode_code: Mutex<u32>,
+    custom_mode_code: AtomicU32,
+    fan_encoding: AtomicU8,
+    cached_identity: OnceLock<RawMachineIdentity>,
 }
 
 impl Default for HardwareController {
@@ -182,8 +209,20 @@ impl HardwareController {
     pub fn new() -> Self {
         Self {
             wmi: WmiWorker::spawn(),
-            custom_mode_code: Mutex::new(255),
+            custom_mode_code: AtomicU32::new(255),
+            fan_encoding: AtomicU8::new(0),
+            cached_identity: OnceLock::new(),
         }
+    }
+
+    fn machine_identity(&self) -> RawMachineIdentity {
+        if let Some(id) = self.cached_identity.get() {
+            return id.clone();
+        }
+        let fetched = self
+            .with_wmi(|_| Ok(read_machine_identity_cim()))
+            .unwrap_or_default();
+        self.cached_identity.get_or_init(|| fetched).clone()
     }
 
     fn with_wmi<T: Send + 'static>(
@@ -194,22 +233,31 @@ impl HardwareController {
     }
 
     pub fn refresh_all(&self) -> FullHardwareSnapshot {
+        let pnp_info = dgpu::probe_nvidia_pnp();
         let dgpu_awake = matches!(
-            dgpu::probe_nvidia_pnp(),
-            Some(info) if info.power == dgpu::DgpuPnpPower::AwakeD0
+            pnp_info,
+            Some(ref info) if info.power == dgpu::DgpuPnpPower::AwakeD0
         );
+        let has_igpu = igpu::discover_igpu_present();
+        let energy_state = energy_drv::read_energy_state().unwrap_or_default();
         let mut snap = FullHardwareSnapshot {
             is_elevated: is_elevated(),
             on_ac: telemetry::read_ac_online(),
             display: display::get_display_info().unwrap_or_default(),
-            energy_state: energy_drv::read_energy_state().unwrap_or_default(),
+            energy_state,
             ..Default::default()
         };
 
+        let mut has_gamezone = false;
+        let mut has_other_method = false;
+
         if let Ok((
+            gz_present,
+            other_present,
             gz_caps,
             gz_state,
             tables,
+            fan_encoding,
             custom_code,
             default_curve,
             cap_flags,
@@ -217,51 +265,68 @@ impl HardwareController {
             bios_mode_presets,
             keyboard_backlight,
         )) = self.with_wmi(move |wmi| {
-            let (mut gz_caps, mut gz_state) = if let Ok(gz) = GameZone::open(wmi) {
-                (gz.probe_capabilities(), gz.read_state_passive(dgpu_awake))
+            let (gz_present, mut gz_caps, mut gz_state) = if let Ok(gz) = GameZone::open(wmi) {
+                (true, gz.probe_capabilities(), gz.read_state_passive(dgpu_awake))
             } else {
-                (GameZoneCapabilities::default(), GameZoneState::default())
+                (false, GameZoneCapabilities::default(), GameZoneState::default())
             };
 
-            // Gen 8 live fan RPM, temps & Full Speed via LENOVO_OTHER_METHOD (SensorsControllerV3).
+            let other_present = wmi
+                .first_instance_path(power_limits::CLASS_OTHER_METHOD)
+                .is_ok();
+
+            // Gen 8+ live fan RPM, temps & Full Speed via LENOVO_OTHER_METHOD (SensorsControllerV3).
             // Skip GPU temp (0x0505_0000) when dGPU is sleeping/disconnected so refresh never wakes it!
-            if let Ok(sensors) = power_limits::read_gen8_sensors_passive(wmi, dgpu_awake) {
-                if let Some(t) = sensors.cpu_temp_c {
-                    gz_state.cpu_temp_c = t;
+            if other_present {
+                if let Ok(sensors) = power_limits::read_gen8_sensors_passive(wmi, dgpu_awake) {
+                    if let Some(t) = sensors.cpu_temp_c {
+                        gz_state.cpu_temp_c = t;
+                    }
+                    if let Some(t) = sensors.gpu_temp_c {
+                        gz_state.gpu_temp_c = t;
+                    }
+                    if let Some(f) = sensors.fan1_rpm {
+                        gz_state.fan1_rpm = f;
+                    }
+                    if let Some(f) = sensors.fan2_rpm {
+                        gz_state.fan2_rpm = f;
+                    }
                 }
-                if let Some(t) = sensors.gpu_temp_c {
-                    gz_state.gpu_temp_c = t;
+                if let Ok(fs) = power_limits::get_fan_full_speed_other(wmi) {
+                    gz_state.fan_full_speed = fs;
                 }
-                if let Some(f) = sensors.fan1_rpm {
-                    gz_state.fan1_rpm = f;
-                }
-                if let Some(f) = sensors.fan2_rpm {
-                    gz_state.fan2_rpm = f;
-                }
-            }
-            if let Ok(fs) = power_limits::get_fan_full_speed_other(wmi) {
-                gz_state.fan_full_speed = fs;
             }
 
-            let (tables, custom_code, default_curve) =
+            let (tables, fan_encoding, custom_code, default_curve) =
                 if let Ok(tables) = fan::read_fan_table_data(wmi) {
                     let has_255 = tables.iter().any(|t| t.mode == 255);
-                    let custom_code = if has_255 { 255 } else { 224 };
+                    let has_224 = tables.iter().any(|t| t.mode == 224);
+                    // Only pick legacy 224 when BIOS explicitly advertises mode 224 without 255
+                    let custom_code = if has_255 || !has_224 { 255 } else { 224 };
+                    let encoding = detect_fan_encoding(&tables);
                     gz_caps.custom_mode_code = custom_code;
                     let curve = FanCurve::from_bios_rows(&tables, custom_code as u16);
-                    (tables, custom_code, curve)
+                    (tables, encoding, custom_code, curve)
                 } else {
-                    (Vec::new(), 255, FanCurve::default())
+                    (
+                        Vec::new(),
+                        FanTableEncoding::Unsupported,
+                        255,
+                        FanCurve::default(),
+                    )
                 };
 
             let cap_flags = power_limits::read_capabilities_00(wmi).unwrap_or_default();
             let (power_limits, bios_mode_presets) =
-                power_limits::read_power_limits_and_presets(wmi).unwrap_or_default();
+                power_limits::read_power_limits_and_presets(wmi, dgpu_awake).unwrap_or_default();
             let keyboard_backlight = lighting::read_keyboard_backlight(wmi);
             Ok((
+                gz_present,
+                other_present,
                 gz_caps,
                 gz_state,
                 tables,
+                fan_encoding,
                 custom_code,
                 default_curve,
                 cap_flags,
@@ -270,10 +335,15 @@ impl HardwareController {
                 keyboard_backlight,
             ))
         }) {
-            *self.custom_mode_code.lock().unwrap() = custom_code;
+            has_gamezone = gz_present;
+            has_other_method = other_present;
+            self.custom_mode_code.store(custom_code, Ordering::Relaxed);
+            self.fan_encoding
+                .store(encode_fan_encoding(fan_encoding), Ordering::Relaxed);
             snap.gamezone_caps = gz_caps;
             snap.gamezone_state = gz_state;
             snap.fan_tables = tables;
+            snap.fan_encoding = fan_encoding;
             snap.bios_default_curve = default_curve.clone();
             snap.active_fan_curve = default_curve;
             snap.capability_flags = cap_flags;
@@ -282,6 +352,22 @@ impl HardwareController {
             snap.keyboard_backlight = keyboard_backlight;
         }
 
+        let identity = self.machine_identity();
+        snap.machine = identity.into_machine_info(has_gamezone, has_other_method);
+        let has_nvidia_dgpu = pnp_info.is_some()
+            || !snap.gamezone_caps.dgpu_hw_id.trim().is_empty()
+            || snap.gamezone_caps.gsync_supported
+            || snap.gamezone_caps.igpu_mode_supported;
+        snap.capabilities = detect_capabilities(
+            has_gamezone,
+            has_other_method,
+            !snap.power_limits.is_empty(),
+            snap.fan_encoding,
+            snap.energy_state.available,
+            has_nvidia_dgpu,
+            has_igpu,
+        );
+
         snap
     }
 
@@ -289,7 +375,7 @@ impl HardwareController {
         if matches!(mode, PowerMode::Performance | PowerMode::Custom) && !telemetry::read_ac_online() {
             return Err(HardwareError::RequiresAc(mode.label()));
         }
-        let custom_code = *self.custom_mode_code.lock().unwrap();
+        let custom_code = self.custom_mode_code.load(Ordering::Relaxed);
         self.with_wmi(move |wmi| {
             let gz = GameZone::open(wmi)?;
             gz.set_power_mode(mode, custom_code)?;
@@ -317,10 +403,14 @@ impl HardwareController {
         if enabled && !telemetry::read_ac_online() {
             return Err(HardwareError::RequiresAc("Fan Full Speed"));
         }
-        let custom_code = *self.custom_mode_code.lock().unwrap();
+        let custom_code = self.custom_mode_code.load(Ordering::Relaxed);
         self.with_wmi(move |wmi| {
-            // Lenovo Gen 8 (LOQ 15APH8): FanFullSpeed (0x04020000) requires Custom mode via LENOVO_OTHER_METHOD
-            if enabled {
+            let has_other = wmi
+                .first_instance_path(power_limits::CLASS_OTHER_METHOD)
+                .is_ok();
+            // Gen 8+ laptops: FanFullSpeed (0x04020000) via LENOVO_OTHER_METHOD requires Custom mode;
+            // only switch Power Mode when LENOVO_OTHER_METHOD actually exists so Gen 6/7 models are not disrupted.
+            if enabled && has_other {
                 if let Ok(gz) = GameZone::open(wmi) {
                     if gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) != Some(PowerMode::Custom) {
                         gz.set_power_mode(PowerMode::Custom, custom_code)?;
@@ -328,7 +418,7 @@ impl HardwareController {
                     }
                 }
             }
-            if power_limits::set_fan_full_speed_other(wmi, enabled).is_ok() {
+            if has_other && power_limits::set_fan_full_speed_other(wmi, enabled).is_ok() {
                 if !enabled {
                     // Also release GameZone FanCooling boost if it was active
                     if let Ok(gz) = GameZone::open(wmi) {
@@ -338,10 +428,10 @@ impl HardwareController {
                 let actual = power_limits::get_fan_full_speed_other(wmi).unwrap_or(enabled);
                 return Ok(actual);
             }
-            // Fallback for older BIOS
+            // Fallback for Gen 6/7 BIOSes using GameZone SetFanCooling directly
             let gz = GameZone::open(wmi)?;
             gz.set_fan_full_speed(enabled)?;
-            Ok(enabled)
+            Ok(gz.get_fan_cooling_status().unwrap_or(enabled))
         })
     }
 
@@ -398,10 +488,18 @@ impl HardwareController {
         if !telemetry::read_ac_online() {
             return Err(HardwareError::RequiresAc("Custom Fan Curve"));
         }
-        let custom_code = *self.custom_mode_code.lock().unwrap();
+        let custom_code = self.custom_mode_code.load(Ordering::Relaxed);
+        let encoding = decode_fan_encoding(self.fan_encoding.load(Ordering::Relaxed));
         let curve = curve.clone();
         let ladder = *bios_ladder;
         self.with_wmi(move |wmi| {
+            let effective_encoding = if encoding == FanTableEncoding::Unsupported {
+                fan::read_fan_table_data(wmi)
+                    .map(|rows| detect_fan_encoding(&rows))
+                    .unwrap_or(FanTableEncoding::Unsupported)
+            } else {
+                encoding
+            };
             let gz = GameZone::open(wmi)?;
             if gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) != Some(PowerMode::Custom) {
                 gz.set_power_mode(PowerMode::Custom, custom_code)?;
@@ -409,7 +507,7 @@ impl HardwareController {
             }
             // Match LenovoLegionToolkit GodModeControllerV2: make sure FanFullSpeed is off before writing FanTable
             let _ = power_limits::set_fan_full_speed_other(wmi, false);
-            fan::apply_fan_curve(wmi, &curve, &ladder)?;
+            fan::apply_fan_curve_with_encoding(wmi, &curve, &ladder, effective_encoding)?;
             Ok(())
         })
     }
@@ -418,7 +516,7 @@ impl HardwareController {
         if !telemetry::read_ac_online() {
             return Err(HardwareError::RequiresAc("Limitele Custom Mode"));
         }
-        let custom_code = *self.custom_mode_code.lock().unwrap();
+        let custom_code = self.custom_mode_code.load(Ordering::Relaxed);
         let spec = spec.clone();
         self.with_wmi(move |wmi| {
             let gz = GameZone::open(wmi)?;
@@ -444,7 +542,8 @@ impl HardwareController {
         if !telemetry::read_ac_online() {
             return Err(HardwareError::RequiresAc("Profilul Custom Mode"));
         }
-        let custom_code = *self.custom_mode_code.lock().unwrap();
+        let custom_code = self.custom_mode_code.load(Ordering::Relaxed);
+        let encoding = decode_fan_encoding(self.fan_encoding.load(Ordering::Relaxed));
         let limits = limits.to_vec();
         let curve = curve.cloned();
         let ladder = *bios_ladder;
@@ -471,6 +570,14 @@ impl HardwareController {
                 }
             }
 
+            let effective_encoding = if encoding == FanTableEncoding::Unsupported && curve.is_some() {
+                fan::read_fan_table_data(wmi)
+                    .map(|rows| detect_fan_encoding(&rows))
+                    .unwrap_or(FanTableEncoding::Unsupported)
+            } else {
+                encoding
+            };
+
             let mut final_full_speed = None;
             if let Some(fs) = fan_full_speed {
                 if fs {
@@ -483,7 +590,9 @@ impl HardwareController {
                     let _ = power_limits::set_fan_full_speed_other(wmi, false);
                     final_full_speed = Some(false);
                     if let Some(ref c) = curve {
-                        if let Err(err) = fan::apply_fan_curve(wmi, c, &ladder) {
+                        if let Err(err) =
+                            fan::apply_fan_curve_with_encoding(wmi, c, &ladder, effective_encoding)
+                        {
                             warnings.push(format!("Curbă ventilatoare: {err}"));
                         }
                     }
@@ -491,7 +600,9 @@ impl HardwareController {
             } else if let Some(ref c) = curve {
                 let _ = power_limits::set_fan_full_speed_other(wmi, false);
                 final_full_speed = Some(false);
-                if let Err(err) = fan::apply_fan_curve(wmi, c, &ladder) {
+                if let Err(err) =
+                    fan::apply_fan_curve_with_encoding(wmi, c, &ladder, effective_encoding)
+                {
                     warnings.push(format!("Curbă ventilatoare: {err}"));
                 }
             }
@@ -585,12 +696,15 @@ impl HardwareController {
             .unwrap_or_default()
     }
 
-    pub fn get_touchpad_lock_live(&self) -> Option<bool> {
+    pub fn get_touchpad_status(&self) -> Result<bool, HardwareError> {
         self.with_wmi(|wmi| {
             let gz = GameZone::open(wmi)?;
-            Ok(gz.read_state_passive(false).touchpad_locked)
+            Ok(gz.get_touchpad_status()?)
         })
-        .ok()
+    }
+
+    pub fn get_touchpad_lock_live(&self) -> Option<bool> {
+        self.get_touchpad_status().ok()
     }
 
     pub fn set_battery_charge_mode(&self, mode: BatteryChargeMode) -> Result<(), HardwareError> {
@@ -663,7 +777,9 @@ impl HardwareController {
                 "  [diag] LENOVO_INTELLIGENT_OP_LIST: {} entries\n",
                 op_list.len()
             ));
-            let live_fan = match fan::get_current_fan_table(wmi, 1, 4) {
+            let live_fan = match fan::get_current_fan_table(wmi, 1, 4)
+                .or_else(|_| fan::get_current_fan_table(wmi, 1, 0))
+            {
                 Ok((f, s)) => format!("  FanTable={f:?}\n  SensorTable={s:?}\n"),
                 Err(e) => format!("  Error: {e}\n"),
             };
@@ -682,6 +798,34 @@ impl HardwareController {
         };
 
         let snap = self.refresh_all();
+
+        out.push_str("\n--- Machine & Compatibility (Serial Redacted) ---\n");
+        out.push_str(&format!(
+            "Vendor: {} | Model: {} | Product: {}\n",
+            snap.machine.vendor, snap.machine.model_name, snap.machine.product_code
+        ));
+        out.push_str(&format!(
+            "BIOS: {} (prefix={}, rev={:?}) | Generation: {} | Tier: {:?}\n",
+            snap.machine.bios_version,
+            snap.machine.bios_prefix,
+            snap.machine.bios_number,
+            snap.machine.generation.label(),
+            snap.machine.support_tier
+        ));
+        if !snap.machine.cpu_brand.is_empty() {
+            out.push_str(&format!("CPU: {}\n", snap.machine.cpu_brand));
+        }
+        out.push_str(&format!(
+            "Backends: Sensors={:?} | CustomMode={:?} | FanEncoding={:?} | GameZone={} | OtherMethod={} | EnergyDrv={} | dGPU={} | iGPU={}\n",
+            snap.capabilities.sensors_backend,
+            snap.capabilities.custom_mode_backend,
+            snap.capabilities.fan_encoding,
+            snap.capabilities.has_gamezone,
+            snap.capabilities.has_other_method,
+            snap.capabilities.has_energy_drv,
+            snap.capabilities.has_nvidia_dgpu,
+            snap.capabilities.has_igpu
+        ));
 
         out.push_str("\n--- GameZone Capabilities ---\n");
         out.push_str(&format!("Version: 0x{:X}\n", snap.gamezone_caps.version));

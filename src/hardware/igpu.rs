@@ -1,7 +1,11 @@
 use std::collections::HashMap;
+use std::mem::size_of;
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+};
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
     PdhGetFormattedCounterValue, PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W,
@@ -40,6 +44,7 @@ pub struct IgpuMonitor {
     engine_counter: isize,
     dedicated_counter: isize,
     shared_counter: isize,
+    last_init_attempt: Option<Instant>,
 }
 
 impl IgpuMonitor {
@@ -50,12 +55,14 @@ impl IgpuMonitor {
             engine_counter: 0,
             dedicated_counter: 0,
             shared_counter: 0,
+            last_init_attempt: None,
         };
         mon.try_init();
         mon
     }
 
     fn try_init(&mut self) {
+        self.last_init_attempt = Some(Instant::now());
         let Some(info) = discover_igpu_dxgi() else {
             return;
         };
@@ -98,7 +105,11 @@ impl IgpuMonitor {
     }
 
     pub fn sample(&mut self, igpu_temp_c: Option<u32>) -> IgpuTelemetry {
-        if self.adapter.is_none() {
+        if self.adapter.is_none()
+            && self
+                .last_init_attempt
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+        {
             self.try_init();
         }
         let Some(ref info) = self.adapter else {
@@ -156,16 +167,26 @@ impl Drop for IgpuMonitor {
 }
 
 /// Discovers the integrated GPU (AMD `0x1002` or Intel `0x8086`) via DXGI without waking NVIDIA dGPU.
+/// Skips software/WARP adapters and picks the smallest-dedicated-VRAM hardware candidate so dual
+/// AMD or Intel discrete+integrated systems still select the integrated GPU.
+pub(crate) fn discover_igpu_present() -> bool {
+    discover_igpu_dxgi().is_some()
+}
+
 fn discover_igpu_dxgi() -> Option<IgpuAdapterInfo> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
         let mut idx = 0u32;
+        let mut best: Option<IgpuAdapterInfo> = None;
         while let Ok(adapter) = factory.EnumAdapters1(idx) {
             idx += 1;
             let Ok(desc) = adapter.GetDesc1() else {
                 continue;
             };
-            // Skip Microsoft Basic Render Driver (0x1414) and NVIDIA discrete GPUs (0x10DE)
+            // Skip software/WARP adapters (e.g. Microsoft Basic Render Driver) and NVIDIA dGPUs (0x10DE)
+            if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+                continue;
+            }
             if desc.VendorId != 0x1002 && desc.VendorId != 0x8086 {
                 continue;
             }
@@ -181,7 +202,7 @@ fn discover_igpu_dxgi() -> Option<IgpuAdapterInfo> {
                 "luid_0x{:08X}_0x{:08X}",
                 desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart
             );
-            return Some(IgpuAdapterInfo {
+            let candidate = IgpuAdapterInfo {
                 name: if name.is_empty() {
                     "Integrated GPU".to_string()
                 } else {
@@ -190,9 +211,16 @@ fn discover_igpu_dxgi() -> Option<IgpuAdapterInfo> {
                 luid_str,
                 dedicated_total_mb: (desc.DedicatedVideoMemory as u64) / (1024 * 1024),
                 shared_total_mb: (desc.SharedSystemMemory as u64) / (1024 * 1024),
-            });
+            };
+            let is_better = match best {
+                None => true,
+                Some(ref cur) => candidate.dedicated_total_mb < cur.dedicated_total_mb,
+            };
+            if is_better {
+                best = Some(candidate);
+            }
         }
-        None
+        best
     }
 }
 
@@ -216,7 +244,9 @@ unsafe fn read_engine_utilization_pct(counter: isize) -> Option<f32> {
         return Some(0.0);
     }
 
-    let mut raw = vec![0u8; buf_size as usize];
+    let words = (buf_size as usize).div_ceil(size_of::<u64>());
+    let mut raw = vec![0u64; words];
+    let byte_cap = raw.len() * size_of::<u64>();
     let items_ptr = raw.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
     let st2 = PdhGetFormattedCounterArrayW(
         counter,
@@ -229,7 +259,9 @@ unsafe fn read_engine_utilization_pct(counter: isize) -> Option<f32> {
         return None;
     }
 
-    let slice = std::slice::from_raw_parts(items_ptr, item_count as usize);
+    let max_items = byte_cap / size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+    let safe_count = (item_count as usize).min(max_items);
+    let slice = std::slice::from_raw_parts(items_ptr, safe_count);
     let mut entries = Vec::with_capacity(slice.len());
     for item in slice {
         if item.FmtValue.CStatus > 1 || item.szName.is_null() {
