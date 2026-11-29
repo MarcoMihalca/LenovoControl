@@ -7,6 +7,7 @@ use crate::config::AppConfig;
 use crate::hardware::gamezone::PowerMode;
 use crate::hardware::power_limits::PowerLimitSpec;
 use crate::hardware::FullHardwareSnapshot;
+use crate::i18n::{is_ro, tr};
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
     close_icon_button, icon_button, mode_color, status_badge, strong_text, toggle_switch,
@@ -61,7 +62,7 @@ pub fn render_custom_mode_editor(
         );
         ui.label(strong_text(
             if !fs_supported {
-                "Full Speed (Indisponibil)"
+                tr("Full Speed (Unavailable)", "Full Speed (Indisponibil)")
             } else {
                 "Full Speed"
             },
@@ -74,10 +75,15 @@ pub fn render_custom_mode_editor(
 
         if !narrow_top {
             if let Some(ref active) = config.active_preset {
-                status_badge(ui, &format!("Profil: {active}"), ACCENT_CUSTOM);
+                let badge = if is_ro() {
+                    format!("Profil: {active}")
+                } else {
+                    format!("Profile: {active}")
+                };
+                status_badge(ui, &badge, ACCENT_CUSTOM);
             }
             if !on_ac {
-                status_badge(ui, "Necesită AC", ACCENT_WARN);
+                status_badge(ui, tr("Requires AC", "Necesită AC"), ACCENT_WARN);
             }
         }
 
@@ -85,7 +91,7 @@ pub fn render_custom_mode_editor(
             if icon_button(
                 ui,
                 IconKind::Fan,
-                "Editează Curba Ventilatoare",
+                tr("Edit Fan Curve", "Editează Curba Ventilatoare"),
                 Some(ACCENT_CUSTOM),
                 true,
             )
@@ -100,10 +106,15 @@ pub fn render_custom_mode_editor(
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if let Some(ref active) = config.active_preset {
-                status_badge(ui, &format!("Profil: {active}"), ACCENT_CUSTOM);
+                let badge = if is_ro() {
+                    format!("Profil: {active}")
+                } else {
+                    format!("Profile: {active}")
+                };
+                status_badge(ui, &badge, ACCENT_CUSTOM);
             }
             if !on_ac {
-                status_badge(ui, "Necesită AC", ACCENT_WARN);
+                status_badge(ui, tr("Requires AC", "Necesită AC"), ACCENT_WARN);
             }
         });
     }
@@ -152,13 +163,17 @@ pub fn render_custom_mode_editor(
             if icon_button(
                 ui,
                 IconKind::Power,
-                "Aplică Profil Complet (Limite + Ventilatoare)",
+                tr(
+                    "Apply Full Profile (Limits + Fans)",
+                    "Aplică Profil Complet (Limite + Ventilatoare)",
+                ),
                 Some(ACCENT_CUSTOM),
                 on_ac,
             )
-            .on_hover_text(
+            .on_hover_text(tr(
+                "Apply all limits above and the Custom fan curve simultaneously.",
                 "Aplică simultan toate limitele de mai sus și curba de ventilatoare Custom.",
-            )
+            ))
             .clicked()
             {
                 actions.push(PowerLimitUiAction::ApplyFullProfile(build_batch()));
@@ -167,7 +182,7 @@ pub fn render_custom_mode_editor(
             if icon_button(
                 ui,
                 IconKind::Check,
-                "Aplică Doar Limitele",
+                tr("Apply Limits Only", "Aplică Doar Limitele"),
                 Some(ACCENT_QUIET),
                 on_ac,
             )
@@ -176,7 +191,15 @@ pub fn render_custom_mode_editor(
                 actions.push(PowerLimitUiAction::ApplyAll(build_batch()));
             }
 
-            if icon_button(ui, IconKind::Reset, "Reset Default BIOS", None, on_ac).clicked() {
+            if icon_button(
+                ui,
+                IconKind::Reset,
+                tr("Reset BIOS Defaults", "Reset Default BIOS"),
+                None,
+                on_ac,
+            )
+            .clicked()
+            {
                 for s in &hw.power_limits {
                     draft_limits.insert(s.id, s.default_value);
                 }
@@ -198,16 +221,22 @@ fn render_bios_and_profiles_section(
     ui.horizontal(|ui| {
         draw_icon(ui, IconKind::Copy, 14.0, ACCENT_CUSTOM);
         ui.label(strong_text(
-            "Încarcă Bază din BIOS în Custom Mode",
+            tr(
+                "Load BIOS Baseline into Custom Mode",
+                "Încarcă Bază din BIOS în Custom Mode",
+            ),
             13.0,
             TEXT_PRIMARY,
         ));
     });
     ui.add_space(2.0);
     ui.label(
-        RichText::new("Încarcă limitele reale BIOS și curba de ventilatoare a modului ales.")
-            .size(11.5)
-            .color(TEXT_MUTED),
+        RichText::new(tr(
+            "Load the real BIOS limits and fan curve of the selected mode.",
+            "Încarcă limitele reale BIOS și curba de ventilatoare a modului ales.",
+        ))
+        .size(11.5)
+        .color(TEXT_MUTED),
     );
 
     ui.add_space(7.0);
@@ -222,7 +251,7 @@ fn render_bios_and_profiles_section(
             let label = if mode == PowerMode::Custom {
                 "Default Custom".to_string()
             } else {
-                format!("Încarcă {}", mode.label())
+                format!("{} {}", tr("Load", "Încarcă"), mode.label())
             };
             let tip = bios_mode_preset_tooltip(hw, mode);
             if icon_button(ui, IconKind::Copy, &label, Some(mode_color(mode)), true)
@@ -242,15 +271,19 @@ fn render_bios_and_profiles_section(
     ui.horizontal(|ui| {
         draw_icon(ui, IconKind::Save, 14.0, ACCENT_QUIET);
         ui.label(strong_text(
-            "Profilurile Tale Salvate (Limite + Ventilatoare)",
+            tr(
+                "Your Saved Profiles (Limits + Fans)",
+                "Profilurile Tale Salvate (Limite + Ventilatoare)",
+            ),
             13.0,
             TEXT_PRIMARY,
         ));
-        ui.label(
-            RichText::new(format!("{} salvate", config.custom_presets.len()))
-                .size(11.5)
-                .color(TEXT_MUTED),
-        );
+        let count_lbl = if is_ro() {
+            format!("{} salvate", config.custom_presets.len())
+        } else {
+            format!("{} saved", config.custom_presets.len())
+        };
+        ui.label(RichText::new(count_lbl).size(11.5).color(TEXT_MUTED));
     });
 
     ui.add_space(6.0);
@@ -264,9 +297,10 @@ fn render_bios_and_profiles_section(
 
     if config.custom_presets.is_empty() {
         ui.label(
-            RichText::new(
+            RichText::new(tr(
+                "No saved profiles yet. Configure the limits and fan curve, then save below.",
                 "Nu există încă profiluri salvate. Configurează limitele și curba de ventilatoare, apoi salvează mai jos.",
-            )
+            ))
             .size(12.0)
             .color(TEXT_MUTED),
         );
@@ -310,9 +344,13 @@ fn render_bios_and_profiles_section(
                             let summary = if preset.fan_full_speed {
                                 format!("{} lim. · Full Speed", preset.power_limits.len())
                             } else if !preset.power_limits.is_empty() {
-                                format!("{} lim. · Curbă", preset.power_limits.len())
+                                if is_ro() {
+                                    format!("{} lim. · Curbă", preset.power_limits.len())
+                                } else {
+                                    format!("{} lim. · Curve", preset.power_limits.len())
+                                }
                             } else {
-                                "Doar curbă".to_string()
+                                tr("Curve only", "Doar curbă").to_string()
                             };
                             ui.vertical(|ui| {
                                 ui.set_max_width(145.0);
@@ -333,16 +371,17 @@ fn render_bios_and_profiles_section(
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Încarcă")
+                                        RichText::new(tr("Load", "Încarcă"))
                                             .size(11.0)
                                             .color(ACCENT_QUIET),
                                     )
                                     .small(),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(
+                                .on_hover_text(tr(
+                                    "Load profile values into the editor for review before applying.",
                                     "Încarcă valorile profilului în editor pentru revizuire înainte de aplicare.",
-                                )
+                                ))
                                 .clicked()
                             {
                                 pending_delete = None;
@@ -356,7 +395,7 @@ fn render_bios_and_profiles_section(
                                 .add_enabled(
                                     on_ac,
                                     egui::Button::new(
-                                        RichText::new("Aplică")
+                                        RichText::new(tr("Apply", "Aplică"))
                                             .size(11.0)
                                             .strong()
                                             .color(if on_ac {
@@ -372,9 +411,10 @@ fn render_bios_and_profiles_section(
                                 } else {
                                     egui::CursorIcon::Default
                                 })
-                                .on_hover_text(
+                                .on_hover_text(tr(
+                                    "Load and immediately apply in Custom Mode (limits + fans).",
                                     "Încarcă și aplică imediat în Custom Mode (limite + ventilatoare).",
-                                )
+                                ))
                                 .clicked()
                             {
                                 pending_delete = None;
@@ -389,7 +429,7 @@ fn render_bios_and_profiles_section(
                                 let confirm_resp = ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("Șterge?")
+                                            RichText::new(tr("Delete?", "Șterge?"))
                                                 .size(11.0)
                                                 .strong()
                                                 .color(ACCENT_PERFORMANCE),
@@ -405,20 +445,31 @@ fn render_bios_and_profiles_section(
                                         .small(),
                                     )
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text("Click din nou pentru a confirma ștergerea.");
+                                    .on_hover_text(tr(
+                                        "Click again to confirm deletion.",
+                                        "Click din nou pentru a confirma ștergerea.",
+                                    ));
                                 if confirm_resp.clicked() {
                                     pending_delete = None;
                                     actions.push(PowerLimitUiAction::DeleteSavedPreset {
                                         name: preset.name.clone(),
                                     });
                                 }
-                            } else if close_icon_button(
-                                ui,
-                                &format!("Șterge profilul '{}' (click x2 pentru confirmare)", preset.name),
-                            )
-                            .clicked()
-                            {
-                                pending_delete = Some((preset.name.clone(), Instant::now()));
+                            } else {
+                                let del_tip = if is_ro() {
+                                    format!(
+                                        "Șterge profilul '{}' (click x2 pentru confirmare)",
+                                        preset.name
+                                    )
+                                } else {
+                                    format!(
+                                        "Delete profile '{}' (click twice to confirm)",
+                                        preset.name
+                                    )
+                                };
+                                if close_icon_button(ui, &del_tip).clicked() {
+                                    pending_delete = Some((preset.name.clone(), Instant::now()));
+                                }
                             }
                         });
                     });
@@ -437,13 +488,16 @@ fn render_bios_and_profiles_section(
     well_frame().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("Salvează configurația curentă:")
-                    .size(12.0)
-                    .color(TEXT_MUTED),
+                RichText::new(tr(
+                    "Save current configuration:",
+                    "Salvează configurația curentă:",
+                ))
+                .size(12.0)
+                .color(TEXT_MUTED),
             );
             let resp = ui.add(
                 egui::TextEdit::singleline(new_preset_name)
-                    .hint_text("ex. Gaming 45W Rece")
+                    .hint_text(tr("e.g. Gaming 45W Cool", "ex. Gaming 45W Rece"))
                     .desired_width(185.0),
             );
             let trimmed = new_preset_name.trim().to_string();
@@ -453,13 +507,14 @@ fn render_bios_and_profiles_section(
             if (icon_button(
                 ui,
                 IconKind::Save,
-                "Salvează Profil",
+                tr("Save Profile", "Salvează Profil"),
                 Some(ACCENT_QUIET),
                 can_save,
             )
-            .on_hover_text(
+            .on_hover_text(tr(
+                "Save all current limits + fan curve + Full Speed under the chosen name (updates if it already exists).",
                 "Salvează toate limitele curente + curba de ventilatoare + Full Speed sub numele ales (dacă numele există, îl actualizează).",
-            )
+            ))
             .clicked()
                 || enter_pressed)
                 && can_save
@@ -469,16 +524,22 @@ fn render_bios_and_profiles_section(
             }
 
             if let Some(ref active_name) = config.active_preset {
+                let update_lbl = if is_ro() {
+                    format!("Actualizează '{active_name}'")
+                } else {
+                    format!("Update '{active_name}'")
+                };
                 if icon_button(
                     ui,
                     IconKind::Check,
-                    &format!("Actualizează '{active_name}'"),
+                    &update_lbl,
                     Some(ACCENT_CUSTOM),
                     true,
                 )
-                .on_hover_text(
+                .on_hover_text(tr(
+                    "Overwrite the active profile with the current limits and curve from the editor.",
                     "Suprascrie profilul activ cu limitele și curba curentă din editor.",
-                )
+                ))
                 .clicked()
                 {
                     actions.push(PowerLimitUiAction::SaveCurrentPreset {
@@ -500,16 +561,20 @@ fn render_power_limit_sliders_section(
     ui.horizontal(|ui| {
         draw_icon(ui, IconKind::Sliders, 14.0, ACCENT_QUIET);
         ui.label(strong_text(
-            "Limite Putere & Temperatură BIOS",
+            tr(
+                "BIOS Power & Thermal Limits",
+                "Limite Putere & Temperatură BIOS",
+            ),
             13.0,
             TEXT_PRIMARY,
         ));
         if !hw.power_limits.is_empty() {
-            ui.label(
-                RichText::new(format!("{} parametri", hw.power_limits.len()))
-                    .size(11.5)
-                    .color(TEXT_MUTED),
-            );
+            let count_lbl = if is_ro() {
+                format!("{} parametri", hw.power_limits.len())
+            } else {
+                format!("{} parameters", hw.power_limits.len())
+            };
+            ui.label(RichText::new(count_lbl).size(11.5).color(TEXT_MUTED));
         }
     });
     ui.add_space(6.0);
@@ -537,16 +602,25 @@ fn render_power_limit_sliders_section(
                 ui.horizontal(|ui| {
                     draw_icon(ui, IconKind::Warning, 15.0, ACCENT_WARN);
                     ui.label(strong_text(
-                        "Nu s-au detectat limite configurabile în BIOS.",
+                        tr(
+                            "No configurable BIOS limits detected.",
+                            "Nu s-au detectat limite configurabile în BIOS.",
+                        ),
                         12.5,
                         ACCENT_WARN,
                     ));
                 });
                 ui.add_space(4.0);
                 let hint = if hw.is_elevated {
-                    "BIOS-ul acestui model nu expune limite de putere configurabile (Custom Power Limits). Poți folosi în continuare curba de ventilatoare Custom."
+                    tr(
+                        "This model's BIOS does not expose configurable power limits (Custom Power Limits). You can still use the Custom fan curve.",
+                        "BIOS-ul acestui model nu expune limite de putere configurabile (Custom Power Limits). Poți folosi în continuare curba de ventilatoare Custom.",
+                    )
                 } else {
-                    "Asigură-te că aplicația rulează cu drepturi de Administrator (UAC), apoi apasă Reîmprospătează."
+                    tr(
+                        "Make sure the app is running as Administrator (UAC), then click Refresh.",
+                        "Asigură-te că aplicația rulează cu drepturi de Administrator (UAC), apoi apasă Reîmprospătează.",
+                    )
                 };
                 ui.label(RichText::new(hint).size(12.0).color(TEXT_MUTED));
             });
@@ -561,16 +635,21 @@ fn render_power_limit_sliders_section(
             .or_insert(spec.current_value);
         let dirty = *entry != spec.current_value;
 
-        // Row 1: Capability name (+ Modificat badge) on left, Curent badge cleanly on right
+        // Row 1: Capability name (+ Modified badge) on left, Current badge cleanly on right
         ui.horizontal(|ui| {
             ui.label(strong_text(&spec.name, 13.0, TEXT_PRIMARY));
             if dirty {
-                status_badge(ui, "Modificat", ACCENT_QUIET);
+                status_badge(ui, tr("Modified", "Modificat"), ACCENT_QUIET);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 status_badge(
                     ui,
-                    &format!("Curent {}{}", spec.current_value, spec.unit),
+                    &format!(
+                        "{} {}{}",
+                        tr("Current", "Curent"),
+                        spec.current_value,
+                        spec.unit
+                    ),
                     ACCENT_OK,
                 );
             });
@@ -632,12 +711,15 @@ fn render_power_limit_sliders_section(
                 let apply_btn = icon_button(
                     ui,
                     IconKind::Check,
-                    "Aplică",
+                    tr("Apply", "Aplică"),
                     if dirty { Some(ACCENT_QUIET) } else { None },
                     on_ac,
                 );
                 let apply_btn = if !on_ac {
-                    apply_btn.on_hover_text("Necesită alimentare AC pentru aplicare.")
+                    apply_btn.on_hover_text(tr(
+                        "AC power is required to apply.",
+                        "Necesită alimentare AC pentru aplicare.",
+                    ))
                 } else {
                     apply_btn
                 };
@@ -663,12 +745,24 @@ fn render_power_limit_sliders_section(
 pub fn bios_mode_preset_tooltip(hw: &FullHardwareSnapshot, mode: PowerMode) -> String {
     let mut lines = Vec::new();
     let header = if mode == PowerMode::Custom {
-        "Valori implicite BIOS pentru Custom Mode:"
+        tr(
+            "Default BIOS values for Custom Mode:",
+            "Valori implicite BIOS pentru Custom Mode:",
+        )
     } else {
         match mode {
-            PowerMode::Quiet => "Valori reale BIOS pentru Quiet Mode:",
-            PowerMode::Balanced => "Valori reale BIOS pentru Balanced Mode:",
-            PowerMode::Performance => "Valori reale BIOS pentru Performance Mode:",
+            PowerMode::Quiet => tr(
+                "Actual BIOS values for Quiet Mode:",
+                "Valori reale BIOS pentru Quiet Mode:",
+            ),
+            PowerMode::Balanced => tr(
+                "Actual BIOS values for Balanced Mode:",
+                "Valori reale BIOS pentru Balanced Mode:",
+            ),
+            PowerMode::Performance => tr(
+                "Actual BIOS values for Performance Mode:",
+                "Valori reale BIOS pentru Performance Mode:",
+            ),
             PowerMode::Custom => unreachable!(),
         }
     };
@@ -681,6 +775,12 @@ pub fn bios_mode_preset_tooltip(hw: &FullHardwareSnapshot, mode: PowerMode) -> S
             .unwrap_or(spec.default_value);
         lines.push(format!("• {}: {}{}", spec.name, val, spec.unit));
     }
-    lines.push("• + Curba reală de ventilatoare BIOS pe 10 trepte".to_string());
+    lines.push(
+        tr(
+            "• + Actual 10-step BIOS fan curve",
+            "• + Curba reală de ventilatoare BIOS pe 10 trepte",
+        )
+        .to_string(),
+    );
     lines.join("\n")
 }

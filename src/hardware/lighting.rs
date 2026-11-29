@@ -8,6 +8,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::DeviceIoControl;
 
 use crate::hardware::wmi_client::{WmiClient, WmiError, WmiValue};
+use crate::i18n::tr;
 
 pub const CLASS_LIGHTING_DATA: &str = "LENOVO_LIGHTING_DATA";
 pub const CLASS_LIGHTING_METHOD: &str = "LENOVO_LIGHTING_METHOD";
@@ -29,9 +30,9 @@ pub enum WhiteKeyboardBacklight {
 impl WhiteKeyboardBacklight {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Off => "Oprit",
-            Self::Low => "Redus",
-            Self::High => "Ridicat",
+            Self::Off => tr("Off", "Oprit"),
+            Self::Low => tr("Low", "Redus"),
+            Self::High => tr("High", "Ridicat"),
         }
     }
 
@@ -258,8 +259,8 @@ mod tests {
         assert_eq!(WhiteKeyboardBacklight::Off.to_wmi_level(), 1);
         assert_eq!(WhiteKeyboardBacklight::Low.to_wmi_level(), 2);
         assert_eq!(WhiteKeyboardBacklight::High.to_wmi_level(), 3);
-        assert_eq!(WhiteKeyboardBacklight::Off.label(), "Oprit");
-        assert_eq!(WhiteKeyboardBacklight::Low.label(), "Redus");
-        assert_eq!(WhiteKeyboardBacklight::High.label(), "Ridicat");
+        assert!(matches!(WhiteKeyboardBacklight::Off.label(), "Off" | "Oprit"));
+        assert!(matches!(WhiteKeyboardBacklight::Low.label(), "Low" | "Redus"));
+        assert!(matches!(WhiteKeyboardBacklight::High.label(), "High" | "Ridicat"));
     }
 }

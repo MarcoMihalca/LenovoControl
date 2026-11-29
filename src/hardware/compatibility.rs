@@ -1,5 +1,6 @@
 use crate::hardware::fan::FanTableEncoding;
 use crate::hardware::wmi_client::WmiClient;
+use crate::i18n::tr;
 
 /// Broad Lenovo gaming laptop firmware generation (mirrors Lenovo Legion Toolkit's
 /// `Compatibility.cs` generation/controller split without hard-blocking unknown models).
@@ -18,7 +19,7 @@ impl LenovoGeneration {
             Self::Gen6 => "Gen 6 (2021)",
             Self::Gen7 => "Gen 7 (2022)",
             Self::Gen8Plus => "Gen 8+ (2023+)",
-            Self::Unknown => "Necunoscută",
+            Self::Unknown => tr("Unknown", "Necunoscută"),
         }
     }
 }
@@ -40,10 +41,10 @@ pub enum SupportTier {
 impl SupportTier {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Verified => "Verificat",
-            Self::SupportedPrefix => "Suportat (detectare automată)",
-            Self::ExperimentalWmi => "Experimental (WMI detectat)",
-            Self::Unsupported => "Doar telemetrie (fără WMI Lenovo)",
+            Self::Verified => tr("Verified", "Verificat"),
+            Self::SupportedPrefix => tr("Supported (auto-detected)", "Suportat (detectare automată)"),
+            Self::ExperimentalWmi => tr("Experimental (WMI detected)", "Experimental (WMI detectat)"),
+            Self::Unsupported => tr("Telemetry only (no Lenovo WMI)", "Doar telemetrie (fără WMI Lenovo)"),
         }
     }
 }

@@ -2,6 +2,7 @@ use thiserror::Error;
 
 use crate::hardware::gamezone::PowerMode;
 use crate::hardware::wmi_client::{WmiClient, WmiError, WmiValue};
+use crate::i18n::{is_ro, tr};
 
 pub const CLASS_FAN_TABLE_DATA: &str = "LENOVO_FAN_TABLE_DATA";
 pub const CLASS_FAN_METHOD: &str = "LENOVO_FAN_METHOD";
@@ -250,38 +251,73 @@ impl FanCurve {
     /// 3. Thermal safety floor on high-temperature steps 8 and 9
     pub fn validate(&self) -> Result<(), FanError> {
         if self.max_rpm < self.min_rpm {
-            return Err(FanError::Validation(format!(
-                "Limite BIOS invalide: min {} > max {}",
-                self.min_rpm, self.max_rpm
-            )));
+            return Err(FanError::Validation(if is_ro() {
+                format!(
+                    "Limite BIOS invalide: min {} > max {}",
+                    self.min_rpm, self.max_rpm
+                )
+            } else {
+                format!(
+                    "Invalid BIOS bounds: min {} > max {}",
+                    self.min_rpm, self.max_rpm
+                )
+            }));
         }
         let (safe_step8_floor, safe_step9_floor) = self.thermal_safety_floors();
 
         for (i, &rpm) in self.rpm_points.iter().enumerate() {
             if rpm < self.min_rpm || rpm > self.max_rpm {
-                return Err(FanError::Validation(format!(
-                    "Punctul {i} ({rpm} RPM) este în afara limitelor BIOS [{}..{}]",
-                    self.min_rpm, self.max_rpm
-                )));
+                return Err(FanError::Validation(if is_ro() {
+                    format!(
+                        "Punctul {i} ({rpm} RPM) este în afara limitelor BIOS [{}..{}]",
+                        self.min_rpm, self.max_rpm
+                    )
+                } else {
+                    format!(
+                        "Point {i} ({rpm} RPM) is outside BIOS bounds [{}..{}]",
+                        self.min_rpm, self.max_rpm
+                    )
+                }));
             }
             if i > 0 && rpm < self.rpm_points[i - 1] {
-                return Err(FanError::Validation(format!(
-                    "Curba trebuie să fie crescătoare (punctul {i}: {rpm} < {})",
-                    self.rpm_points[i - 1]
-                )));
+                return Err(FanError::Validation(if is_ro() {
+                    format!(
+                        "Curba trebuie să fie crescătoare (punctul {i}: {rpm} < {})",
+                        self.rpm_points[i - 1]
+                    )
+                } else {
+                    format!(
+                        "Fan curve must be monotonic (point {i}: {rpm} < {})",
+                        self.rpm_points[i - 1]
+                    )
+                }));
             }
         }
         if self.rpm_points[8] < safe_step8_floor {
-            return Err(FanError::Validation(format!(
-                "Protecție termică: treapta 9 ({}°C) trebuie să fie cel puțin {safe_step8_floor} RPM",
-                self.cpu_temps[8]
-            )));
+            return Err(FanError::Validation(if is_ro() {
+                format!(
+                    "Protecție termică: treapta 9 ({}°C) trebuie să fie cel puțin {safe_step8_floor} RPM",
+                    self.cpu_temps[8]
+                )
+            } else {
+                format!(
+                    "Thermal safety: step 9 ({}°C) must be at least {safe_step8_floor} RPM",
+                    self.cpu_temps[8]
+                )
+            }));
         }
         if self.rpm_points[9] < safe_step9_floor {
-            return Err(FanError::Validation(format!(
-                "Protecție termică: treapta 10 ({}°C) trebuie să fie cel puțin {safe_step9_floor} RPM",
-                self.cpu_temps[9]
-            )));
+            return Err(FanError::Validation(if is_ro() {
+                format!(
+                    "Protecție termică: treapta 10 ({}°C) trebuie să fie cel puțin {safe_step9_floor} RPM",
+                    self.cpu_temps[9]
+                )
+            } else {
+                format!(
+                    "Thermal safety: step 10 ({}°C) must be at least {safe_step9_floor} RPM",
+                    self.cpu_temps[9]
+                )
+            }));
         }
         Ok(())
     }
@@ -384,8 +420,11 @@ impl FanCurve {
             FanTableEncoding::LevelIndices => Ok(self.to_wmi_bytes_levels(bios_ladder)),
             FanTableEncoding::RpmDiv100 => Ok(self.to_wmi_bytes_rpm_div100()),
             FanTableEncoding::Unsupported => Err(FanError::Validation(
-                "BIOS-ul nu expune tabelele de ventilatoare (LENOVO_FAN_TABLE_DATA lipsă)."
-                    .to_string(),
+                tr(
+                    "BIOS does not expose supported fan tables (LENOVO_FAN_TABLE_DATA missing or unsupported).",
+                    "BIOS-ul nu expune tabelele de ventilatoare (LENOVO_FAN_TABLE_DATA lipsă sau nesuportată).",
+                )
+                .to_string(),
             )),
         }
     }

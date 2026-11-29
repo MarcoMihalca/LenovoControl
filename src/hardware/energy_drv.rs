@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::i18n::tr;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
@@ -38,9 +40,9 @@ const ALWAYS_ON_USB_ON_HIBERNATE_OFF: u32 = 0x13;
 
 #[derive(Debug, Error)]
 pub enum EnergyDrvError {
-    #[error("Nu s-a putut deschide \\\\.\\EnergyDrv (necesită driver ACPIVPC și drepturi de Administrator): {0}")]
+    #[error("Could not open \\\\.\\EnergyDrv (requires Lenovo ACPIVPC driver and Administrator privileges): {0}")]
     OpenFailed(windows::core::Error),
-    #[error("DeviceIoControl (0x{ioctl:08X}) a eșuat: {err}")]
+    #[error("DeviceIoControl (0x{ioctl:08X}) failed: {err}")]
     IoctlFailed {
         ioctl: u32,
         err: windows::core::Error,
@@ -74,9 +76,11 @@ pub enum AlwaysOnUsbMode {
 impl AlwaysOnUsbMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Off => "Oprit",
-            Self::WhenSleeping => "Activ în Sleep",
-            Self::WhenSleepingAndHibernating => "Activ în Sleep & Shutdown",
+            Self::Off => tr("Off", "Oprit"),
+            Self::WhenSleeping => tr("When Sleeping", "Activ în Sleep"),
+            Self::WhenSleepingAndHibernating => {
+                tr("When Sleeping & Shutdown", "Activ în Sleep & Shutdown")
+            }
         }
     }
 }

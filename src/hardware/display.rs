@@ -10,11 +10,11 @@ use windows::Win32::Graphics::Gdi::{
 
 #[derive(Debug, Error)]
 pub enum DisplayError {
-    #[error("Nu s-au putut citi setările curente de afișaj")]
+    #[error("Could not read current display settings")]
     EnumFailed,
-    #[error("Rata de refresh {0} Hz nu este suportată pentru rezoluția activă")]
+    #[error("Refresh rate {0} Hz is not supported for the active resolution")]
     UnsupportedRate(u32),
-    #[error("Schimbarea ratei de refresh la {hz} Hz a eșuat (cod Win32: {code})")]
+    #[error("Failed to change refresh rate to {hz} Hz (Win32 code: {code})")]
     ApplyFailed { hz: u32, code: i32 },
 }
 

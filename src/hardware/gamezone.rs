@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::hardware::wmi_client::{WmiClient, WmiError, WmiValue};
+use crate::i18n::tr;
 
 pub const CLASS_GAMEZONE: &str = "LENOVO_GAMEZONE_DATA";
 pub const CLASS_INTELLIGENT_OP_LIST: &str = "LENOVO_INTELLIGENT_OP_LIST";
@@ -88,10 +89,10 @@ impl PowerMode {
 
     pub fn led_hint(self) -> &'static str {
         match self {
-            Self::Quiet => "LED Albastru",
-            Self::Balanced => "LED Alb",
-            Self::Performance => "LED Roșu",
-            Self::Custom => "LED Violet",
+            Self::Quiet => tr("Blue LED", "LED Albastru"),
+            Self::Balanced => tr("White LED", "LED Alb"),
+            Self::Performance => tr("Red LED", "LED Roșu"),
+            Self::Custom => tr("Purple LED", "LED Violet"),
         }
     }
 }

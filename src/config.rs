@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::hardware::gamezone::PowerMode;
+use crate::i18n::{tr, Language};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -58,13 +59,13 @@ impl DashboardCardId {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Cpu => "Procesor (CPU)",
-            Self::IGpu => "Placă Video Integrată (iGPU)",
-            Self::Gpu => "Placă Video Dedicată (dGPU)",
-            Self::Fans => "Ventilatoare",
-            Self::Battery => "Baterie & Alimentare",
-            Self::Ram => "Memorie RAM",
-            Self::Disk => "Disk & Stocare",
+            Self::Cpu => tr("Processor (CPU)", "Procesor (CPU)"),
+            Self::IGpu => tr("Integrated GPU (iGPU)", "Placă Video Integrată (iGPU)"),
+            Self::Gpu => tr("Dedicated GPU (dGPU)", "Placă Video Dedicată (dGPU)"),
+            Self::Fans => tr("Fans", "Ventilatoare"),
+            Self::Battery => tr("Battery & Power", "Baterie & Alimentare"),
+            Self::Ram => tr("RAM Memory", "Memorie RAM"),
+            Self::Disk => tr("Disk & Storage", "Disk & Stocare"),
         }
     }
 
@@ -75,7 +76,7 @@ impl DashboardCardId {
             Self::IGpu => ("GPU %", "VRAM %"),
             Self::Gpu => ("GPU %", "VRAM %"),
             Self::Fans => ("Fan CPU", "Fan GPU"),
-            Self::Battery => ("Nivel %", "Putere W"),
+            Self::Battery => (tr("Level %", "Nivel %"), tr("Power W", "Putere W")),
             Self::Ram => ("RAM %", "Swap %"),
             Self::Disk => ("I/O %", "Temp"),
         }
@@ -139,6 +140,8 @@ pub fn default_dashboard_cards() -> Vec<DashboardCardSlot> {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UiSettings {
+    #[serde(default)]
+    pub language: Language,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
     #[serde(default)]
@@ -302,6 +305,7 @@ fn default_on_ac() -> PowerAutomationRule {
 impl Default for UiSettings {
     fn default() -> Self {
         Self {
+            language: Language::default(),
             close_to_tray: true,
             start_minimized: false,
             startup_power_mode: None,

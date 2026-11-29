@@ -20,7 +20,7 @@ pub const CAP_GPU_CURRENT_TEMP: u32 = 0x0505_0000;
 pub enum PowerLimitError {
     #[error("WMI error: {0}")]
     Wmi(#[from] WmiError),
-    #[error("Valoarea {value} este în afara limitelor BIOS [{min}..={max}] pentru {name}")]
+    #[error("Value {value} is outside BIOS bounds [{min}..={max}] for {name}")]
     OutOfRange {
         name: String,
         value: u32,

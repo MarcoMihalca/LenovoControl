@@ -469,9 +469,11 @@ pub fn collect_nvml_processes(dev: &Device<'_>) -> Vec<DgpuProcess> {
 /// basename for `pid` still matches `name` (prevents PID-reuse TOCTOU kills when elevated).
 pub fn kill_process_by_pid(pid: u32, name: &str) -> Result<(), String> {
     if is_protected_system_process(pid, name) {
-        return Err(format!(
-            "Procesul de sistem '{name}' (PID {pid}) este protejat și nu poate fi oprit."
-        ));
+        return Err(if crate::i18n::is_ro() {
+            format!("Procesul de sistem '{name}' (PID {pid}) este protejat și nu poate fi oprit.")
+        } else {
+            format!("System process '{name}' (PID {pid}) is protected and cannot be terminated.")
+        });
     }
     unsafe {
         let handle = OpenProcess(
@@ -479,7 +481,13 @@ pub fn kill_process_by_pid(pid: u32, name: &str) -> Result<(), String> {
             false,
             pid,
         )
-        .map_err(|e| format!("Nu am putut deschide '{name}' (PID {pid}): {e}"))?;
+        .map_err(|e| {
+            if crate::i18n::is_ro() {
+                format!("Nu am putut deschide '{name}' (PID {pid}): {e}")
+            } else {
+                format!("Could not open '{name}' (PID {pid}): {e}")
+            }
+        })?;
 
         let mut img_buf = [0u16; 520];
         let mut img_len = img_buf.len() as u32;
@@ -492,9 +500,13 @@ pub fn kill_process_by_pid(pid: u32, name: &str) -> Result<(), String> {
         .is_ok();
         if !query_ok || img_len == 0 {
             let _ = CloseHandle(handle);
-            return Err(format!(
-                "Nu s-a putut verifica identitatea procesului '{name}' (PID {pid}) înainte de oprire."
-            ));
+            return Err(if crate::i18n::is_ro() {
+                format!(
+                    "Nu s-a putut verifica identitatea procesului '{name}' (PID {pid}) înainte de oprire."
+                )
+            } else {
+                format!("Could not verify process identity for '{name}' (PID {pid}) before termination.")
+            });
         }
 
         let full_path = String::from_utf16_lossy(&img_buf[..img_len as usize]);
@@ -507,14 +519,22 @@ pub fn kill_process_by_pid(pid: u32, name: &str) -> Result<(), String> {
             || is_protected_system_process(pid, live_basename)
         {
             let _ = CloseHandle(handle);
-            return Err(format!(
-                "PID {pid} aparține acum altui proces ('{live_basename}'), oprirea a fost anulată."
-            ));
+            return Err(if crate::i18n::is_ro() {
+                format!("PID {pid} aparține acum altui proces ('{live_basename}'), oprirea a fost anulată.")
+            } else {
+                format!("PID {pid} now belongs to another process ('{live_basename}'), termination cancelled.")
+            });
         }
 
         let res = TerminateProcess(handle, 1);
         let _ = CloseHandle(handle);
-        res.map_err(|e| format!("Nu am putut opri '{name}' (PID {pid}): {e}"))
+        res.map_err(|e| {
+            if crate::i18n::is_ro() {
+                format!("Nu am putut opri '{name}' (PID {pid}): {e}")
+            } else {
+                format!("Could not terminate '{name}' (PID {pid}): {e}")
+            }
+        })
     }
 }
 
