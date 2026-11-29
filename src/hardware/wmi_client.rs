@@ -58,7 +58,9 @@ impl WmiValue {
             WmiValue::U8(v) => Some(*v as u64),
             WmiValue::U16(v) => Some(*v as u64),
             WmiValue::U32(v) => Some(*v as u64),
-            WmiValue::I32(v) => u64::try_from(*v).ok(),
+            // WMI COM frequently marshals uint32 properties (e.g. capability bitmasks, AdapterRAM) as VT_I4;
+            // preserve all 32 unsigned bits rather than failing when bit 31 is set.
+            WmiValue::I32(v) => Some((*v as u32) as u64),
             WmiValue::U64(v) => Some(*v),
             // WMI CIM uint64 fields (Capacity, Size, etc.) arrive as VT_BSTR decimal strings
             WmiValue::String(s) => s.trim().parse::<u64>().ok(),
@@ -71,7 +73,7 @@ impl WmiValue {
             WmiValue::U8(v) => Some(v as u32),
             WmiValue::U16(v) => Some(v as u32),
             WmiValue::U32(v) => Some(v),
-            WmiValue::I32(v) => u32::try_from(v).ok(),
+            WmiValue::I32(v) => Some(v as u32),
             WmiValue::U64(v) => u32::try_from(v).ok(),
             WmiValue::Bool(v) => Some(u32::from(v)),
             _ => None,
@@ -360,6 +362,8 @@ impl WmiClient {
                 EOAC_NONE,
             );
 
+            const WBEM_S_TIMEDOUT: i32 = 0x0004_0004;
+
             while !stop.load(Ordering::Relaxed) {
                 let mut objs = [None; 1];
                 let mut returned = 0u32;
@@ -370,8 +374,12 @@ impl WmiClient {
                             on_event(row);
                         }
                     }
-                } else if hr.is_err() && hr.0 != 0x00040004 {
-                    // 0x00040004 = WBEM_S_TIMEDOUT
+                } else if hr == S_FALSE {
+                    // Enumerator reached end cleanly (e.g. unsupported event provider); avoid spinning.
+                    break;
+                } else if hr.0 == WBEM_S_TIMEDOUT {
+                    continue;
+                } else if hr.is_err() {
                     return Err(WmiError::Win(hr.into()));
                 }
             }
@@ -402,6 +410,74 @@ fn init_com_once() -> Result<(), WmiError> {
     Ok(())
 }
 
+struct SafeArrayGuard {
+    psa: *mut SAFEARRAY,
+    accessed: bool,
+    owned: bool,
+}
+
+impl SafeArrayGuard {
+    fn owned(psa: *mut SAFEARRAY) -> Self {
+        Self {
+            psa,
+            accessed: false,
+            owned: true,
+        }
+    }
+
+    fn borrowed(psa: *mut SAFEARRAY) -> Self {
+        Self {
+            psa,
+            accessed: false,
+            owned: false,
+        }
+    }
+
+    unsafe fn access(&mut self) -> Result<*mut std::ffi::c_void, WmiError> {
+        let mut ptr = std::ptr::null_mut();
+        SafeArrayAccessData(self.psa, &mut ptr)?;
+        self.accessed = true;
+        Ok(ptr)
+    }
+
+    unsafe fn unaccess(&mut self) -> Result<(), WmiError> {
+        if self.accessed {
+            self.accessed = false;
+            SafeArrayUnaccessData(self.psa)?;
+        }
+        Ok(())
+    }
+
+    fn release_ownership(mut self) -> *mut SAFEARRAY {
+        self.owned = false;
+        self.psa
+    }
+}
+
+impl Drop for SafeArrayGuard {
+    fn drop(&mut self) {
+        if !self.psa.is_null() {
+            unsafe {
+                if self.accessed {
+                    let _ = SafeArrayUnaccessData(self.psa);
+                }
+                if self.owned {
+                    let _ = SafeArrayDestroy(self.psa);
+                }
+            }
+        }
+    }
+}
+
+fn safe_array_len(lbound: i32, ubound: i32) -> usize {
+    ubound
+        .checked_sub(lbound)
+        .and_then(|d| d.checked_add(1))
+        .filter(|&n| n > 0)
+        .map(|n| n as usize)
+        .unwrap_or(0)
+}
+
 unsafe fn extract_row(obj: &IWbemClassObject) -> Result<WmiRow, WmiError> {
     let mut row = WmiRow::default();
 
@@ -425,27 +501,27 @@ unsafe fn extract_row(obj: &IWbemClassObject) -> Result<WmiRow, WmiError> {
     )?;
 
     if !names_sa.is_null() {
+        let mut guard = SafeArrayGuard::owned(names_sa);
         let lbound = SafeArrayGetLBound(names_sa, 1)?;
         let ubound = SafeArrayGetUBound(names_sa, 1)?;
-        let mut data_ptr = std::ptr::null_mut();
-        SafeArrayAccessData(names_sa, &mut data_ptr)?;
-        let count = (ubound - lbound + 1).max(0) as usize;
-        let slice = std::slice::from_raw_parts(data_ptr as *const BSTR, count);
-
-        for bstr_name in slice {
-            let prop_name = bstr_name.to_string();
-            let wide = to_wide_null(&prop_name);
-            let mut val = VARIANT::default();
-            if obj
-                .Get(PCWSTR(wide.as_ptr()), 0, &mut val, None, None)
-                .is_ok()
-            {
-                row.fields.insert(prop_name, variant_to_wmi_value(&val));
+        let count = safe_array_len(lbound, ubound);
+        if count > 0 {
+            let data_ptr = guard.access()?;
+            if !data_ptr.is_null() {
+                let slice = std::slice::from_raw_parts(data_ptr as *const BSTR, count);
+                for bstr_name in slice {
+                    let prop_name = bstr_name.to_string();
+                    let wide = to_wide_null(&prop_name);
+                    let mut val = VARIANT::default();
+                    if obj
+                        .Get(PCWSTR(wide.as_ptr()), 0, &mut val, None, None)
+                        .is_ok()
+                    {
+                        row.fields.insert(prop_name, variant_to_wmi_value(&val));
+                    }
+                }
             }
         }
-
-        let _ = SafeArrayUnaccessData(names_sa);
-        let _ = SafeArrayDestroy(names_sa);
     }
 
     Ok(row)
@@ -472,12 +548,26 @@ unsafe fn variant_to_wmi_value(var: &VARIANT) -> WmiValue {
         let Ok(ubound) = SafeArrayGetUBound(psa, 1) else {
             return WmiValue::Empty;
         };
-        let count = (ubound - lbound + 1).max(0) as usize;
-        let mut ptr = std::ptr::null_mut();
-        if SafeArrayAccessData(psa, &mut ptr).is_err() {
+        let count = safe_array_len(lbound, ubound);
+        if count == 0 {
+            return if base_vt == VT_UI1 {
+                WmiValue::U8Array(Vec::new())
+            } else if base_vt == VT_UI2 || base_vt == VT_I2 {
+                WmiValue::U16Array(Vec::new())
+            } else if base_vt == VT_UI4 || base_vt == VT_I4 {
+                WmiValue::U32Array(Vec::new())
+            } else {
+                WmiValue::Empty
+            };
+        }
+        let mut guard = SafeArrayGuard::borrowed(psa);
+        let Ok(ptr) = guard.access() else {
+            return WmiValue::Empty;
+        };
+        if ptr.is_null() {
             return WmiValue::Empty;
         }
-        let result = if base_vt == VT_UI1 {
+        return if base_vt == VT_UI1 {
             let slice = std::slice::from_raw_parts(ptr as *const u8, count);
             WmiValue::U8Array(slice.to_vec())
         } else if base_vt == VT_UI2 || base_vt == VT_I2 {
@@ -489,8 +579,6 @@ unsafe fn variant_to_wmi_value(var: &VARIANT) -> WmiValue {
         } else {
             WmiValue::Empty
         };
-        let _ = SafeArrayUnaccessData(psa);
-        return result;
     }
 
     if vt == VT_BOOL {
@@ -546,14 +634,20 @@ unsafe fn wmi_value_to_variant(val: &WmiValue) -> Result<VARIANT, WmiError> {
             if psa.is_null() {
                 return Err(WmiError::TypeMismatch("SafeArrayCreateVector(VT_UI1)".into()));
             }
-            let mut ptr = std::ptr::null_mut();
-            SafeArrayAccessData(psa, &mut ptr)?;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
-            SafeArrayUnaccessData(psa)?;
+            let mut guard = SafeArrayGuard::owned(psa);
+            if !bytes.is_empty() {
+                let ptr = guard.access()?;
+                if ptr.is_null() {
+                    return Err(WmiError::TypeMismatch("SafeArrayAccessData null ptr".into()));
+                }
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+                guard.unaccess()?;
+            }
 
+            let raw_psa = guard.release_ownership();
             let mut raw: windows::core::imp::VARIANT = std::mem::zeroed();
             raw.Anonymous.Anonymous.vt = VT_ARRAY.0 | VT_UI1.0;
-            raw.Anonymous.Anonymous.Anonymous.parray = psa.cast();
+            raw.Anonymous.Anonymous.Anonymous.parray = raw_psa.cast();
             Ok(VARIANT::from_raw(raw))
         }
         WmiValue::U16Array(_) | WmiValue::U32Array(_) => Err(WmiError::TypeMismatch(
@@ -569,6 +663,16 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wmi_value_i32_bit31_preserves_unsigned_bits() {
+        assert_eq!(WmiValue::I32(-1).as_u32(), Some(u32::MAX));
+        assert_eq!(WmiValue::I32(i32::MIN).as_u32(), Some(0x8000_0000));
+        assert_eq!(WmiValue::I32(i32::MIN).as_u64(), Some(0x8000_0000));
+        assert_eq!(WmiValue::I32(-1).as_u64(), Some(u32::MAX as u64));
+        assert_eq!(safe_array_len(0, -1), 0);
+        assert_eq!(safe_array_len(0, 3), 4);
+    }
 
     #[test]
     fn queries_win32_computersystem_via_com_wmi() {

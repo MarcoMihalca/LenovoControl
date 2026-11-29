@@ -195,7 +195,7 @@ pub fn format_tray_tooltip(
     };
 
     let full = format!(
-        "{header}\nCPU {}°C ({:.0}%) · {gpu_str}\n{ram_str} · {disk_str}\nFans {} / {} RPM",
+        "{header}\nCPU {}°C ({:.0}%) · {gpu_str}\n{ram_str} · {disk_str}\nVent. {}/{} RPM",
         tel.cpu_temp_c, tel.cpu_usage_pct, tel.fan1_rpm, tel.fan2_rpm
     );
     clamp_tooltip(&full)
@@ -286,6 +286,7 @@ struct NativeTrayIcon {
     hicon: HICON,
     dev_notify: HDEVNOTIFY,
     state_ptr: *mut TrayWndState,
+    registered: bool,
 }
 
 impl NativeTrayIcon {
@@ -345,16 +346,25 @@ impl NativeTrayIcon {
             )
             .unwrap_or_default();
 
-            let hicon = create_mode_hicon(mode)?;
-            let tray = Self {
+            let Some(hicon) = create_mode_hicon(mode) else {
+                if !dev_notify.is_invalid() {
+                    let _ = UnregisterDeviceNotification(dev_notify);
+                }
+                let _ = SetWindowLongPtrW(hwnd, GWL_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
+                drop(Box::from_raw(state_ptr));
+                return None;
+            };
+            let mut tray = Self {
                 hwnd,
                 hicon,
                 dev_notify,
                 state_ptr,
+                registered: false,
             };
-            if !tray.register_icon(initial_tooltip) {
-                return None;
-            }
+            // Keep the hidden message window alive even if Explorer's taskbar is not ready yet
+            // during early Windows logon; retry via TaskbarCreated and the 2s loop timer.
+            tray.registered = tray.register_icon(initial_tooltip);
             Some(tray)
         }
     }
@@ -383,13 +393,18 @@ impl NativeTrayIcon {
         }
     }
 
-    fn register_icon(&self, tooltip: &str) -> bool {
+    fn register_icon(&mut self, tooltip: &str) -> bool {
         let mut nid = self.build_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP);
         Self::fill_tip(&mut nid, tooltip);
-        unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() }
+        let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
+        self.registered = ok;
+        ok
     }
 
     fn set_tooltip(&self, tooltip: &str) {
+        if !self.registered {
+            return;
+        }
         let mut nid = self.build_nid(NIF_TIP);
         Self::fill_tip(&mut nid, tooltip);
         unsafe {
@@ -401,9 +416,13 @@ impl NativeTrayIcon {
         if let Some(new_icon) = create_mode_hicon(mode) {
             let old = self.hicon;
             self.hicon = new_icon;
-            let nid = self.build_nid(NIF_ICON);
+            if self.registered {
+                let nid = self.build_nid(NIF_ICON);
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
+            }
             unsafe {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
                 if !old.is_invalid() {
                     let _ = DestroyIcon(old);
                 }
@@ -415,8 +434,10 @@ impl NativeTrayIcon {
 impl Drop for NativeTrayIcon {
     fn drop(&mut self) {
         unsafe {
-            let nid = self.build_nid(NIF_ICON);
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            if self.registered {
+                let nid = self.build_nid(NIF_ICON);
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
             if !self.dev_notify.is_invalid() {
                 let _ = UnregisterDeviceNotification(self.dev_notify);
             }
@@ -521,27 +542,34 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                 quit: item_quit.id().clone(),
             };
 
-            if menu
-                .append_items(&[
-                    &item_show,
-                    &PredefinedMenuItem::separator(),
-                    &item_quiet,
-                    &item_balanced,
-                    &item_perf,
-                    &item_custom,
-                    &PredefinedMenuItem::separator(),
-                    &item_full_speed,
-                    &item_conservation,
-                    &PredefinedMenuItem::separator(),
-                    &item_hz_low,
-                    &item_hz_max,
-                    &PredefinedMenuItem::separator(),
-                    &item_cool_shutdown,
-                    &PredefinedMenuItem::separator(),
-                    &item_quit,
-                ])
-                .is_err()
-            {
+            let has_dual_refresh = cfg.supported_rates.len() >= 2 && low_hz != max_hz;
+            let sep_1 = PredefinedMenuItem::separator();
+            let sep_2 = PredefinedMenuItem::separator();
+            let sep_hz = PredefinedMenuItem::separator();
+            let sep_cool = PredefinedMenuItem::separator();
+            let sep_quit = PredefinedMenuItem::separator();
+            let mut menu_items: Vec<&dyn muda::IsMenuItem> = vec![
+                &item_show,
+                &sep_1,
+                &item_quiet,
+                &item_balanced,
+                &item_perf,
+                &item_custom,
+                &sep_2,
+                &item_full_speed,
+                &item_conservation,
+            ];
+            if has_dual_refresh {
+                menu_items.push(&sep_hz);
+                menu_items.push(&item_hz_low);
+                menu_items.push(&item_hz_max);
+            }
+            menu_items.push(&sep_cool);
+            menu_items.push(&item_cool_shutdown);
+            menu_items.push(&sep_quit);
+            menu_items.push(&item_quit);
+
+            if menu.append_items(&menu_items).is_err() {
                 tracing::warn!("Failed to build tray context menu");
                 return;
             }
@@ -561,6 +589,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
             let mut last_mode = initial_mode;
             let mut last_tooltip = String::from("LOQControl");
             let mut last_tooltip_refresh = Instant::now() - Duration::from_secs(10);
+            let mut last_register_retry = Instant::now();
             let mut last_toggle_click = Instant::now() - Duration::from_secs(5);
             let mut full_speed_cached = false;
             let mut conservation_cached = false;
@@ -573,6 +602,14 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
+                    }
+                }
+
+                // Retry registering the tray icon if Explorer started after LOQControl at Windows logon
+                if !tray.registered && last_register_retry.elapsed() >= Duration::from_secs(2) {
+                    last_register_retry = Instant::now();
+                    if tray.register_icon(&last_tooltip) {
+                        tracing::info!("Registered native tray icon after delayed Explorer startup");
                     }
                 }
 
@@ -697,13 +734,14 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     let id = evt.id;
                     if id == ids.quit {
                         cfg.stop_flag.store(true, Ordering::Relaxed);
+                        let _ = cfg.ai_wake.try_send(());
                         unsafe {
                             menu.detach_menu_subclass_from_hwnd(tray.hwnd.0 as isize);
                         }
                         drop(tray);
                         cfg.ctx.send_viewport_cmd(ViewportCommand::Close);
                         cfg.ctx.request_repaint();
-                        std::thread::sleep(Duration::from_millis(80));
+                        std::thread::sleep(Duration::from_millis(150));
                         std::process::exit(0);
                     } else if id == ids.show {
                         last_toggle_click = Instant::now();
@@ -717,7 +755,8 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     } else if id == ids.custom {
                         apply_tray_power_mode(&cfg, PowerMode::Custom);
                     } else if id == ids.full_speed {
-                        let next = !full_speed_cached;
+                        let live_full = cfg.hw.get_fan_full_speed().unwrap_or(full_speed_cached);
+                        let next = !live_full;
                         match cfg.hw.set_fan_full_speed(next) {
                             Ok(actual) => {
                                 full_speed_cached = actual;
@@ -727,7 +766,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                                 notify_ui(
                                     &cfg,
                                     if actual {
-                                        "Full Speed PORNIT"
+                                        "Full Speed pornit"
                                     } else {
                                         "Full Speed oprit"
                                     },
@@ -737,7 +776,14 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                             Err(e) => notify_ui(&cfg, &format!("Full Speed: {e}"), true),
                         }
                     } else if id == ids.conservation {
-                        let next_on = !conservation_cached;
+                        let live_cons = cfg
+                            .hw
+                            .read_energy_state()
+                            .ok()
+                            .and_then(|s| s.battery_mode)
+                            .map(|m| m == BatteryChargeMode::Conservation)
+                            .unwrap_or(conservation_cached);
+                        let next_on = !live_cons;
                         let target = if next_on {
                             BatteryChargeMode::Conservation
                         } else {
@@ -746,21 +792,21 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                         match cfg.hw.set_battery_charge_mode(target) {
                             Ok(()) => {
                                 conservation_cached = next_on;
-                                notify_ui(&cfg, &format!("Baterie -> {}", target.label()), false);
+                                notify_ui(&cfg, &format!("Baterie → {}", target.label()), false);
                             }
                             Err(e) => notify_ui(&cfg, &format!("Baterie: {e}"), true),
                         }
                     } else if id == ids.hz_low {
                         match cfg.hw.set_refresh_rate(low_hz) {
                             Ok(()) => {
-                                notify_ui(&cfg, &format!("Refresh Rate -> {low_hz} Hz"), false)
+                                notify_ui(&cfg, &format!("Refresh Rate → {low_hz} Hz"), false)
                             }
                             Err(e) => notify_ui(&cfg, &format!("Refresh Rate: {e}"), true),
                         }
                     } else if id == ids.hz_max {
                         match cfg.hw.set_refresh_rate(max_hz) {
                             Ok(()) => {
-                                notify_ui(&cfg, &format!("Refresh Rate -> {max_hz} Hz"), false)
+                                notify_ui(&cfg, &format!("Refresh Rate → {max_hz} Hz"), false)
                             }
                             Err(e) => notify_ui(&cfg, &format!("Refresh Rate: {e}"), true),
                         }
@@ -936,7 +982,7 @@ fn apply_tray_power_mode(cfg: &TraySpawnConfig, mode: PowerMode) {
         Ok(actual) => {
             *cfg.current_mode.write() = Some(actual);
             let _ = cfg.ai_wake.try_send(());
-            notify_ui(cfg, &format!("Power Mode -> {}", actual.label()), false);
+            notify_ui(cfg, &format!("Power Mode → {}", actual.label()), false);
         }
         Err(e) => notify_ui(cfg, &format!("Power Mode: {e}"), true),
     }
@@ -1055,7 +1101,7 @@ mod tests {
             assert!(tip.contains("dGPU 87°C (99%)"));
             assert!(tip.contains("RAM 15.2/15.2 GB (100%)"));
             assert!(tip.contains("SSD 68°C"));
-            assert!(tip.contains("Fans 5200 / 5200 RPM"));
+            assert!(tip.contains("Vent. 5200/5200 RPM"));
         }
 
         // When on iGPU (dGPU off) and plugged in at 100% (0W): shows iGPU + clean "(AC)"
@@ -1066,7 +1112,7 @@ mod tests {
         assert!(igpu_tip.contains("Bat 100% (AC)"));
         assert!(!igpu_tip.contains("+0W"));
         assert!(igpu_tip.contains("iGPU 40°C (24%)"));
-        assert!(igpu_tip.contains("Fans 5200 / 5200 RPM"));
+        assert!(igpu_tip.contains("Vent. 5200/5200 RPM"));
 
         let cool_tip = format_tray_tooltip(
             Some(PowerMode::Custom),
@@ -1075,5 +1121,19 @@ mod tests {
         );
         assert!(cool_tip.encode_utf16().count() <= TRAY_TOOLTIP_MAX_CHARS);
         assert!(cool_tip.contains("COOL SHUTDOWN 02:45"));
+    }
+
+    #[test]
+    fn clamp_tooltip_respects_127_utf16_code_units_with_multibyte_chars() {
+        // Surrogate-pair characters (2 UTF-16 code units each) plus Romanian diacritics (1 UTF-16 unit each)
+        let long = format!("{}ăîșțâ{}", "A".repeat(120), "😀".repeat(10));
+        let clamped = clamp_tooltip(&long);
+        assert!(
+            clamped.encode_utf16().count() <= TRAY_TOOLTIP_MAX_CHARS,
+            "clamped UTF-16 count = {}",
+            clamped.encode_utf16().count()
+        );
+        // Must never split a surrogate pair or produce invalid UTF-8
+        assert!(clamped.ends_with('😀') || clamped.ends_with('â'));
     }
 }

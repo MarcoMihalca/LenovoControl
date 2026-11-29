@@ -51,11 +51,13 @@ pub struct PowerLimitSpec {
 
 impl PowerLimitSpec {
     pub fn snap_value(&self, val: u32) -> u32 {
-        let clamped = val.clamp(self.min, self.max);
-        let step = self.step.max(1);
-        let offset = clamped.saturating_sub(self.min);
-        let snapped = self.min + ((offset + step / 2) / step) * step;
-        snapped.clamp(self.min, self.max)
+        let hi = self.max.max(self.min);
+        let clamped = val.clamp(self.min, hi) as u64;
+        let min = self.min as u64;
+        let step = self.step.max(1) as u64;
+        let offset = clamped.saturating_sub(min);
+        let snapped = min.saturating_add(((offset.saturating_add(step / 2)) / step) * step);
+        snapped.clamp(min, hi as u64) as u32
     }
 
     pub fn validate(&self, val: u32) -> Result<u32, PowerLimitError> {

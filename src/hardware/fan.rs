@@ -14,6 +14,53 @@ pub enum FanError {
     Validation(String),
 }
 
+/// Encoding expected by `LENOVO_FAN_METHOD::Fan_Set_Table` on this laptop generation:
+/// - `LevelIndices`: Gen 8+ ECs (`LOQ`, `Legion Gen 8/9/10`) expect 1-based level indices `1..=10`.
+/// - `RpmDiv100`: Gen 6/7 ECs (`Legion 5/7 Gen 6/7`, `IdeaPad Gaming 3`) expect `RPM / 100` (e.g. `14..=52`).
+/// - `Unsupported`: BIOS exposes no `LENOVO_FAN_TABLE_DATA` rows; writing is refused for safety.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FanTableEncoding {
+    LevelIndices,
+    RpmDiv100,
+    #[default]
+    Unsupported,
+}
+
+/// Detects the safe `Fan_Set_Table` byte encoding from live `LENOVO_FAN_TABLE_DATA` rows.
+pub fn detect_fan_encoding(rows: &[FanTableRow]) -> FanTableEncoding {
+    let valid_rows: Vec<&FanTableRow> = rows.iter().filter(|r| r.fan_speeds.len() >= 10).collect();
+    if valid_rows.is_empty() {
+        return FanTableEncoding::Unsupported;
+    }
+
+    // Gen 8+ schema uses sensor IDs 4 (CPU) / 5 (GPU) and level indices 1..=10
+    if valid_rows
+        .iter()
+        .any(|r| (r.fan_id == 1 && r.sensor_id == 4) || (r.fan_id == 2 && r.sensor_id == 5))
+    {
+        return FanTableEncoding::LevelIndices;
+    }
+
+    // Gen 6/7 schema uses sensor IDs 0 (CPU) / 1 (GPU) / 3 (IC) and RPM/100 values
+    if valid_rows.iter().any(|r| {
+        (r.fan_id == 1 && r.sensor_id == 0)
+            || (r.fan_id == 2 && r.sensor_id == 1)
+            || (r.fan_id == 1 && r.sensor_id == 3)
+    }) {
+        return FanTableEncoding::RpmDiv100;
+    }
+
+    // Fallback heuristic: tables whose speed entries are small (<= 100) represent RPM/100
+    let has_full_rpm = valid_rows
+        .iter()
+        .any(|r| r.fan_speeds.iter().any(|&v| v > 100));
+    if has_full_rpm {
+        FanTableEncoding::LevelIndices
+    } else {
+        FanTableEncoding::RpmDiv100
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FanTableRow {
     pub mode: u16,
@@ -114,22 +161,35 @@ impl FanCurve {
 
         for row in source {
             if row.fan_speeds.len() >= 10 {
+                // Gen 6/7 BIOSes sometimes store speeds in RPM/100 (e.g. 14..48); normalize to RPM for UI
+                let scale: u16 = if row.max_rpm > 0 && row.max_rpm <= 100
+                    || row.fan_speeds.iter().copied().max().unwrap_or(0) <= 100
+                {
+                    100
+                } else {
+                    1
+                };
                 for i in 0..10 {
-                    curve.rpm_points[i] = row.fan_speeds[i];
+                    curve.rpm_points[i] = row.fan_speeds[i].saturating_mul(scale);
                 }
-                curve.min_rpm = row.min_rpm;
-                curve.max_rpm = row.max_rpm.max(100);
+                curve.min_rpm = row.min_rpm.saturating_mul(scale);
+                let scaled_max = row.max_rpm.saturating_mul(scale);
+                let data_max = curve.rpm_points.iter().copied().max().unwrap_or(100);
+                curve.max_rpm = scaled_max.max(data_max).max(curve.min_rpm).max(100);
                 if row.rpm_step > 0 {
-                    curve.rpm_step = row.rpm_step;
+                    curve.rpm_step = row.rpm_step.saturating_mul(scale).max(100);
                 }
             }
             if row.sensor_temps.len() >= 10 {
                 let mut temps = [0u16; 10];
                 temps.copy_from_slice(&row.sensor_temps[..10]);
                 match (row.fan_id, row.sensor_id) {
-                    (1, 4) => curve.cpu_temps = temps,
-                    (2, 5) => curve.gpu_temps = temps,
-                    (1, 1) => curve.ic_temps = temps,
+                    // Gen 8+ (1,4) / Gen 6-7 (1,0) = CPU
+                    (1, 4) | (1, 0) => curve.cpu_temps = temps,
+                    // Gen 8+ (2,5) / Gen 6-7 (2,1) = GPU
+                    (2, 5) | (2, 1) => curve.gpu_temps = temps,
+                    // Gen 8+ (1,1) / Gen 6-7 (1,3) = IC
+                    (1, 1) | (1, 3) => curve.ic_temps = temps,
                     _ => {}
                 }
             }
@@ -137,11 +197,33 @@ impl FanCurve {
         curve
     }
 
-    /// Snap a raw RPM value to the BIOS step (100 RPM) and clamp within hardware bounds.
+    fn bounds_u32(&self) -> (u32, u32) {
+        let lo = self.min_rpm as u32;
+        let hi = (self.max_rpm as u32).max(lo);
+        (lo, hi)
+    }
+
+    fn thermal_safety_floors(&self) -> (u16, u16) {
+        let (_, hi) = self.bounds_u32();
+        let floor8 = ((hi * 65) / 100) as u16;
+        let floor9 = ((hi * 80) / 100) as u16;
+        (floor8, floor9)
+    }
+
+    /// Snap a raw RPM value to the nearest BIOS step (e.g. 100 RPM) and clamp within hardware bounds.
     pub fn snap_rpm(&self, raw: u16) -> u16 {
-        let step = self.rpm_step.max(100);
-        let rounded = ((raw + step / 2) / step) * step;
-        rounded.clamp(self.min_rpm, self.max_rpm)
+        let (lo, hi) = self.bounds_u32();
+        let step = self.rpm_step.max(100) as u32;
+        let rounded = ((raw as u32 + step / 2) / step) * step;
+        rounded.clamp(lo, hi) as u16
+    }
+
+    /// Snap a raw RPM floor **up** to the next BIOS step so safety floors never round below `validate()`.
+    pub fn snap_rpm_ceil(&self, raw: u16) -> u16 {
+        let (lo, hi) = self.bounds_u32();
+        let step = self.rpm_step.max(100) as u32;
+        let rounded = (raw as u32).div_ceil(step) * step;
+        rounded.clamp(lo, hi) as u16
     }
 
     /// Enforce safety invariants:
@@ -149,8 +231,13 @@ impl FanCurve {
     /// 2. Monotonically non-decreasing across steps 0..9
     /// 3. Thermal safety floor on high-temperature steps 8 and 9
     pub fn validate(&self) -> Result<(), FanError> {
-        let safe_step8_floor = (self.max_rpm as f32 * 0.65) as u16;
-        let safe_step9_floor = (self.max_rpm as f32 * 0.80) as u16;
+        if self.max_rpm < self.min_rpm {
+            return Err(FanError::Validation(format!(
+                "Limite BIOS invalide: min {} > max {}",
+                self.min_rpm, self.max_rpm
+            )));
+        }
+        let (safe_step8_floor, safe_step9_floor) = self.thermal_safety_floors();
 
         for (i, &rpm) in self.rpm_points.iter().enumerate() {
             if rpm < self.min_rpm || rpm > self.max_rpm {
@@ -168,19 +255,58 @@ impl FanCurve {
         }
         if self.rpm_points[8] < safe_step8_floor {
             return Err(FanError::Validation(format!(
-                "Protecție termică: treapta 9 (97°C) trebuie să fie cel puțin {safe_step8_floor} RPM"
+                "Protecție termică: treapta 9 ({}°C) trebuie să fie cel puțin {safe_step8_floor} RPM",
+                self.cpu_temps[8]
             )));
         }
         if self.rpm_points[9] < safe_step9_floor {
             return Err(FanError::Validation(format!(
-                "Protecție termică: treapta 10 (100°C) trebuie să fie cel puțin {safe_step9_floor} RPM"
+                "Protecție termică: treapta 10 ({}°C) trebuie să fie cel puțin {safe_step9_floor} RPM",
+                self.cpu_temps[9]
             )));
         }
         Ok(())
     }
 
+    fn enforce_thermal_floors(&mut self) {
+        let (floor8, floor9) = self.thermal_safety_floors();
+        let safe8 = self.snap_rpm_ceil(floor8);
+        let safe9 = self.snap_rpm_ceil(floor9);
+        if self.rpm_points[8] < safe8 {
+            self.rpm_points[8] = safe8;
+        }
+        if self.rpm_points[9] < safe9 {
+            self.rpm_points[9] = safe9;
+        }
+        if self.rpm_points[9] < self.rpm_points[8] {
+            self.rpm_points[9] = self.rpm_points[8];
+        }
+    }
+
+    /// Sanitizes all 10 points (bounds, monotonicity `0..10`, and thermal safety floors).
+    /// Safe to call after loading presets or external config curves on any max-RPM laptop.
+    pub fn sanitize_all(&mut self) {
+        if self.max_rpm < self.min_rpm {
+            self.max_rpm = self.min_rpm;
+        }
+        for i in 0..self.rpm_points.len() {
+            self.rpm_points[i] = self.snap_rpm(self.rpm_points[i]);
+            if i > 0 && self.rpm_points[i] < self.rpm_points[i - 1] {
+                self.rpm_points[i] = self.rpm_points[i - 1];
+            }
+        }
+        self.enforce_thermal_floors();
+    }
+
     /// Enforce monotonicity and thermal safety automatically while user drags point `changed_idx`.
     pub fn sanitize_after_drag(&mut self, changed_idx: usize) {
+        if self.max_rpm < self.min_rpm {
+            self.max_rpm = self.min_rpm;
+        }
+        if changed_idx >= self.rpm_points.len() {
+            self.sanitize_all();
+            return;
+        }
         self.rpm_points[changed_idx] = self.snap_rpm(self.rpm_points[changed_idx]);
         let val = self.rpm_points[changed_idx];
         for rpm in self.rpm_points.iter_mut().take(changed_idx) {
@@ -193,20 +319,10 @@ impl FanCurve {
                 *rpm = val;
             }
         }
-        let safe8 = self.snap_rpm((self.max_rpm as f32 * 0.65) as u16);
-        let safe9 = self.snap_rpm((self.max_rpm as f32 * 0.80) as u16);
-        if self.rpm_points[8] < safe8 {
-            self.rpm_points[8] = safe8;
-        }
-        if self.rpm_points[9] < safe9 {
-            self.rpm_points[9] = safe9;
-        }
-        if self.rpm_points[9] < self.rpm_points[8] {
-            self.rpm_points[9] = self.rpm_points[8];
-        }
+        self.enforce_thermal_floors();
     }
 
-    /// Encode the Lenovo WMI `Fan_Set_Table` 64-byte payload for Gen 8 EC 0x8227 (`LOQ 15APH8` / `LYCN`):
+    /// Encode the Lenovo WMI `Fan_Set_Table` 64-byte payload for Gen 8+ EC (`LOQ` / `Legion Gen 8+`):
     /// - Byte 0: `FSTM` = 1 (enable custom table)
     /// - Byte 1: `FSID` = 0 (all fans / table selector)
     /// - Bytes 2..5: `FSTL` (u32 LE = 0)
@@ -224,6 +340,36 @@ impl FanCurve {
         }
         buf.resize(64, 0);
         buf
+    }
+
+    /// Encode the Lenovo WMI `Fan_Set_Table` 64-byte payload for Gen 6/7 ECs expecting `RPM / 100`.
+    pub fn to_wmi_bytes_rpm_div100(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(64);
+        buf.push(1u8); // FSTM
+        buf.push(0u8); // FSID
+        buf.extend_from_slice(&0u32.to_le_bytes()); // FSTL
+        for &rpm in &self.rpm_points {
+            let scaled = rpm / 100;
+            buf.extend_from_slice(&scaled.to_le_bytes());
+        }
+        buf.resize(64, 0);
+        buf
+    }
+
+    /// Encodes the curve using the laptop's detected `FanTableEncoding`, refusing unsupported ECs.
+    pub fn to_wmi_bytes(
+        &self,
+        encoding: FanTableEncoding,
+        bios_ladder: &[u16; 10],
+    ) -> Result<Vec<u8>, FanError> {
+        match encoding {
+            FanTableEncoding::LevelIndices => Ok(self.to_wmi_bytes_levels(bios_ladder)),
+            FanTableEncoding::RpmDiv100 => Ok(self.to_wmi_bytes_rpm_div100()),
+            FanTableEncoding::Unsupported => Err(FanError::Validation(
+                "BIOS-ul nu expune tabelele de ventilatoare (LENOVO_FAN_TABLE_DATA lipsă)."
+                    .to_string(),
+            )),
+        }
     }
 }
 
@@ -282,14 +428,15 @@ pub fn get_current_fan_table(
     Ok((fans, sensors))
 }
 
-pub fn apply_fan_curve(
+pub fn apply_fan_curve_with_encoding(
     wmi: &WmiClient,
     curve: &FanCurve,
     bios_ladder: &[u16; 10],
+    encoding: FanTableEncoding,
 ) -> Result<(), FanError> {
     curve.validate()?;
+    let payload = curve.to_wmi_bytes(encoding, bios_ladder)?;
     let path = wmi.first_instance_path(CLASS_FAN_METHOD)?;
-    let payload = curve.to_wmi_bytes_levels(bios_ladder);
     wmi.exec_method(
         CLASS_FAN_METHOD,
         &path,
@@ -297,6 +444,14 @@ pub fn apply_fan_curve(
         &[("FanTable", WmiValue::U8Array(payload))],
     )?;
     Ok(())
+}
+
+pub fn apply_fan_curve(
+    wmi: &WmiClient,
+    curve: &FanCurve,
+    bios_ladder: &[u16; 10],
+) -> Result<(), FanError> {
+    apply_fan_curve_with_encoding(wmi, curve, bios_ladder, FanTableEncoding::LevelIndices)
 }
 
 #[cfg(test)]
@@ -367,5 +522,127 @@ mod tests {
         assert_eq!(b.rpm_points[2], 1900);
         assert_eq!(q.rpm_points[8], 4300);
         assert_eq!(b.rpm_points[8], 5000);
+    }
+
+    #[test]
+    fn sanitize_passes_validate_across_common_max_rpms() {
+        for max_rpm in [4400u16, 4800, 4900, 5100, 5200, 5400, 6000] {
+            let mut curve = FanCurve {
+                rpm_points: [0; 10],
+                min_rpm: 0,
+                max_rpm,
+                rpm_step: 100,
+                ..Default::default()
+            };
+            curve.sanitize_after_drag(8);
+            curve.sanitize_after_drag(9);
+            assert!(
+                curve.validate().is_ok(),
+                "max_rpm={max_rpm} failed validate after drag: {:?}",
+                curve.validate()
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_handles_inverted_bounds_oob_index_and_non_monotonic_presets() {
+        let mut inverted = FanCurve {
+            rpm_points: [3000, 1000, 2500, 500, 4000, 2000, 3500, 1000, 500, 100],
+            min_rpm: 5000,
+            max_rpm: 2000,
+            rpm_step: 100,
+            ..Default::default()
+        };
+        inverted.sanitize_after_drag(99);
+        assert!(inverted.max_rpm >= inverted.min_rpm);
+        assert!(inverted.validate().is_ok());
+
+        let mut scrambled = FanCurve {
+            rpm_points: [3000, 1000, 2500, 500, 4000, 2000, 3500, 1000, 500, 100],
+            min_rpm: 0,
+            max_rpm: 5200,
+            rpm_step: 100,
+            ..Default::default()
+        };
+        scrambled.sanitize_all();
+        assert!(scrambled.validate().is_ok());
+        assert!(scrambled.rpm_points.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn parses_gen6_gen7_and_gen8_sensor_ids_and_detects_encoding() {
+        assert_eq!(detect_fan_encoding(&[]), FanTableEncoding::Unsupported);
+
+        let gen6_rows = vec![
+            FanTableRow {
+                mode: 255,
+                fan_id: 1,
+                sensor_id: 0,
+                min_rpm: 0,
+                max_rpm: 48,
+                rpm_step: 1,
+                design_max_speed_num: 10,
+                start_only_upward: 0,
+                end_only_upward: 0,
+                fan_speeds: vec![16, 18, 20, 24, 28, 32, 36, 40, 44, 48],
+                sensor_temps: vec![55, 62, 68, 72, 76, 80, 84, 88, 93, 98],
+            },
+            FanTableRow {
+                mode: 255,
+                fan_id: 2,
+                sensor_id: 1,
+                min_rpm: 0,
+                max_rpm: 48,
+                rpm_step: 1,
+                design_max_speed_num: 10,
+                start_only_upward: 0,
+                end_only_upward: 0,
+                fan_speeds: vec![16, 18, 20, 24, 28, 32, 36, 40, 44, 48],
+                sensor_temps: vec![45, 52, 58, 64, 68, 72, 76, 80, 85, 92],
+            },
+            FanTableRow {
+                mode: 255,
+                fan_id: 1,
+                sensor_id: 3,
+                min_rpm: 0,
+                max_rpm: 48,
+                rpm_step: 1,
+                design_max_speed_num: 10,
+                start_only_upward: 0,
+                end_only_upward: 0,
+                fan_speeds: vec![16, 18, 20, 24, 28, 32, 36, 40, 44, 48],
+                sensor_temps: vec![40, 50, 58, 64, 70, 75, 80, 86, 95, 110],
+            },
+        ];
+        assert_eq!(detect_fan_encoding(&gen6_rows), FanTableEncoding::RpmDiv100);
+        let c6 = FanCurve::from_bios_rows(&gen6_rows, 255);
+        assert_eq!(c6.max_rpm, 4800);
+        assert_eq!(c6.rpm_points[0], 1600);
+        assert_eq!(c6.cpu_temps[0], 55);
+        assert_eq!(c6.gpu_temps[0], 45);
+        assert_eq!(c6.ic_temps[0], 40);
+        let b6 = c6
+            .to_wmi_bytes(FanTableEncoding::RpmDiv100, &c6.rpm_points)
+            .expect("encode gen6");
+        assert_eq!(u16::from_le_bytes([b6[6], b6[7]]), 16);
+        assert_eq!(u16::from_le_bytes([b6[24], b6[25]]), 48);
+
+        let gen8_rows = vec![FanTableRow {
+            mode: 255,
+            fan_id: 1,
+            sensor_id: 4,
+            min_rpm: 0,
+            max_rpm: 5200,
+            rpm_step: 100,
+            design_max_speed_num: 10,
+            start_only_upward: 0,
+            end_only_upward: 0,
+            fan_speeds: vec![1400, 1700, 1900, 2500, 2700, 2900, 3100, 3500, 4500, 5200],
+            sensor_temps: vec![60, 70, 73, 77, 79, 82, 85, 92, 97, 100],
+        }];
+        assert_eq!(detect_fan_encoding(&gen8_rows), FanTableEncoding::LevelIndices);
+        assert!(c6
+            .to_wmi_bytes(FanTableEncoding::Unsupported, &c6.rpm_points)
+            .is_err());
     }
 }

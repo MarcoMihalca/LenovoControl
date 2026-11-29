@@ -299,6 +299,20 @@ impl HardwareController {
         })
     }
 
+    pub fn get_fan_full_speed(&self) -> Result<bool, HardwareError> {
+        self.with_wmi(|wmi| {
+            if let Ok(fs) = power_limits::get_fan_full_speed_other(wmi) {
+                return Ok(fs);
+            }
+            let gz = GameZone::open(wmi)?;
+            Ok(gz.get_fan_cooling_status()?)
+        })
+    }
+
+    pub fn read_energy_state(&self) -> Result<EnergyDrvState, HardwareError> {
+        Ok(energy_drv::read_energy_state()?)
+    }
+
     pub fn set_fan_full_speed(&self, enabled: bool) -> Result<bool, HardwareError> {
         if enabled && !telemetry::read_ac_online() {
             return Err(HardwareError::RequiresAc("Fan Full Speed"));

@@ -58,7 +58,7 @@ impl BatteryChargeMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Normal => "Normal (100%)",
-            Self::Conservation => "Conservation Mode (~75-80%)",
+            Self::Conservation => "Conservation Mode (~75–80%)",
             Self::RapidCharge => "Rapid Charge",
         }
     }
@@ -218,22 +218,21 @@ pub fn decode_night_charge(raw: u32) -> Option<bool> {
 pub fn read_energy_state() -> Result<EnergyDrvState, EnergyDrvError> {
     let drv = DriverHandle::open()?;
     let raw_bat = drv.ioctl_u32(IOCTL_ENERGY_BATTERY_CHARGE_MODE, BAT_QUERY_STATUS)?;
-    let raw_set = drv
-        .ioctl_u32(IOCTL_ENERGY_SETTINGS, SETTINGS_QUERY)
-        .unwrap_or(0);
-    let raw_night = drv
-        .ioctl_u32(IOCTL_ENERGY_BATTERY_NIGHT_CHARGE, NIGHT_CHARGE_QUERY)
-        .unwrap_or(0);
+    let raw_set_res = drv.ioctl_u32(IOCTL_ENERGY_SETTINGS, SETTINGS_QUERY);
+    let raw_night_res = drv.ioctl_u32(IOCTL_ENERGY_BATTERY_NIGHT_CHARGE, NIGHT_CHARGE_QUERY);
 
     Ok(EnergyDrvState {
         available: true,
         raw_battery_bits: raw_bat,
-        raw_settings_bits: raw_set,
-        raw_night_charge_bits: raw_night,
+        raw_settings_bits: raw_set_res.as_ref().copied().unwrap_or(0),
+        raw_night_charge_bits: raw_night_res.as_ref().copied().unwrap_or(0),
         battery_mode: Some(decode_battery_charge_mode(raw_bat)),
-        night_charge_enabled: decode_night_charge(raw_night),
-        fn_lock: Some(decode_fn_lock(raw_set)),
-        always_on_usb: Some(decode_always_on_usb(raw_set)),
+        night_charge_enabled: raw_night_res.ok().and_then(decode_night_charge),
+        fn_lock: raw_set_res.as_ref().ok().map(|&raw| decode_fn_lock(raw)),
+        always_on_usb: raw_set_res
+            .as_ref()
+            .ok()
+            .map(|&raw| decode_always_on_usb(raw)),
     })
 }
 
@@ -252,8 +251,21 @@ pub fn set_battery_charge_mode(target: BatteryChargeMode) -> Result<(), EnergyDr
     // Safely disable mutually exclusive modes before enabling target (matches LLT)
     match target {
         BatteryChargeMode::Normal => {
-            let _ = drv.ioctl_write_u32(IOCTL_ENERGY_BATTERY_CHARGE_MODE, BAT_CONSERVATION_OFF);
-            let _ = drv.ioctl_write_u32(IOCTL_ENERGY_BATTERY_CHARGE_MODE, BAT_RAPID_CHARGE_OFF);
+            let current = drv
+                .ioctl_u32(IOCTL_ENERGY_BATTERY_CHARGE_MODE, BAT_QUERY_STATUS)
+                .ok()
+                .map(decode_battery_charge_mode);
+            let res_cons = drv.ioctl_write_u32(IOCTL_ENERGY_BATTERY_CHARGE_MODE, BAT_CONSERVATION_OFF);
+            let res_rapid = drv.ioctl_write_u32(IOCTL_ENERGY_BATTERY_CHARGE_MODE, BAT_RAPID_CHARGE_OFF);
+            match current {
+                Some(BatteryChargeMode::Conservation) => res_cons?,
+                Some(BatteryChargeMode::RapidCharge) => res_rapid?,
+                _ => {
+                    if res_cons.is_err() && res_rapid.is_err() {
+                        res_cons?;
+                    }
+                }
+            }
         }
         BatteryChargeMode::Conservation => {
             let _ = drv.ioctl_write_u32(IOCTL_ENERGY_BATTERY_CHARGE_MODE, BAT_RAPID_CHARGE_OFF);

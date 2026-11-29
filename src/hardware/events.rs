@@ -329,6 +329,9 @@ fn run_driver_key_listener(
         while !stop.load(Ordering::Relaxed) {
             let wait = WaitForSingleObject(event, 400);
             if wait == WAIT_OBJECT_0 {
+                // Reset before reading IOCTL_KEY_VALUE so rapid hotkey events arriving during the
+                // IOCTL re-signal the event instead of being cleared and lost.
+                let _ = ResetEvent(event);
                 let mut val_buf = [0u8; 4];
                 let ok = DeviceIoControl(
                     drv,
@@ -341,7 +344,6 @@ fn run_driver_key_listener(
                     None,
                 )
                 .is_ok();
-                let _ = ResetEvent(event);
 
                 if ok {
                     let mask = u32::from_le_bytes(val_buf);
