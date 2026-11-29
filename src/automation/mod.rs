@@ -4,6 +4,7 @@ pub mod autostart;
 use crate::config::{AutomationConfig, PowerAutomationRule};
 use crate::hardware::gamezone::PowerMode;
 use crate::hardware::{FullHardwareSnapshot, HardwareController};
+use crate::i18n::tr;
 
 /// Returns a battery-safe fallback `PowerMode` when the laptop is running on battery (`!on_ac`)
 /// but Lenovo BIOS WMI `GetSmartFanMode()` is still stuck reporting an AC-only mode
@@ -42,12 +43,12 @@ pub fn select_rule(
     }
     if on_ac {
         if cfg.on_ac.enabled {
-            Some(("Pe Încărcător (AC)", &cfg.on_ac))
+            Some((tr("On Charger (AC)", "Pe Încărcător (AC)"), &cfg.on_ac))
         } else {
             None
         }
     } else if cfg.on_battery.enabled {
-        Some(("Pe Baterie (DC)", &cfg.on_battery))
+        Some((tr("On Battery (DC)", "Pe Baterie (DC)"), &cfg.on_battery))
     } else {
         None
     }
@@ -66,7 +67,7 @@ pub fn apply_power_source_rule(
     let fs_supported = snap.capabilities.has_other_method || snap.gamezone_caps.fan_cooling_supported;
     if rule.disable_full_speed && fs_supported {
         match hw.set_fan_full_speed(false) {
-            Ok(_) => actions.push("Full Speed -> Oprit".into()),
+            Ok(_) => actions.push(tr("Full Speed -> Off", "Full Speed -> Oprit").into()),
             Err(e) => errors.push(format!("Full Speed: {e}")),
         }
     }
@@ -92,9 +93,14 @@ pub fn apply_power_source_rule(
     if let Some(od) = rule.overdrive {
         if snap.gamezone_caps.overdrive_supported {
             match hw.set_overdrive(od) {
-                Ok(()) => {
-                    actions.push(format!("Overdrive -> {}", if od { "Pornit" } else { "Oprit" }))
-                }
+                Ok(()) => actions.push(format!(
+                    "Overdrive -> {}",
+                    if od {
+                        tr("On", "Pornit")
+                    } else {
+                        tr("Off", "Oprit")
+                    }
+                )),
                 Err(e) => errors.push(format!("Overdrive: {e}")),
             }
         }
@@ -104,8 +110,12 @@ pub fn apply_power_source_rule(
         if snap.keyboard_backlight.supported {
             let target = crate::hardware::lighting::WhiteKeyboardBacklight::from_level_index(level);
             match hw.set_keyboard_backlight(target) {
-                Ok(actual) => actions.push(format!("Lumină tastatură -> {}", actual.label())),
-                Err(e) => errors.push(format!("Tastatură: {e}")),
+                Ok(actual) => actions.push(format!(
+                    "{} -> {}",
+                    tr("Keyboard Backlight", "Lumină tastatură"),
+                    actual.label()
+                )),
+                Err(e) => errors.push(format!("{}: {e}", tr("Keyboard", "Tastatură"))),
             }
         }
     }
@@ -126,12 +136,12 @@ mod tests {
     fn selects_correct_rule_for_ac_and_battery() {
         let mut cfg = AutomationConfig::default();
         let (label_dc, rule_dc) = select_rule(&cfg, false).expect("dc rule");
-        assert_eq!(label_dc, "Pe Baterie (DC)");
+        assert!(label_dc.contains("(DC)"));
         assert_eq!(rule_dc.power_mode, Some(PowerMode::Quiet));
         assert_eq!(rule_dc.refresh_rate_hz, None);
 
         let (label_ac, rule_ac) = select_rule(&cfg, true).expect("ac rule");
-        assert_eq!(label_ac, "Pe Încărcător (AC)");
+        assert!(label_ac.contains("(AC)"));
         assert_eq!(rule_ac.power_mode, Some(PowerMode::Balanced));
         assert_eq!(rule_ac.refresh_rate_hz, None);
 

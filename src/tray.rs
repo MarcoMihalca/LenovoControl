@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::hardware::dgpu::GUID_DISPLAY_DEVICE_ARRIVAL;
 use crate::hardware::energy_drv::BatteryChargeMode;
 use crate::hardware::gamezone::PowerMode;
+use crate::i18n::{current_language, is_ro, tr};
 use crate::hardware::telemetry::{TelemetrySnapshot, TelemetryStore};
 use crate::hardware::{trigger_windows_shutdown, HardwareController};
 use crate::ui::dashboard::preferred_low_refresh_rate;
@@ -94,16 +95,32 @@ pub fn start_cool_shutdown(
                 total,
             });
             (
-                format!("Cool Shutdown pornit: Full Speed activ, oprire Windows în {mins:02}:00."),
+                if is_ro() {
+                    format!(
+                        "Cool Shutdown pornit: Full Speed activ, oprire Windows în {mins:02}:00."
+                    )
+                } else {
+                    format!(
+                        "Cool Shutdown started: Full Speed active, Windows shutdown in {mins:02}:00."
+                    )
+                },
                 false,
             )
         }
         Ok(false) => (
-            "Cool Shutdown anulat: BIOS nu a confirmat activarea Full Speed (necesită AC și suport hardware).".to_string(),
+            tr(
+                "Cool Shutdown cancelled: BIOS did not confirm Full Speed (requires AC power and hardware support).",
+                "Cool Shutdown anulat: BIOS nu a confirmat activarea Full Speed (necesită AC și suport hardware).",
+            )
+            .to_string(),
             true,
         ),
         Err(e) => (
-            format!("Cool Shutdown anulat: Full Speed indisponibil ({e})."),
+            if is_ro() {
+                format!("Cool Shutdown anulat: Full Speed indisponibil ({e}).")
+            } else {
+                format!("Cool Shutdown cancelled: Full Speed unavailable ({e}).")
+            },
             true,
         ),
     }
@@ -116,7 +133,11 @@ pub fn cancel_cool_shutdown(
 ) -> String {
     *state_lock.write() = None;
     let _ = hw.set_fan_full_speed(false);
-    "Cool Shutdown anulat — ventilatoarele au revenit la normal.".into()
+    tr(
+        "Cool Shutdown cancelled — fans returned to normal.",
+        "Cool Shutdown anulat — ventilatoarele au revenit la normal.",
+    )
+    .into()
 }
 
 fn format_battery_badge(bat: &crate::hardware::telemetry::BatteryTelemetry) -> String {
@@ -159,7 +180,7 @@ pub fn format_tray_tooltip(
             (true, Some(u)) => format!("iGPU {t}°C ({u:.0}%)"),
             (true, None) => format!("iGPU {t}°C"),
             (false, Some(u)) => format!("iGPU {u:.0}%"),
-            (false, None) => "iGPU Activ".to_string(),
+            (false, None) => tr("iGPU Active", "iGPU Activ").to_string(),
         }
     };
 
@@ -192,8 +213,9 @@ pub fn format_tray_tooltip(
         format!("LOQ · {mode_lbl} · {bat_str}")
     };
 
+    let fans_lbl = tr("Fans", "Vent.");
     let full = format!(
-        "{header}\nCPU {}°C ({:.0}%) · {gpu_str}\n{ram_str} · {disk_str}\nVent. {}/{} RPM",
+        "{header}\nCPU {}°C ({:.0}%) · {gpu_str}\n{ram_str} · {disk_str}\n{fans_lbl} {}/{} RPM",
         tel.cpu_temp_c, tel.cpu_usage_pct, tel.fan1_rpm, tel.fan2_rpm
     );
     clamp_tooltip(&full)
@@ -506,13 +528,43 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
             let low_hz = preferred_low_refresh_rate(&cfg.supported_rates);
 
             let menu = Menu::new();
-            let item_show = MenuItem::new("Deschide LOQControl", true, None);
-            let item_quiet = MenuItem::new("Power Mode: Quiet (Albastru)", true, None);
-            let item_balanced = MenuItem::new("Power Mode: Balanced (Alb)", true, None);
-            let item_perf = MenuItem::new("Power Mode: Performance (Roșu, AC)", true, None);
-            let item_custom = MenuItem::new("Power Mode: Custom (Violet, AC)", true, None);
-            let item_full_speed = MenuItem::new("Comută Fan Full Speed (AC)", true, None);
-            let item_conservation = MenuItem::new("Comută Battery Conservation", true, None);
+            let item_show = MenuItem::new(tr("Open LOQControl", "Deschide LOQControl"), true, None);
+            let item_quiet = MenuItem::new(
+                tr("Power Mode: Quiet (Blue)", "Power Mode: Quiet (Albastru)"),
+                true,
+                None,
+            );
+            let item_balanced = MenuItem::new(
+                tr("Power Mode: Balanced (White)", "Power Mode: Balanced (Alb)"),
+                true,
+                None,
+            );
+            let item_perf = MenuItem::new(
+                tr(
+                    "Power Mode: Performance (Red, AC)",
+                    "Power Mode: Performance (Roșu, AC)",
+                ),
+                true,
+                None,
+            );
+            let item_custom = MenuItem::new(
+                tr(
+                    "Power Mode: Custom (Purple, AC)",
+                    "Power Mode: Custom (Violet, AC)",
+                ),
+                true,
+                None,
+            );
+            let item_full_speed = MenuItem::new(
+                tr("Toggle Fan Full Speed (AC)", "Comută Fan Full Speed (AC)"),
+                true,
+                None,
+            );
+            let item_conservation = MenuItem::new(
+                tr("Toggle Battery Conservation", "Comută Battery Conservation"),
+                true,
+                None,
+            );
             let item_hz_low = MenuItem::new(format!("Refresh Rate: {low_hz} Hz"), true, None);
             let item_hz_max = MenuItem::new(format!("Refresh Rate: {max_hz} Hz"), true, None);
             let init_cool_mins = cfg
@@ -520,11 +572,15 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                 .load(Ordering::Relaxed)
                 .clamp(1, 60);
             let item_cool_shutdown = MenuItem::new(
-                format!("Cool Shutdown (Full Speed + Oprire {init_cool_mins} min)"),
+                if is_ro() {
+                    format!("Cool Shutdown (Full Speed + Oprire {init_cool_mins} min)")
+                } else {
+                    format!("Cool Shutdown (Full Speed + Shutdown {init_cool_mins} min)")
+                },
                 true,
                 None,
             );
-            let item_quit = MenuItem::new("Ieșire LOQControl", true, None);
+            let item_quit = MenuItem::new(tr("Quit LOQControl", "Ieșire LOQControl"), true, None);
 
             let ids = TrayMenuIds {
                 show: item_show.id().clone(),
@@ -593,6 +649,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
             let mut conservation_cached = false;
             let mut cool_label_active = false;
             let mut last_cool_mins = init_cool_mins;
+            let mut last_lang = current_language();
 
             while !cfg.stop_flag.load(Ordering::Relaxed) {
                 unsafe {
@@ -629,18 +686,55 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     }
                 };
 
+                let cur_lang = current_language();
+                let lang_changed = cur_lang != last_lang;
+                if lang_changed {
+                    last_lang = cur_lang;
+                    item_show.set_text(tr("Open LOQControl", "Deschide LOQControl"));
+                    item_quiet.set_text(tr(
+                        "Power Mode: Quiet (Blue)",
+                        "Power Mode: Quiet (Albastru)",
+                    ));
+                    item_balanced.set_text(tr(
+                        "Power Mode: Balanced (White)",
+                        "Power Mode: Balanced (Alb)",
+                    ));
+                    item_perf.set_text(tr(
+                        "Power Mode: Performance (Red, AC)",
+                        "Power Mode: Performance (Roșu, AC)",
+                    ));
+                    item_custom.set_text(tr(
+                        "Power Mode: Custom (Purple, AC)",
+                        "Power Mode: Custom (Violet, AC)",
+                    ));
+                    item_full_speed.set_text(tr(
+                        "Toggle Fan Full Speed (AC)",
+                        "Comută Fan Full Speed (AC)",
+                    ));
+                    item_conservation.set_text(tr(
+                        "Toggle Battery Conservation",
+                        "Comută Battery Conservation",
+                    ));
+                    item_quit.set_text(tr("Quit LOQControl", "Ieșire LOQControl"));
+                }
+
                 let is_cool_active = cool_remaining.is_some();
                 let current_cool_mins = cfg
                     .cool_shutdown_default_mins
                     .load(Ordering::Relaxed)
                     .clamp(1, 60);
-                if is_cool_active != cool_label_active || current_cool_mins != last_cool_mins {
+                if lang_changed
+                    || is_cool_active != cool_label_active
+                    || current_cool_mins != last_cool_mins
+                {
                     cool_label_active = is_cool_active;
                     last_cool_mins = current_cool_mins;
                     item_cool_shutdown.set_text(if is_cool_active {
-                        "Anulează Cool Shutdown".to_string()
-                    } else {
+                        tr("Cancel Cool Shutdown", "Anulează Cool Shutdown").to_string()
+                    } else if is_ro() {
                         format!("Cool Shutdown (Full Speed + Oprire {current_cool_mins} min)")
+                    } else {
+                        format!("Cool Shutdown (Full Speed + Shutdown {current_cool_mins} min)")
                     });
                 }
 
@@ -764,9 +858,9 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                                 notify_ui(
                                     &cfg,
                                     if actual {
-                                        "Full Speed pornit"
+                                        tr("Full Speed enabled", "Full Speed pornit")
                                     } else {
-                                        "Full Speed oprit"
+                                        tr("Full Speed disabled", "Full Speed oprit")
                                     },
                                     false,
                                 );
@@ -790,9 +884,21 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                         match cfg.hw.set_battery_charge_mode(target) {
                             Ok(()) => {
                                 conservation_cached = next_on;
-                                notify_ui(&cfg, &format!("Baterie → {}", target.label()), false);
+                                notify_ui(
+                                    &cfg,
+                                    &format!(
+                                        "{} → {}",
+                                        tr("Battery", "Baterie"),
+                                        target.label()
+                                    ),
+                                    false,
+                                );
                             }
-                            Err(e) => notify_ui(&cfg, &format!("Baterie: {e}"), true),
+                            Err(e) => notify_ui(
+                                &cfg,
+                                &format!("{}: {e}", tr("Battery", "Baterie")),
+                                true,
+                            ),
                         }
                     } else if id == ids.hz_low {
                         match cfg.hw.set_refresh_rate(low_hz) {
@@ -1099,7 +1205,7 @@ mod tests {
             assert!(tip.contains("dGPU 87°C (99%)"));
             assert!(tip.contains("RAM 15.2/15.2 GB (100%)"));
             assert!(tip.contains("SSD 68°C"));
-            assert!(tip.contains("Vent. 5200/5200 RPM"));
+            assert!(tip.contains("Fans 5200/5200 RPM") || tip.contains("Vent. 5200/5200 RPM"));
         }
 
         // When on iGPU (dGPU off) and plugged in at 100% (0W): shows iGPU + clean "(AC)"
@@ -1110,7 +1216,7 @@ mod tests {
         assert!(igpu_tip.contains("Bat 100% (AC)"));
         assert!(!igpu_tip.contains("+0W"));
         assert!(igpu_tip.contains("iGPU 40°C (24%)"));
-        assert!(igpu_tip.contains("Vent. 5200/5200 RPM"));
+        assert!(igpu_tip.contains("Fans 5200/5200 RPM") || igpu_tip.contains("Vent. 5200/5200 RPM"));
 
         let cool_tip = format_tray_tooltip(
             Some(PowerMode::Custom),

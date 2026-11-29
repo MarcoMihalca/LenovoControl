@@ -6,6 +6,7 @@ use std::process::Command;
 use thiserror::Error;
 
 use crate::config::reject_reparse_point;
+use crate::i18n::tr;
 
 const TASK_NAME: &str = r"\LOQControl_AutoStart";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -86,18 +87,18 @@ pub enum AutostartMode {
 impl AutostartMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Disabled => "Dezactivat",
-            Self::Normal => "Fereastră Normală",
-            Self::Minimized => "Minimizat în Tray",
+            Self::Disabled => tr("Disabled", "Dezactivat"),
+            Self::Normal => tr("Normal Window", "Fereastră Normală"),
+            Self::Minimized => tr("Minimized to Tray", "Minimizat în Tray"),
         }
     }
 }
 
 #[derive(Debug, Error)]
 pub enum AutostartError {
-    #[error("Nu s-a putut determina calea executabilului: {0}")]
+    #[error("Could not determine executable path: {0}")]
     ExePath(#[from] std::io::Error),
-    #[error("schtasks a eșuat: {0}")]
+    #[error("schtasks failed: {0}")]
     Schtasks(String),
 }
 

@@ -35,6 +35,7 @@ use crate::hardware::power_limits::PowerLimitSpec;
 use crate::hardware::specs::SystemSpecs;
 use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::{relaunch_as_admin, FullHardwareSnapshot, HardwareController};
+use crate::i18n::{is_ro, set_language, tr, Language};
 use crate::tray::{
     cancel_cool_shutdown, cloak_window_for_hidden_startup, find_main_window_hwnd,
     is_window_shown_on_os, spawn_tray_thread, start_cool_shutdown, uncloak_window_for_show,
@@ -49,10 +50,10 @@ use crate::ui::fans::{
 use crate::ui::hardware_tab::{render_hardware_tab, HardwareUiAction};
 use crate::ui::icons::{draw_icon, paint_icon, IconKind};
 use crate::ui::theme::{
-    apply_loq_theme, close_icon_button, icon_button, meter_bar, mode_color, optical_galley_y,
-    status_badge, strong_text, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN,
-    BG_ACTIVE, BG_CANVAS, BG_CARD, BG_HOVER, BG_SIDEBAR, BG_WELL, BORDER_STRONG, BORDER_SUBTLE,
-    TEXT_MUTED, TEXT_PRIMARY,
+    apply_loq_theme, close_icon_button, font_semibold, icon_button, meter_bar, mode_color,
+    optical_galley_y, status_badge, strong_text, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET,
+    ACCENT_WARN, BG_ACTIVE, BG_CANVAS, BG_CARD, BG_HOVER, BG_SIDEBAR, BG_WELL, BORDER_STRONG,
+    BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
 };
 
 /// Reference-counted RAII guard that pauses telemetry NVML polling while any dGPU mode switch,
@@ -164,6 +165,7 @@ impl LoqApp {
         apply_loq_theme(&cc.egui_ctx);
 
         let mut config = AppConfig::load_or_default();
+        set_language(config.ui.language);
         config.ui.ensure_all_cards();
         // Sync initial AI Engine preference with Lenovo Legion Toolkit's balancemode.json if installed
         if let Some(llt_ai) = ai_engine::read_llt_ai_mode() {
@@ -370,12 +372,38 @@ impl LoqApp {
         app
     }
 
+    fn switch_language(&mut self, lang: Language) {
+        set_language(lang);
+        self.config.ui.language = lang;
+        if let Err(e) = self.config.save() {
+            let msg = if is_ro() {
+                format!("Eroare salvare config: {e}")
+            } else {
+                format!("Config save error: {e}")
+            };
+            self.notify(msg, true);
+        } else {
+            self.notify(
+                tr(
+                    "Language switched to English",
+                    "Limba a fost schimbată în Română",
+                ),
+                false,
+            );
+        }
+    }
+
     fn set_cool_shutdown_minutes(&mut self, minutes: u64) {
         let mins = minutes.clamp(1, 60);
         self.config.ui.cool_shutdown_minutes = mins;
         self.cool_shutdown_default_mins.store(mins, Ordering::Relaxed);
         let _ = self.config.save();
-        self.notify(format!("Interval Cool Shutdown setat la {mins} min."), false);
+        let msg = if is_ro() {
+            format!("Interval Cool Shutdown setat la {mins} min.")
+        } else {
+            format!("Cool Shutdown interval set to {mins} min.")
+        };
+        self.notify(msg, false);
     }
 
     fn trigger_cool_shutdown_for(&mut self, minutes: u64) {
@@ -409,30 +437,45 @@ impl LoqApp {
         self.dgpu_force_refresh.store(true, Ordering::Release);
         if killed == 0 && errors.is_empty() {
             if skipped_sys > 0 {
-                self.notify(
+                let msg = if is_ro() {
                     format!(
                         "Nu există aplicații utilizator de oprit ({skipped_sys} procese critice Windows protejate)."
+                    )
+                } else {
+                    format!(
+                        "No user apps to close ({skipped_sys} protected Windows system processes)."
+                    )
+                };
+                self.notify(msg, false);
+            } else {
+                self.notify(
+                    tr(
+                        "No applications are running on the dGPU.",
+                        "Nicio aplicație nu rulează pe dGPU.",
                     ),
                     false,
                 );
-            } else {
-                self.notify("Nicio aplicație nu rulează pe dGPU.", false);
             }
         } else if errors.is_empty() {
-            self.notify(
-                format!(
-                    "Oprite {killed} aplicații dGPU — placa video poate intra acum în D3 Sleep."
-                ),
-                false,
-            );
+            let msg = if is_ro() {
+                format!("Oprite {killed} aplicații dGPU — placa video poate intra acum în D3 Sleep.")
+            } else {
+                format!("Closed {killed} dGPU apps — GPU can now enter D3 Sleep.")
+            };
+            self.notify(msg, false);
         } else {
-            self.notify(
+            let msg = if is_ro() {
                 format!(
                     "Oprite {killed} aplicații dGPU; erori: {}",
                     errors.join("; ")
-                ),
-                true,
-            );
+                )
+            } else {
+                format!(
+                    "Closed {killed} dGPU apps; errors: {}",
+                    errors.join("; ")
+                )
+            };
+            self.notify(msg, true);
         }
     }
 
@@ -440,7 +483,12 @@ impl LoqApp {
         match crate::hardware::dgpu::kill_process_by_pid(pid, name) {
             Ok(()) => {
                 self.dgpu_force_refresh.store(true, Ordering::Release);
-                self.notify(format!("Proces oprit: {name} (PID {pid})"), false);
+                let msg = if is_ro() {
+                    format!("Proces oprit: {name} (PID {pid})")
+                } else {
+                    format!("Process terminated: {name} (PID {pid})")
+                };
+                self.notify(msg, false);
             }
             Err(e) => self.notify(e, true),
         }
@@ -449,7 +497,10 @@ impl LoqApp {
     fn trigger_restart_dgpu(&mut self, ctx: &egui::Context) {
         if self.snap.gamezone_state.gpu_mode == Some(GpuWorkingMode::DGpuOnly) {
             self.notify(
-                "Restart dGPU este dezactivat în modul dGPU Only (MUX).",
+                tr(
+                    "Restart dGPU is disabled in dGPU Only (MUX) mode.",
+                    "Restart dGPU este dezactivat în modul dGPU Only (MUX).",
+                ),
                 true,
             );
             return;
@@ -457,7 +508,13 @@ impl LoqApp {
         if self.dgpu_restarting.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.notify("Se repornește placa video NVIDIA (dGPU)...", false);
+        self.notify(
+            tr(
+                "Restarting NVIDIA GPU (dGPU)...",
+                "Se repornește placa video NVIDIA (dGPU)...",
+            ),
+            false,
+        );
         let flag = Arc::clone(&self.dgpu_restarting);
         let force_ref = Arc::clone(&self.dgpu_force_refresh);
         let nvml_paused = Arc::clone(&self.dgpu_nvml_paused);
@@ -493,7 +550,12 @@ impl LoqApp {
             return;
         }
         let gen = self.dgpu_eject_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        self.notify(format!("Se aplică modul GPU → {}...", target.label()), false);
+        let start_msg = if is_ro() {
+            format!("Se aplică modul GPU → {}...", target.label())
+        } else {
+            format!("Applying GPU mode → {}...", target.label())
+        };
+        self.notify(start_msg, false);
 
         let hw = Arc::clone(&self.hw);
         let switching = Arc::clone(&self.gpu_mode_switching);
@@ -522,13 +584,18 @@ impl LoqApp {
                         let _ = mode_tx.send(actual);
                         let on_ac = crate::hardware::telemetry::read_ac_online();
                         if should_eject_dgpu(Some(actual), on_ac) {
-                            let _ = toast_tx.send((
+                            let msg = if is_ro() {
                                 format!(
                                     "Mod GPU → {} (se finalizează deconectarea dGPU...)",
                                     actual.label()
-                                ),
-                                false,
-                            ));
+                                )
+                            } else {
+                                format!(
+                                    "GPU Mode → {} (finishing dGPU disconnection...)",
+                                    actual.label()
+                                )
+                            };
+                            let _ = toast_tx.send((msg, false));
                             // Spawn eject loop (which acquires its own NvmlPauseGuard before _pause drops)
                             spawn_ensure_dgpu_ejected(
                                 hw,
@@ -544,9 +611,15 @@ impl LoqApp {
                             );
                         } else {
                             let msg = if actual == GpuWorkingMode::HybridAuto && on_ac {
-                                "Mod GPU → Hybrid-Auto (dGPU se deconectează automat pe baterie; pe AC rămâne disponibil)".into()
-                            } else {
+                                tr(
+                                    "GPU Mode → Hybrid-Auto (dGPU disconnects automatically on battery; remains available on AC)",
+                                    "Mod GPU → Hybrid-Auto (dGPU se deconectează automat pe baterie; pe AC rămâne disponibil)",
+                                )
+                                .into()
+                            } else if is_ro() {
                                 format!("Mod GPU → {}", actual.label())
+                            } else {
+                                format!("GPU Mode → {}", actual.label())
                             };
                             let _ = toast_tx.send((msg, false));
                             spawn_notify_dgpu_later(
@@ -559,7 +632,12 @@ impl LoqApp {
                         }
                     }
                     Err(err) => {
-                        let _ = toast_tx.send((format!("Eroare Mod GPU: {err}"), true));
+                        let msg = if is_ro() {
+                            format!("Eroare Mod GPU: {err}")
+                        } else {
+                            format!("GPU Mode error: {err}")
+                        };
+                        let _ = toast_tx.send((msg, true));
                     }
                 }
                 ctx.request_repaint();
@@ -611,20 +689,29 @@ impl LoqApp {
         self.config.active_preset = None;
 
         if mode == PowerMode::Custom {
-            self.notify(
+            let msg = if is_ro() {
                 format!(
                     "Încărcat Default Custom BIOS ({loaded_limits} limite + curbă ventilatoare) — apasă 'Aplică' sau salvează ca profil."
-                ),
-                false,
-            );
+                )
+            } else {
+                format!(
+                    "Loaded BIOS Default Custom ({loaded_limits} limits + fan curve) — click 'Apply' or save as a profile."
+                )
+            };
+            self.notify(msg, false);
         } else {
-            self.notify(
+            let msg = if is_ro() {
                 format!(
                     "Încărcat preset BIOS '{}' ({loaded_limits} limite + curbă ventilatoare) în Custom Mode — apasă 'Aplică' sau salvează ca profil.",
                     mode.label()
-                ),
-                false,
-            );
+                )
+            } else {
+                format!(
+                    "Loaded BIOS '{}' preset ({loaded_limits} limits + fan curve) into Custom Mode — click 'Apply' or save as a profile.",
+                    mode.label()
+                )
+            };
+            self.notify(msg, false);
         }
     }
 
@@ -638,7 +725,12 @@ impl LoqApp {
             .find(|p| p.name.eq_ignore_ascii_case(name))
             .cloned()
         else {
-            self.notify(format!("Profilul '{name}' nu a fost găsit."), true);
+            let msg = if is_ro() {
+                format!("Profilul '{name}' nu a fost găsit.")
+            } else {
+                format!("Profile '{name}' not found.")
+            };
+            self.notify(msg, true);
             return;
         };
 
@@ -678,21 +770,31 @@ impl LoqApp {
             };
             self.apply_custom_profile_batch(batch, true, Some(preset.fan_full_speed));
         } else if loaded_limits > 0 {
-            self.notify(
+            let msg = if is_ro() {
                 format!(
                     "Profilul '{}' a fost încărcat ({loaded_limits} limite + curbă ventilatoare).",
                     preset.name
-                ),
-                false,
-            );
+                )
+            } else {
+                format!(
+                    "Profile '{}' loaded ({loaded_limits} limits + fan curve).",
+                    preset.name
+                )
+            };
+            self.notify(msg, false);
         } else {
-            self.notify(
+            let msg = if is_ro() {
                 format!(
                     "Profilul '{}' a fost încărcat (curbă ventilatoare; fără limite salvate încă).",
                     preset.name
-                ),
-                false,
-            );
+                )
+            } else {
+                format!(
+                    "Profile '{}' loaded (fan curve; no saved limits yet).",
+                    preset.name
+                )
+            };
+            self.notify(msg, false);
         }
     }
 
@@ -701,7 +803,13 @@ impl LoqApp {
     fn save_current_custom_preset(&mut self, name: String, fan_rpm: [u16; 10]) {
         let trimmed = name.trim().to_string();
         if trimmed.is_empty() {
-            self.notify("Introdu un nume valid pentru profilul custom.", true);
+            self.notify(
+                tr(
+                    "Enter a valid name for the custom profile.",
+                    "Introdu un nume valid pentru profilul custom.",
+                ),
+                true,
+            );
             return;
         }
 
@@ -726,14 +834,25 @@ impl LoqApp {
 
         match self.config.save() {
             Ok(_) => {
-                self.notify(
+                let msg = if is_ro() {
                     format!(
                         "Profilul custom '{trimmed}' a fost salvat ({saved_limit_count} limite + curbă ventilatoare)."
-                    ),
-                    false,
-                );
+                    )
+                } else {
+                    format!(
+                        "Custom profile '{trimmed}' saved ({saved_limit_count} limits + fan curve)."
+                    )
+                };
+                self.notify(msg, false);
             }
-            Err(e) => self.notify(format!("Eroare salvare config: {e}"), true),
+            Err(e) => {
+                let msg = if is_ro() {
+                    format!("Eroare salvare config: {e}")
+                } else {
+                    format!("Config save error: {e}")
+                };
+                self.notify(msg, true);
+            }
         }
     }
 
@@ -741,8 +860,22 @@ impl LoqApp {
     fn delete_saved_custom_preset(&mut self, name: &str) {
         if self.config.delete_custom_preset(name) {
             match self.config.save() {
-                Ok(_) => self.notify(format!("Profilul '{name}' a fost șters."), false),
-                Err(e) => self.notify(format!("Profil șters local, eroare salvare config: {e}"), true),
+                Ok(_) => {
+                    let msg = if is_ro() {
+                        format!("Profilul '{name}' a fost șters.")
+                    } else {
+                        format!("Profile '{name}' deleted.")
+                    };
+                    self.notify(msg, false);
+                }
+                Err(e) => {
+                    let msg = if is_ro() {
+                        format!("Profil șters local, eroare salvare config: {e}")
+                    } else {
+                        format!("Profile deleted locally, config save error: {e}")
+                    };
+                    self.notify(msg, true);
+                }
             }
         }
     }
@@ -789,23 +922,46 @@ impl LoqApp {
 
                 let summary = match (ok_count > 0, apply_fans) {
                     (true, true) => {
-                        format!("Profil Custom aplicat ({ok_count} limite + curbă ventilatoare).")
+                        if is_ro() {
+                            format!("Profil Custom aplicat ({ok_count} limite + curbă ventilatoare).")
+                        } else {
+                            format!("Custom profile applied ({ok_count} limits + fan curve).")
+                        }
                     }
-                    (true, false) => format!("Toate cele {ok_count} limite au fost aplicate."),
-                    (false, true) => "Curba de ventilatoare Custom a fost aplicată.".to_string(),
-                    (false, false) => "Custom Mode activat.".to_string(),
+                    (true, false) => {
+                        if is_ro() {
+                            format!("Toate cele {ok_count} limite au fost aplicate.")
+                        } else {
+                            format!("All {ok_count} limits applied.")
+                        }
+                    }
+                    (false, true) => tr(
+                        "Custom fan curve applied.",
+                        "Curba de ventilatoare Custom a fost aplicată.",
+                    )
+                    .to_string(),
+                    (false, false) => tr("Custom Mode enabled.", "Custom Mode activat.").to_string(),
                 };
 
                 if warnings.is_empty() {
                     self.notify(summary, false);
                 } else {
-                    self.notify(
-                        format!("{summary} Avertismente: {}", warnings.join("; ")),
-                        true,
-                    );
+                    let msg = if is_ro() {
+                        format!("{summary} Avertismente: {}", warnings.join("; "))
+                    } else {
+                        format!("{summary} Warnings: {}", warnings.join("; "))
+                    };
+                    self.notify(msg, true);
                 }
             }
-            Err(e) => self.notify(format!("Eroare aplicare profil Custom: {e}"), true),
+            Err(e) => {
+                let msg = if is_ro() {
+                    format!("Eroare aplicare profil Custom: {e}")
+                } else {
+                    format!("Custom profile apply error: {e}")
+                };
+                self.notify(msg, true);
+            }
         }
     }
 
@@ -964,7 +1120,12 @@ impl LoqApp {
                     self.viewed_fan_mode = mode;
                     *self.shared_power_mode.write() = Some(mode);
                     self.ai_engine.notify_state_changed();
-                    self.notify(format!("Fn+Q detectat → {}", mode.label()), false);
+                    let msg = if is_ro() {
+                        format!("Fn+Q detectat → {}", mode.label())
+                    } else {
+                        format!("Fn+Q detected → {}", mode.label())
+                    };
+                    self.notify(msg, false);
                 }
                 HardwareEvent::PowerSourceChanged { on_ac } => {
                     self.snap.on_ac = on_ac;
@@ -1004,23 +1165,35 @@ impl LoqApp {
                         on_ac,
                     ) {
                         if summary.errors.is_empty() {
-                            self.notify(
+                            let msg = if is_ro() {
                                 format!(
                                     "Automatizare [{}]: {}",
                                     summary.trigger,
                                     summary.actions.join(", ")
-                                ),
-                                false,
-                            );
+                                )
+                            } else {
+                                format!(
+                                    "Automation [{}]: {}",
+                                    summary.trigger,
+                                    summary.actions.join(", ")
+                                )
+                            };
+                            self.notify(msg, false);
                         } else {
-                            self.notify(
+                            let msg = if is_ro() {
                                 format!(
                                     "Automatizare [{}] cu erori: {}",
                                     summary.trigger,
                                     summary.errors.join("; ")
-                                ),
-                                true,
-                            );
+                                )
+                            } else {
+                                format!(
+                                    "Automation [{}] with errors: {}",
+                                    summary.trigger,
+                                    summary.errors.join("; ")
+                                )
+                            };
+                            self.notify(msg, true);
                         }
                     }
                     // Guard against BIOS GetSmartFanMode staying stuck on Custom/Performance on DC
@@ -1266,6 +1439,97 @@ fn sidebar_action_row(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+fn sidebar_lang_pill(ui: &mut Ui, current: Language) -> egui::Response {
+    let desired = Vec2::new(66.0, 22.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(11), BG_WELL);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(11),
+            Stroke::new(1.0_f32, if hovered { BORDER_STRONG } else { BORDER_SUBTLE }),
+            egui::StrokeKind::Inside,
+        );
+
+        if response.has_focus() {
+            p.rect_stroke(
+                rect.expand(1.5),
+                CornerRadius::same(12),
+                Stroke::new(1.5_f32, ACCENT_QUIET),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let inner = rect.shrink(2.0);
+        let half_w = inner.width() * 0.5;
+        let en_rect = Rect::from_min_size(inner.min, Vec2::new(half_w, inner.height()));
+        let ro_rect = Rect::from_min_size(
+            Pos2::new(inner.min.x + half_w, inner.min.y),
+            Vec2::new(half_w, inner.height()),
+        );
+
+        for (seg_rect, code, active) in [
+            (en_rect, "EN", current == Language::English),
+            (ro_rect, "RO", current == Language::Romanian),
+        ] {
+            if active {
+                p.rect_filled(
+                    seg_rect,
+                    CornerRadius::same(9),
+                    Color32::from_rgba_unmultiplied(
+                        ACCENT_QUIET.r(),
+                        ACCENT_QUIET.g(),
+                        ACCENT_QUIET.b(),
+                        34,
+                    ),
+                );
+                p.rect_stroke(
+                    seg_rect,
+                    CornerRadius::same(9),
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(
+                            ACCENT_QUIET.r(),
+                            ACCENT_QUIET.g(),
+                            ACCENT_QUIET.b(),
+                            150,
+                        ),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let text_col = if active || hovered {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            };
+            let galley = p.layout_no_wrap(
+                code.to_owned(),
+                FontId::new(10.5, font_semibold()),
+                text_col,
+            );
+            p.galley(
+                Pos2::new(
+                    seg_rect.center().x - galley.size().x * 0.5,
+                    optical_galley_y(&galley, seg_rect.center().y),
+                ),
+                galley,
+                text_col,
+            );
+        }
+    }
+
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tr(
+            "Switch language (EN / RO)",
+            "Schimbă limba (EN / RO)",
+        ))
+}
+
 impl eframe::App for LoqApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         BG_CANVAS.to_normalized_gamma_f32()
@@ -1383,7 +1647,7 @@ impl eframe::App for LoqApp {
 
                             ui.add_space(2.0);
                             let model_sub = if self.snap.machine.model_name.trim().is_empty() {
-                                "Specificații sistem"
+                                tr("System Specs", "Specificații sistem")
                             } else {
                                 self.snap.machine.model_name.trim()
                             };
@@ -1413,12 +1677,20 @@ impl eframe::App for LoqApp {
                             );
                         });
                     });
-                let header_click = ui
-                    .interact(header_frame.response.rect, header_id, Sense::click())
-                    .on_hover_text(format!(
+                let header_hover = if is_ro() {
+                    format!(
                         "{} — clic pentru specificațiile complete (CPU, GPU, RAM, SSD, BIOS)",
                         self.snap.machine.model_name
-                    ));
+                    )
+                } else {
+                    format!(
+                        "{} — click for full system specs (CPU, GPU, RAM, SSD, BIOS)",
+                        self.snap.machine.model_name
+                    )
+                };
+                let header_click = ui
+                    .interact(header_frame.response.rect, header_id, Sense::click())
+                    .on_hover_text(header_hover);
                 if header_click.has_focus() {
                     ui.painter().rect_stroke(
                         header_frame.response.rect.expand(1.5),
@@ -1458,7 +1730,7 @@ impl eframe::App for LoqApp {
                                 .gamezone_state
                                 .power_mode
                                 .map(PowerMode::label)
-                                .unwrap_or("Necunoscut");
+                                .unwrap_or_else(|| tr("Unknown", "Necunoscut"));
                             ui.label(RichText::new(mode_lbl).size(12.0).strong().color(TEXT_PRIMARY));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let (src_lbl, src_col) = if live_on_ac {
@@ -1472,14 +1744,22 @@ impl eframe::App for LoqApp {
                     });
 
                 ui.add_space(14.0);
-                ui.label(RichText::new("NAVIGARE").size(10.0).color(TEXT_MUTED));
+                ui.label(
+                    RichText::new(tr("NAVIGATION", "NAVIGARE"))
+                        .size(10.0)
+                        .color(TEXT_MUTED),
+                );
                 ui.add_space(4.0);
 
                 let nav_items = [
                     (Tab::Dashboard, IconKind::Dashboard, "Dashboard"),
-                    (Tab::Fans, IconKind::Fan, "Ventilatoare"),
+                    (Tab::Fans, IconKind::Fan, tr("Fans", "Ventilatoare")),
                     (Tab::Hardware, IconKind::Hardware, "Hardware & Display"),
-                    (Tab::Automation, IconKind::Automation, "Automatizări"),
+                    (
+                        Tab::Automation,
+                        IconKind::Automation,
+                        tr("Automation", "Automatizări"),
+                    ),
                 ];
                 for (tab, icon, label) in nav_items {
                     if sidebar_nav_item(ui, icon, label, self.tab == tab).clicked() {
@@ -1498,30 +1778,58 @@ impl eframe::App for LoqApp {
                 let cool_mins = self.config.ui.cool_shutdown_minutes_clamped();
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    if sidebar_action_row(ui, IconKind::MinimizeTray, "Ascunde în Tray", None)
-                        .clicked()
+                    if sidebar_action_row(
+                        ui,
+                        IconKind::MinimizeTray,
+                        tr("Hide to Tray", "Ascunde în Tray"),
+                        None,
+                    )
+                    .clicked()
                     {
                         self.hide_to_tray();
                     }
                     ui.add_space(2.0);
-                    if sidebar_action_row(ui, IconKind::Refresh, "Reîmprospătează", None).clicked()
+                    if sidebar_action_row(
+                        ui,
+                        IconKind::Refresh,
+                        tr("Refresh", "Reîmprospătează"),
+                        None,
+                    )
+                    .clicked()
                     {
                         self.request_async_refresh(ctx);
-                        self.notify("Se reîmprospătează starea hardware...", false);
+                        self.notify(
+                            tr(
+                                "Refreshing hardware state...",
+                                "Se reîmprospătează starea hardware...",
+                            ),
+                            false,
+                        );
                     }
                     ui.add_space(2.0);
                     let cool_label = if let Some(rem) = cool_remaining {
                         let s = rem.as_secs();
-                        format!("Anulează ({:02}:{:02})", s / 60, s % 60)
+                        if is_ro() {
+                            format!("Anulează ({:02}:{:02})", s / 60, s % 60)
+                        } else {
+                            format!("Cancel ({:02}:{:02})", s / 60, s % 60)
+                        }
                     } else {
                         format!("Cool Shutdown ({cool_mins}m)")
                     };
                     let cool_accent = cool_remaining.map(|_| ACCENT_PERFORMANCE);
+                    let cool_hover = if is_ro() {
+                        format!(
+                            "Pornește Full Speed și oprește Windows automat după {cool_mins} min.\nClick-dreapta pentru a alege alt interval."
+                        )
+                    } else {
+                        format!(
+                            "Runs fans at Full Speed and shuts down Windows automatically after {cool_mins} min.\nRight-click to choose a different duration."
+                        )
+                    };
                     let cool_resp =
                         sidebar_action_row(ui, IconKind::Snowflake, &cool_label, cool_accent)
-                            .on_hover_text(format!(
-                                "Pornește Full Speed și oprește Windows automat după {cool_mins} min.\nClick-dreapta pentru a alege alt interval."
-                            ));
+                            .on_hover_text(cool_hover);
                     if cool_resp.clicked() {
                         if cool_remaining.is_some() {
                             self.stop_cool_shutdown();
@@ -1549,6 +1857,25 @@ impl eframe::App for LoqApp {
                     }
                     ui.add_space(6.0);
                     ui.separator();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr("Language", "Limbă"))
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let cur_lang = self.config.ui.language;
+                            if sidebar_lang_pill(ui, cur_lang).clicked() {
+                                let next = if cur_lang == Language::English {
+                                    Language::Romanian
+                                } else {
+                                    Language::English
+                                };
+                                self.switch_language(next);
+                            }
+                        });
+                    });
                 });
             });
         let side_rect = side_resp.response.rect;
@@ -1595,9 +1922,10 @@ impl eframe::App for LoqApp {
                                 ui.add_sized(
                                     Vec2::new(text_w, 0.0),
                                     egui::Label::new(
-                                        RichText::new(
+                                        RichText::new(tr(
+                                            "Application is not running as Administrator — Lenovo WMI & EnergyDrv controls require UAC.",
                                             "Aplicația nu rulează ca Administrator — controalele Lenovo WMI & EnergyDrv cer UAC.",
-                                        )
+                                        ))
                                         .size(12.5)
                                         .color(ACCENT_WARN),
                                     )
@@ -1609,7 +1937,7 @@ impl eframe::App for LoqApp {
                                         if icon_button(
                                             ui,
                                             IconKind::Lock,
-                                            "Repornește ca Admin",
+                                            tr("Restart as Admin", "Repornește ca Admin"),
                                             Some(ACCENT_WARN),
                                             true,
                                         )
@@ -1653,22 +1981,35 @@ impl eframe::App for LoqApp {
                             ui.horizontal(|ui| {
                                 draw_icon(ui, IconKind::Info, 15.0, ACCENT_QUIET);
                                 let text_w = (ui.available_width() - 48.0).max(160.0);
+                                let compat_msg = if is_ro() {
+                                    format!(
+                                        "{} nu expune interfața Lenovo WMI GameZone — telemetria live rămâne activă, iar controalele specifice Lenovo sunt dezactivate.",
+                                        self.snap.machine.model_name
+                                    )
+                                } else {
+                                    format!(
+                                        "{} does not expose the Lenovo WMI GameZone interface — live telemetry remains active, while Lenovo-specific controls are disabled.",
+                                        self.snap.machine.model_name
+                                    )
+                                };
                                 ui.add_sized(
                                     Vec2::new(text_w, 0.0),
                                     egui::Label::new(
-                                        RichText::new(format!(
-                                            "{} nu expune interfața Lenovo WMI GameZone — telemetria live rămâne activă, iar controalele specifice Lenovo sunt dezactivate.",
-                                            self.snap.machine.model_name
-                                        ))
-                                        .size(12.0)
-                                        .color(TEXT_PRIMARY),
+                                        RichText::new(compat_msg)
+                                            .size(12.0)
+                                            .color(TEXT_PRIMARY),
                                     )
                                     .wrap(),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if close_icon_button(ui, "Ascunde mesajul").clicked() {
+                                        if close_icon_button(
+                                            ui,
+                                            tr("Dismiss message", "Ascunde mesajul"),
+                                        )
+                                        .clicked()
+                                        {
                                             self.compat_banner_dismissed = true;
                                         }
                                     },
@@ -1707,18 +2048,27 @@ impl eframe::App for LoqApp {
                             ui.horizontal(|ui| {
                                 draw_icon(ui, IconKind::Snowflake, 15.0, ACCENT_PERFORMANCE);
                                 let text_w = (ui.available_width() - 165.0).max(160.0);
+                                let banner_txt = if is_ro() {
+                                    format!(
+                                        "Cool Shutdown activ — ventilatoare la maxim · Oprire Windows în {:02}:{:02}",
+                                        secs / 60,
+                                        secs % 60
+                                    )
+                                } else {
+                                    format!(
+                                        "Cool Shutdown active — fans at max · Windows shutdown in {:02}:{:02}",
+                                        secs / 60,
+                                        secs % 60
+                                    )
+                                };
                                 ui.add_sized(
                                     Vec2::new(text_w, 0.0),
                                     egui::Label::new(
-                                        RichText::new(format!(
-                                            "Cool Shutdown activ — ventilatoare la maxim · Oprire Windows în {:02}:{:02}",
-                                            secs / 60,
-                                            secs % 60
-                                        ))
-                                        .monospace()
-                                        .size(12.5)
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
+                                        RichText::new(banner_txt)
+                                            .monospace()
+                                            .size(12.5)
+                                            .strong()
+                                            .color(TEXT_PRIMARY),
                                     )
                                     .wrap(),
                                 );
@@ -1728,7 +2078,7 @@ impl eframe::App for LoqApp {
                                         if icon_button(
                                             ui,
                                             IconKind::Reset,
-                                            "Anulează oprirea",
+                                            tr("Cancel", "Anulează"),
                                             Some(ACCENT_PERFORMANCE),
                                             true,
                                         )
@@ -1774,14 +2124,20 @@ impl eframe::App for LoqApp {
                                                 *self.shared_power_mode.write() = Some(actual);
                                                 self.ai_engine.notify_state_changed();
                                                 if actual != m {
-                                                    self.notify(
+                                                    let msg = if is_ro() {
                                                         format!(
                                                             "BIOS-ul a păstrat modul {} (modul {} indisponibil acum)",
                                                             actual.label(),
                                                             m.label()
-                                                        ),
-                                                        true,
-                                                    );
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "BIOS kept {} mode ({} mode unavailable right now)",
+                                                            actual.label(),
+                                                            m.label()
+                                                        )
+                                                    };
+                                                    self.notify(msg, true);
                                                 } else {
                                                     self.notify(
                                                         format!("Power Mode → {}", actual.label()),
@@ -1790,7 +2146,12 @@ impl eframe::App for LoqApp {
                                                 }
                                             }
                                             Err(e) => {
-                                                self.notify(format!("Eroare Power Mode: {e}"), true)
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Power Mode: {e}")
+                                                } else {
+                                                    format!("Power Mode error: {e}")
+                                                };
+                                                self.notify(msg, true);
                                             }
                                         }
                                     }
@@ -1799,22 +2160,33 @@ impl eframe::App for LoqApp {
                                         self.config.ai_engine_balanced = enabled;
                                         let _ = self.config.save();
                                         let sync_hint = if synced_llt {
-                                            " (sincronizat cu Legion Toolkit)"
+                                            tr(
+                                                " (synced with Legion Toolkit)",
+                                                " (sincronizat cu Legion Toolkit)",
+                                            )
                                         } else {
                                             ""
                                         };
-                                        self.notify(
-                                            if enabled {
+                                        let msg = if enabled {
+                                            if is_ro() {
                                                 format!(
                                                     "AI Engine (Balanced) pornit — detectează jocurile pe AC{sync_hint}"
                                                 )
                                             } else {
                                                 format!(
-                                                    "AI Engine (Balanced) oprit — SubMode resetat la 0{sync_hint}"
+                                                    "AI Engine (Balanced) enabled — detects games on AC{sync_hint}"
                                                 )
-                                            },
-                                            false,
-                                        );
+                                            }
+                                        } else if is_ro() {
+                                            format!(
+                                                "AI Engine (Balanced) oprit — SubMode resetat la 0{sync_hint}"
+                                            )
+                                        } else {
+                                            format!(
+                                                "AI Engine (Balanced) disabled — SubMode reset to 0{sync_hint}"
+                                            )
+                                        };
+                                        self.notify(msg, false);
                                     }
                                     DashboardAction::OpenCustomEditor => {
                                         self.show_custom_editor = true;
@@ -1832,15 +2204,26 @@ impl eframe::App for LoqApp {
                                                 }
                                                 self.notify(
                                                     if actual {
-                                                        "Full Speed pornit"
+                                                        tr(
+                                                            "Full Speed enabled",
+                                                            "Full Speed pornit",
+                                                        )
                                                     } else {
-                                                        "Full Speed oprit"
+                                                        tr(
+                                                            "Full Speed disabled",
+                                                            "Full Speed oprit",
+                                                        )
                                                     },
                                                     false,
                                                 );
                                             }
                                             Err(e) => {
-                                                self.notify(format!("Eroare Full Speed: {e}"), true)
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Full Speed: {e}")
+                                                } else {
+                                                    format!("Full Speed error: {e}")
+                                                };
+                                                self.notify(msg, true);
                                             }
                                         }
                                     }
@@ -1848,13 +2231,20 @@ impl eframe::App for LoqApp {
                                         match self.hw.set_battery_charge_mode(m) {
                                             Ok(()) => {
                                                 self.snap.energy_state.battery_mode = Some(m);
-                                                self.notify(
-                                                    format!("Baterie → {}", m.label()),
-                                                    false,
-                                                );
+                                                let msg = if is_ro() {
+                                                    format!("Baterie → {}", m.label())
+                                                } else {
+                                                    format!("Battery → {}", m.label())
+                                                };
+                                                self.notify(msg, false);
                                             }
                                             Err(e) => {
-                                                self.notify(format!("Eroare Baterie: {e}"), true)
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Baterie: {e}")
+                                                } else {
+                                                    format!("Battery error: {e}")
+                                                };
+                                                self.notify(msg, true);
                                             }
                                         }
                                     }
@@ -1865,17 +2255,27 @@ impl eframe::App for LoqApp {
                                                     Some(v);
                                                 self.notify(
                                                     if v {
-                                                        "Încărcare de Noapte pornită"
+                                                        tr(
+                                                            "Night Charge enabled",
+                                                            "Încărcare de Noapte pornită",
+                                                        )
                                                     } else {
-                                                        "Încărcare de Noapte oprită"
+                                                        tr(
+                                                            "Night Charge disabled",
+                                                            "Încărcare de Noapte oprită",
+                                                        )
                                                     },
                                                     false,
                                                 );
                                             }
-                                            Err(e) => self.notify(
-                                                format!("Eroare Încărcare de Noapte: {e}"),
-                                                true,
-                                            ),
+                                            Err(e) => {
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Încărcare de Noapte: {e}")
+                                                } else {
+                                                    format!("Night Charge error: {e}")
+                                                };
+                                                self.notify(msg, true);
+                                            }
                                         }
                                     }
                                     DashboardAction::KillAllDgpuApps => {
@@ -1889,10 +2289,12 @@ impl eframe::App for LoqApp {
                                     }
                                     DashboardAction::SaveDashboardLayout => {
                                         if let Err(e) = self.config.save() {
-                                            self.notify(
-                                                format!("Eroare salvare layout Dashboard: {e}"),
-                                                true,
-                                            );
+                                            let msg = if is_ro() {
+                                                format!("Eroare salvare layout Dashboard: {e}")
+                                            } else {
+                                                format!("Dashboard layout save error: {e}")
+                                            };
+                                            self.notify(msg, true);
                                         }
                                     }
                                     DashboardAction::SetRefreshRate(hz) => {
@@ -1904,10 +2306,14 @@ impl eframe::App for LoqApp {
                                                     false,
                                                 );
                                             }
-                                            Err(e) => self.notify(
-                                                format!("Eroare Refresh Rate: {e}"),
-                                                true,
-                                            ),
+                                            Err(e) => {
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Refresh Rate: {e}")
+                                                } else {
+                                                    format!("Refresh Rate error: {e}")
+                                                };
+                                                self.notify(msg, true);
+                                            }
                                         }
                                     }
                                     DashboardAction::SetWinKeyLock(v) => {
@@ -1916,15 +2322,20 @@ impl eframe::App for LoqApp {
                                                 self.snap.gamezone_state.win_key_locked = v;
                                                 self.notify(
                                                     if v {
-                                                        "Win Key blocat"
+                                                        tr("Win Key locked", "Win Key blocat")
                                                     } else {
-                                                        "Win Key activ"
+                                                        tr("Win Key unlocked", "Win Key activ")
                                                     },
                                                     false,
                                                 );
                                             }
                                             Err(e) => {
-                                                self.notify(format!("Eroare Win Key: {e}"), true)
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Win Key: {e}")
+                                                } else {
+                                                    format!("Win Key error: {e}")
+                                                };
+                                                self.notify(msg, true);
                                             }
                                         }
                                     }
@@ -1932,18 +2343,27 @@ impl eframe::App for LoqApp {
                                         match self.hw.set_keyboard_backlight(state) {
                                             Ok(actual) => {
                                                 self.snap.keyboard_backlight.state = Some(actual);
-                                                self.notify(
+                                                let msg = if is_ro() {
                                                     format!(
                                                         "Iluminare Tastatură → {}",
                                                         actual.label()
-                                                    ),
-                                                    false,
-                                                );
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Keyboard Backlight → {}",
+                                                        actual.label()
+                                                    )
+                                                };
+                                                self.notify(msg, false);
                                             }
-                                            Err(e) => self.notify(
-                                                format!("Eroare Iluminare Tastatură: {e}"),
-                                                true,
-                                            ),
+                                            Err(e) => {
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Iluminare Tastatură: {e}")
+                                                } else {
+                                                    format!("Keyboard Backlight error: {e}")
+                                                };
+                                                self.notify(msg, true);
+                                            }
                                         }
                                     }
                                 }
@@ -1994,15 +2414,26 @@ impl eframe::App for LoqApp {
                                                 }
                                                 self.notify(
                                                     if actual {
-                                                        "Full Speed pornit"
+                                                        tr(
+                                                            "Full Speed enabled",
+                                                            "Full Speed pornit",
+                                                        )
                                                     } else {
-                                                        "Full Speed oprit"
+                                                        tr(
+                                                            "Full Speed disabled",
+                                                            "Full Speed oprit",
+                                                        )
                                                     },
                                                     false,
                                                 );
                                             }
                                             Err(e) => {
-                                                self.notify(format!("Eroare Full Speed: {e}"), true)
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Full Speed: {e}")
+                                                } else {
+                                                    format!("Full Speed error: {e}")
+                                                };
+                                                self.notify(msg, true);
                                             }
                                         }
                                     }
@@ -2012,15 +2443,26 @@ impl eframe::App for LoqApp {
                                                 self.snap.gamezone_state.fan_cooling_boost = actual;
                                                 self.notify(
                                                     if actual {
-                                                        "Max Boost (BIOS) pornit"
+                                                        tr(
+                                                            "Max Boost (BIOS) enabled",
+                                                            "Max Boost (BIOS) pornit",
+                                                        )
                                                     } else {
-                                                        "Max Boost (BIOS) oprit"
+                                                        tr(
+                                                            "Max Boost (BIOS) disabled",
+                                                            "Max Boost (BIOS) oprit",
+                                                        )
                                                     },
                                                     false,
                                                 );
                                             }
                                             Err(e) => {
-                                                self.notify(format!("Eroare Max Boost: {e}"), true)
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Max Boost: {e}")
+                                                } else {
+                                                    format!("Max Boost error: {e}")
+                                                };
+                                                self.notify(msg, true);
                                             }
                                         }
                                     }
@@ -2036,14 +2478,21 @@ impl eframe::App for LoqApp {
                                                 self.snap.gamezone_state.fan_full_speed = false;
                                                 self.snap.active_fan_curve = curve;
                                                 self.notify(
-                                                    "Curba de ventilatoare a fost aplicată în Custom Mode.",
+                                                    tr(
+                                                        "Fan curve applied in Custom Mode.",
+                                                        "Curba de ventilatoare a fost aplicată în Custom Mode.",
+                                                    ),
                                                     false,
                                                 );
                                             }
-                                            Err(e) => self.notify(
-                                                format!("Eroare aplicare curbă: {e}"),
-                                                true,
-                                            ),
+                                            Err(e) => {
+                                                let msg = if is_ro() {
+                                                    format!("Eroare aplicare curbă: {e}")
+                                                } else {
+                                                    format!("Fan curve apply error: {e}")
+                                                };
+                                                self.notify(msg, true);
+                                            }
                                         }
                                     }
                                     FanUiAction::OpenCustomLimitsEditor => {
@@ -2073,11 +2522,19 @@ impl eframe::App for LoqApp {
                                             .apply_custom_fan_curve(&self.fan_curve, &ladder)
                                         {
                                             Ok(()) => self.notify(
-                                                "Curba a fost resetată la valorile implicite BIOS.",
+                                                tr(
+                                                    "Fan curve reset to BIOS defaults.",
+                                                    "Curba a fost resetată la valorile implicite BIOS.",
+                                                ),
                                                 false,
                                             ),
                                             Err(e) => {
-                                                self.notify(format!("Reset UI OK (WMI: {e})"), true)
+                                                let msg = if is_ro() {
+                                                    format!("Reset UI OK (WMI: {e})")
+                                                } else {
+                                                    format!("UI reset OK (WMI: {e})")
+                                                };
+                                                self.notify(msg, true);
                                             }
                                         }
                                     }
@@ -2103,13 +2560,20 @@ impl eframe::App for LoqApp {
                                         match self.hw.set_battery_charge_mode(m) {
                                             Ok(()) => {
                                                 self.snap.energy_state.battery_mode = Some(m);
-                                                self.notify(
-                                                    format!("Baterie → {}", m.label()),
-                                                    false,
-                                                );
+                                                let msg = if is_ro() {
+                                                    format!("Baterie → {}", m.label())
+                                                } else {
+                                                    format!("Battery → {}", m.label())
+                                                };
+                                                self.notify(msg, false);
                                             }
                                             Err(e) => {
-                                                self.notify(format!("Eroare Baterie: {e}"), true)
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Baterie: {e}")
+                                                } else {
+                                                    format!("Battery error: {e}")
+                                                };
+                                                self.notify(msg, true);
                                             }
                                         }
                                     }
@@ -2120,17 +2584,27 @@ impl eframe::App for LoqApp {
                                                     Some(v);
                                                 self.notify(
                                                     if v {
-                                                        "Încărcare de Noapte pornită"
+                                                        tr(
+                                                            "Night Charge enabled",
+                                                            "Încărcare de Noapte pornită",
+                                                        )
                                                     } else {
-                                                        "Încărcare de Noapte oprită"
+                                                        tr(
+                                                            "Night Charge disabled",
+                                                            "Încărcare de Noapte oprită",
+                                                        )
                                                     },
                                                     false,
                                                 );
                                             }
-                                            Err(e) => self.notify(
-                                                format!("Eroare Încărcare de Noapte: {e}"),
-                                                true,
-                                            ),
+                                            Err(e) => {
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Încărcare de Noapte: {e}")
+                                                } else {
+                                                    format!("Night Charge error: {e}")
+                                                };
+                                                self.notify(msg, true);
+                                            }
                                         }
                                     }
                                     HardwareUiAction::SetFnLock(v) => {
@@ -2139,15 +2613,20 @@ impl eframe::App for LoqApp {
                                                 self.snap.energy_state.fn_lock = Some(v);
                                                 self.notify(
                                                     if v {
-                                                        "Fn Lock pornit"
+                                                        tr("Fn Lock enabled", "Fn Lock pornit")
                                                     } else {
-                                                        "Fn Lock oprit"
+                                                        tr("Fn Lock disabled", "Fn Lock oprit")
                                                     },
                                                     false,
                                                 );
                                             }
                                             Err(e) => {
-                                                self.notify(format!("Eroare Fn Lock: {e}"), true)
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Fn Lock: {e}")
+                                                } else {
+                                                    format!("Fn Lock error: {e}")
+                                                };
+                                                self.notify(msg, true);
                                             }
                                         }
                                     }
@@ -2160,10 +2639,14 @@ impl eframe::App for LoqApp {
                                                     false,
                                                 );
                                             }
-                                            Err(e) => self.notify(
-                                                format!("Eroare Always-On USB: {e}"),
-                                                true,
-                                            ),
+                                            Err(e) => {
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Always-On USB: {e}")
+                                                } else {
+                                                    format!("Always-On USB error: {e}")
+                                                };
+                                                self.notify(msg, true);
+                                            }
                                         }
                                     }
                                     HardwareUiAction::SetWinKeyLock(v) => {
@@ -2172,15 +2655,20 @@ impl eframe::App for LoqApp {
                                                 self.snap.gamezone_state.win_key_locked = v;
                                                 self.notify(
                                                     if v {
-                                                        "Win Key blocat"
+                                                        tr("Win Key locked", "Win Key blocat")
                                                     } else {
-                                                        "Win Key activ"
+                                                        tr("Win Key unlocked", "Win Key activ")
                                                     },
                                                     false,
                                                 );
                                             }
                                             Err(e) => {
-                                                self.notify(format!("Eroare Win Key: {e}"), true)
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Win Key: {e}")
+                                                } else {
+                                                    format!("Win Key error: {e}")
+                                                };
+                                                self.notify(msg, true);
                                             }
                                         }
                                     }
@@ -2190,15 +2678,20 @@ impl eframe::App for LoqApp {
                                                 self.snap.gamezone_state.touchpad_locked = v;
                                                 self.notify(
                                                     if v {
-                                                        "Touchpad blocat"
+                                                        tr("Touchpad locked", "Touchpad blocat")
                                                     } else {
-                                                        "Touchpad activ"
+                                                        tr("Touchpad unlocked", "Touchpad activ")
                                                     },
                                                     false,
                                                 );
                                             }
                                             Err(e) => {
-                                                self.notify(format!("Eroare Touchpad: {e}"), true)
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Touchpad: {e}")
+                                                } else {
+                                                    format!("Touchpad error: {e}")
+                                                };
+                                                self.notify(msg, true);
                                             }
                                         }
                                     }
@@ -2206,18 +2699,27 @@ impl eframe::App for LoqApp {
                                         match self.hw.set_keyboard_backlight(state) {
                                             Ok(actual) => {
                                                 self.snap.keyboard_backlight.state = Some(actual);
-                                                self.notify(
+                                                let msg = if is_ro() {
                                                     format!(
                                                         "Iluminare Tastatură → {}",
                                                         actual.label()
-                                                    ),
-                                                    false,
-                                                );
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Keyboard Backlight → {}",
+                                                        actual.label()
+                                                    )
+                                                };
+                                                self.notify(msg, false);
                                             }
-                                            Err(e) => self.notify(
-                                                format!("Eroare Iluminare Tastatură: {e}"),
-                                                true,
-                                            ),
+                                            Err(e) => {
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Iluminare Tastatură: {e}")
+                                                } else {
+                                                    format!("Keyboard Backlight error: {e}")
+                                                };
+                                                self.notify(msg, true);
+                                            }
                                         }
                                     }
                                     HardwareUiAction::SetRefreshRate(hz) => {
@@ -2229,10 +2731,14 @@ impl eframe::App for LoqApp {
                                                     false,
                                                 );
                                             }
-                                            Err(e) => self.notify(
-                                                format!("Eroare Refresh Rate: {e}"),
-                                                true,
-                                            ),
+                                            Err(e) => {
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Refresh Rate: {e}")
+                                                } else {
+                                                    format!("Refresh Rate error: {e}")
+                                                };
+                                                self.notify(msg, true);
+                                            }
                                         }
                                     }
                                     HardwareUiAction::SetOverdrive(v) => {
@@ -2241,15 +2747,20 @@ impl eframe::App for LoqApp {
                                                 self.snap.gamezone_state.overdrive = v;
                                                 self.notify(
                                                     if v {
-                                                        "Overdrive pornit"
+                                                        tr("Overdrive enabled", "Overdrive pornit")
                                                     } else {
-                                                        "Overdrive oprit"
+                                                        tr("Overdrive disabled", "Overdrive oprit")
                                                     },
                                                     false,
                                                 );
                                             }
                                             Err(e) => {
-                                                self.notify(format!("Eroare Overdrive: {e}"), true)
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Overdrive: {e}")
+                                                } else {
+                                                    format!("Overdrive error: {e}")
+                                                };
+                                                self.notify(msg, true);
                                             }
                                         }
                                     }
@@ -2285,7 +2796,10 @@ impl eframe::App for LoqApp {
                             let diag_view = if self.diagnostic_text.is_empty()
                                 && self.diag_loading.load(Ordering::Acquire)
                             {
-                                "Se colectează raportul de diagnostic hardware (read-only)..."
+                                tr(
+                                    "Collecting hardware diagnostic report (read-only)...",
+                                    "Se colectează raportul de diagnostic hardware (read-only)...",
+                                )
                             } else {
                                 &self.diagnostic_text
                             };
@@ -2301,11 +2815,22 @@ impl eframe::App for LoqApp {
                             for act in actions {
                                 match act {
                                     AutomationUiAction::SaveConfig => match self.config.save() {
-                                        Ok(_) => self.notify("Configurație salvată.", false),
+                                        Ok(_) => self.notify(
+                                            tr("Configuration saved.", "Configurație salvată."),
+                                            false,
+                                        ),
                                         Err(e) => {
-                                            self.notify(format!("Eroare salvare: {e}"), true)
+                                            let msg = if is_ro() {
+                                                format!("Eroare salvare: {e}")
+                                            } else {
+                                                format!("Save error: {e}")
+                                            };
+                                            self.notify(msg, true);
                                         }
                                     },
+                                    AutomationUiAction::SetLanguage(lang) => {
+                                        self.switch_language(lang);
+                                    }
                                     AutomationUiAction::SetAutostartMode(mode) => {
                                         match autostart::set_autostart_mode(mode) {
                                             Ok(()) => {
@@ -2316,7 +2841,12 @@ impl eframe::App for LoqApp {
                                                 );
                                             }
                                             Err(e) => {
-                                                self.notify(format!("Eroare Startup Mode: {e}"), true)
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Startup Mode: {e}")
+                                                } else {
+                                                    format!("Startup Mode error: {e}")
+                                                };
+                                                self.notify(msg, true);
                                             }
                                         }
                                     }
@@ -2340,27 +2870,48 @@ impl eframe::App for LoqApp {
                                                     false,
                                                 );
                                             } else {
-                                                self.notify(
+                                                let msg = if is_ro() {
                                                     format!(
                                                         "Test [{}] erori: {}",
                                                         summary.trigger,
                                                         summary.errors.join("; ")
-                                                    ),
-                                                    true,
-                                                );
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Test [{}] errors: {}",
+                                                        summary.trigger,
+                                                        summary.errors.join("; ")
+                                                    )
+                                                };
+                                                self.notify(msg, true);
                                             }
                                         } else {
-                                            self.notify("Regula selectată este dezactivată.", true);
+                                            self.notify(
+                                                tr(
+                                                    "Selected rule is disabled.",
+                                                    "Regula selectată este dezactivată.",
+                                                ),
+                                                true,
+                                            );
                                         }
                                     }
                                     AutomationUiAction::RefreshDiagnostic => {
                                         self.request_async_refresh(ctx);
                                         self.request_async_diagnostic(ctx);
-                                        self.notify("Se actualizează raportul de diagnostic...", false);
+                                        self.notify(
+                                            tr(
+                                                "Refreshing diagnostic report...",
+                                                "Se actualizează raportul de diagnostic...",
+                                            ),
+                                            false,
+                                        );
                                     }
                                     AutomationUiAction::NotifyCopied => {
                                         self.notify(
-                                            "Raportul de diagnostic a fost copiat în clipboard.",
+                                            tr(
+                                                "Diagnostic report copied to clipboard.",
+                                                "Raportul de diagnostic a fost copiat în clipboard.",
+                                            ),
                                             false,
                                         );
                                     }
@@ -2424,7 +2975,10 @@ impl eframe::App for LoqApp {
         if let Some(target_mode) = self.pending_gpu_reboot_mode {
             let mux_max_w = (screen_size.x - 48.0).clamp(280.0, 440.0);
             let mux_max_h = (screen_size.y - 68.0).max(180.0);
-            egui::Window::new("Confirmare Schimbare Mod GPU (MUX)")
+            egui::Window::new(tr(
+                "Confirm GPU Mode Change (MUX)",
+                "Confirmare Schimbare Mod GPU (MUX)",
+            ))
                 .id(egui::Id::new("loq_gpu_mux_confirm_modal"))
                 .order(egui::Order::Foreground)
                 .collapsible(false)
@@ -2437,25 +2991,33 @@ impl eframe::App for LoqApp {
                     ui.horizontal(|ui| {
                         draw_icon(ui, IconKind::Warning, 18.0, ACCENT_WARN);
                         ui.label(strong_text(
-                            "Modificare hardware MUX (necesită restart)",
+                            tr(
+                                "Hardware MUX change (requires restart)",
+                                "Modificare hardware MUX (necesită restart)",
+                            ),
                             13.0,
                             TEXT_PRIMARY,
                         ));
                     });
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(format!(
+                    let mux_body = if is_ro() {
+                        format!(
                             "Trecerea în '{}' modifică configurația MUX din BIOS și necesită repornirea Windows pentru a intra în efect.",
                             target_mode.label()
-                        ))
-                        .color(TEXT_MUTED),
-                    );
+                        )
+                    } else {
+                        format!(
+                            "Switching to '{}' changes the BIOS MUX configuration and requires a Windows restart to take effect.",
+                            target_mode.label()
+                        )
+                    };
+                    ui.label(RichText::new(mux_body).color(TEXT_MUTED));
                     ui.add_space(12.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icon_button(
                             ui,
                             IconKind::Check,
-                            "Aplică (repornesc ulterior)",
+                            tr("Apply (restart later)", "Aplică (repornesc ulterior)"),
                             Some(ACCENT_PERFORMANCE),
                             true,
                         )
@@ -2464,19 +3026,33 @@ impl eframe::App for LoqApp {
                             match self.hw.set_gpu_mode(target_mode) {
                                 Ok(actual) => {
                                     self.snap.gamezone_state.gpu_mode = Some(actual);
-                                    self.notify(
+                                    let msg = if is_ro() {
                                         format!(
                                             "Mod GPU setat la '{}' — repornește Windows pentru aplicare.",
                                             actual.label()
-                                        ),
-                                        false,
-                                    );
+                                        )
+                                    } else {
+                                        format!(
+                                            "GPU Mode set to '{}' — restart Windows to apply.",
+                                            actual.label()
+                                        )
+                                    };
+                                    self.notify(msg, false);
                                 }
-                                Err(e) => self.notify(format!("Eroare Mod GPU: {e}"), true),
+                                Err(e) => {
+                                    let msg = if is_ro() {
+                                        format!("Eroare Mod GPU: {e}")
+                                    } else {
+                                        format!("GPU Mode error: {e}")
+                                    };
+                                    self.notify(msg, true);
+                                }
                             }
                             self.pending_gpu_reboot_mode = None;
                         }
-                        if icon_button(ui, IconKind::Close, "Anulează", None, true).clicked() {
+                        if icon_button(ui, IconKind::Close, tr("Cancel", "Anulează"), None, true)
+                            .clicked()
+                        {
                             self.pending_gpu_reboot_mode = None;
                         }
                     });
@@ -2489,7 +3065,10 @@ impl eframe::App for LoqApp {
             let mut actions = Vec::new();
             let modal_sz = clamped_modal_size(screen_size, 720.0, 565.0, 520.0, 380.0);
 
-            egui::Window::new("Configurare Mod Custom — Limite Putere & Profiluri")
+            egui::Window::new(tr(
+                "Custom Mode Setup — Power Limits & Profiles",
+                "Configurare Mod Custom — Limite Putere & Profiluri",
+            ))
                 .id(egui::Id::new("loq_custom_mode_modal"))
                 .order(egui::Order::Foreground)
                 .open(&mut open)
@@ -2526,14 +3105,21 @@ impl eframe::App for LoqApp {
                             }
                             self.notify(
                                 if actual {
-                                    "Full Speed pornit"
+                                    tr("Full Speed enabled", "Full Speed pornit")
                                 } else {
-                                    "Full Speed oprit"
+                                    tr("Full Speed disabled", "Full Speed oprit")
                                 },
                                 false,
                             );
                         }
-                        Err(e) => self.notify(format!("Eroare Full Speed: {e}"), true),
+                        Err(e) => {
+                            let msg = if is_ro() {
+                                format!("Eroare Full Speed: {e}")
+                            } else {
+                                format!("Full Speed error: {e}")
+                            };
+                            self.notify(msg, true);
+                        }
                     },
                     PowerLimitUiAction::OpenFanCurve => {
                         self.show_custom_editor = false;
@@ -2573,7 +3159,14 @@ impl eframe::App for LoqApp {
                                     false,
                                 );
                             }
-                            Err(e) => self.notify(format!("Eroare limită: {e}"), true),
+                            Err(e) => {
+                                let msg = if is_ro() {
+                                    format!("Eroare limită: {e}")
+                                } else {
+                                    format!("Limit error: {e}")
+                                };
+                                self.notify(msg, true);
+                            }
                         }
                     }
                     PowerLimitUiAction::ApplyAll(batch) => {
@@ -2616,13 +3209,21 @@ impl eframe::App for LoqApp {
                                 .to_ascii_lowercase()
                                 .contains(&vendor.to_ascii_lowercase())
                         {
-                            Some(format!("Specificații Sistem — {model}"))
+                            Some(if is_ro() {
+                                format!("Specificații Sistem — {model}")
+                            } else {
+                                format!("System Specs — {model}")
+                            })
                         } else {
-                            Some(format!("Specificații Sistem — {vendor} {model}"))
+                            Some(if is_ro() {
+                                format!("Specificații Sistem — {vendor} {model}")
+                            } else {
+                                format!("System Specs — {vendor} {model}")
+                            })
                         }
                     }
                 })
-                .unwrap_or_else(|| "Specificații Sistem".to_string());
+                .unwrap_or_else(|| tr("System Specs", "Specificații Sistem").to_string());
 
             egui::Window::new(specs_title)
                 .id(egui::Id::new("loq_specs_modal"))
@@ -2637,23 +3238,36 @@ impl eframe::App for LoqApp {
                     ui.horizontal(|ui| {
                         draw_icon(ui, IconKind::Hardware, 15.0, ACCENT_QUIET);
                         ui.label(
-                            RichText::new("Citit nativ din Windows CIM / NVML")
-                                .size(12.0)
-                                .color(TEXT_MUTED),
+                            RichText::new(tr(
+                                "Read natively from Windows CIM / NVML",
+                                "Citit nativ din Windows CIM / NVML",
+                            ))
+                            .size(12.0)
+                            .color(TEXT_MUTED),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button(ui, IconKind::Refresh, "Reîncarcă", None, true).clicked()
+                            if icon_button(
+                                ui,
+                                IconKind::Refresh,
+                                tr("Reload", "Reîncarcă"),
+                                None,
+                                true,
+                            )
+                            .clicked()
                             {
                                 reload_specs = true;
                             }
                             if icon_button(
                                 ui,
                                 IconKind::Copy,
-                                "Copiază",
+                                tr("Copy Specs (no serial)", "Copiază Specificații (fără serial)"),
                                 Some(ACCENT_QUIET),
                                 self.system_specs.is_some(),
                             )
-                            .on_hover_text("Copiază rezumatul complet al specificațiilor în clipboard.")
+                            .on_hover_text(tr(
+                                "Copy full specifications summary to clipboard.",
+                                "Copiază rezumatul complet al specificațiilor în clipboard.",
+                            ))
                             .clicked()
                             {
                                 copy_specs = true;
@@ -2675,7 +3289,7 @@ impl eframe::App for LoqApp {
                                     ui,
                                     "specs_grid_device",
                                     IconKind::Info,
-                                    "Dispozitiv & BIOS",
+                                    tr("Device & BIOS", "Dispozitiv & BIOS"),
                                     |ui| {
                                         let model_line = if specs.product_code.trim().is_empty() {
                                             format!("{} {}", specs.vendor, specs.model_name)
@@ -2692,7 +3306,7 @@ impl eframe::App for LoqApp {
                                         spec_row(ui, "Model", &model_line);
                                         spec_row(
                                             ui,
-                                            "Compatibilitate",
+                                            tr("Compatibility", "Compatibilitate"),
                                             &format!(
                                                 "{} ({})",
                                                 self.snap.machine.support_tier.label(),
@@ -2718,9 +3332,9 @@ impl eframe::App for LoqApp {
                                                         .color(TEXT_PRIMARY),
                                                 );
                                                 let toggle_lbl = if self.reveal_serial {
-                                                    "Ascunde"
+                                                    tr("Hide", "Ascunde")
                                                 } else {
-                                                    "Arată"
+                                                    tr("Show", "Arată")
                                                 };
                                                 if ui
                                                     .add(
@@ -2732,9 +3346,10 @@ impl eframe::App for LoqApp {
                                                         .small(),
                                                     )
                                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                    .on_hover_text(
+                                                    .on_hover_text(tr(
+                                                        "Serial is masked by default and excluded from Copy / --probe.",
                                                         "Serialul este mascat implicit și nu este inclus în Copiază / --probe.",
-                                                    )
+                                                    ))
                                                     .clicked()
                                                 {
                                                     self.reveal_serial = !self.reveal_serial;
@@ -2753,7 +3368,7 @@ impl eframe::App for LoqApp {
                                         } else {
                                             format!("{} (Build {})", specs.os_caption, specs.os_build)
                                         };
-                                        spec_row(ui, "Sistem OS", &os_str);
+                                        spec_row(ui, tr("OS", "Sistem OS"), &os_str);
                                     },
                                 );
 
@@ -2762,18 +3377,28 @@ impl eframe::App for LoqApp {
                                     ui,
                                     "specs_grid_cpu",
                                     IconKind::Hardware,
-                                    "Procesor (CPU)",
+                                    tr("Processor (CPU)", "Procesor (CPU)"),
                                     |ui| {
                                         spec_row(ui, "Model", &specs.cpu_name);
-                                        spec_row(
-                                            ui,
-                                            "Configurație",
-                                            &format!(
+                                        let cpu_cfg = if is_ro() {
+                                            format!(
                                                 "{} nuclee / {} fire · Frecvență bază {} MHz",
                                                 specs.cpu_cores,
                                                 specs.cpu_threads,
                                                 specs.cpu_max_mhz
-                                            ),
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} cores / {} threads · Base clock {} MHz",
+                                                specs.cpu_cores,
+                                                specs.cpu_threads,
+                                                specs.cpu_max_mhz
+                                            )
+                                        };
+                                        spec_row(
+                                            ui,
+                                            tr("Configuration", "Configurație"),
+                                            &cpu_cfg,
                                         );
                                     },
                                 );
@@ -2783,10 +3408,14 @@ impl eframe::App for LoqApp {
                                     ui,
                                     "specs_grid_gpu",
                                     IconKind::Monitor,
-                                    "Plăci Video (GPU) & Ecran",
+                                    tr("Graphics (GPU) & Display", "Plăci Video (GPU) & Ecran"),
                                     |ui| {
                                         if specs.gpus.is_empty() {
-                                            spec_row(ui, "GPU", "Nedetectat");
+                                            spec_row(
+                                                ui,
+                                                "GPU",
+                                                tr("Not detected", "Nedetectat"),
+                                            );
                                         } else {
                                             for (idx, gpu) in specs.gpus.iter().enumerate() {
                                                 let mut detail = gpu.name.clone();
@@ -2823,16 +3452,22 @@ impl eframe::App for LoqApp {
                                         } else {
                                             format!("{} Hz", rates.join("/"))
                                         };
-                                        spec_row(
-                                            ui,
-                                            "Display",
-                                            &format!(
+                                        let disp_str = if is_ro() {
+                                            format!(
                                                 "{}x{} @ {} Hz (suportat: {rates_str})",
                                                 self.snap.display.width,
                                                 self.snap.display.height,
                                                 self.snap.display.current_hz,
-                                            ),
-                                        );
+                                            )
+                                        } else {
+                                            format!(
+                                                "{}x{} @ {} Hz (supported: {rates_str})",
+                                                self.snap.display.width,
+                                                self.snap.display.height,
+                                                self.snap.display.current_hz,
+                                            )
+                                        };
+                                        spec_row(ui, "Display", &disp_str);
                                     },
                                 );
 
@@ -2841,21 +3476,30 @@ impl eframe::App for LoqApp {
                                     ui,
                                     "specs_grid_ram",
                                     IconKind::Memory,
-                                    "Memorie (RAM)",
+                                    tr("Memory (RAM)", "Memorie (RAM)"),
                                     |ui| {
                                         let total = if specs.ram_total_gb > 0.0 {
                                             specs.ram_total_gb
                                         } else {
                                             tel_snapshot.latest.ram_total_gb
                                         };
-                                        spec_row(
-                                            ui,
-                                            "Total instalat",
-                                            &format!(
+                                        let ram_str = if is_ro() {
+                                            format!(
                                                 "{total:.0} GB ({} module) · utilizat {:.1} GB",
                                                 specs.ram_modules.len(),
                                                 tel_snapshot.latest.ram_used_gb
-                                            ),
+                                            )
+                                        } else {
+                                            format!(
+                                                "{total:.0} GB ({} modules) · used {:.1} GB",
+                                                specs.ram_modules.len(),
+                                                tel_snapshot.latest.ram_used_gb
+                                            )
+                                        };
+                                        spec_row(
+                                            ui,
+                                            tr("Total installed", "Total instalat"),
+                                            &ram_str,
                                         );
                                         for (idx, m) in specs.ram_modules.iter().enumerate() {
                                             spec_row(
@@ -2878,10 +3522,14 @@ impl eframe::App for LoqApp {
                                     ui,
                                     "specs_grid_disk",
                                     IconKind::Disk,
-                                    "Stocare (SSD / Partiții)",
+                                    tr("Storage (SSD / Partitions)", "Stocare (SSD / Partiții)"),
                                     |ui| {
                                         if specs.disks.is_empty() && specs.partitions.is_empty() {
-                                            spec_row(ui, "Stocare", "Nedetectată");
+                                            spec_row(
+                                                ui,
+                                                tr("Storage", "Stocare"),
+                                                tr("Not detected", "Nedetectată"),
+                                            );
                                         } else {
                                             for (idx, d) in specs.disks.iter().enumerate() {
                                                 let temp_s = tel_snapshot
@@ -2901,7 +3549,7 @@ impl eframe::App for LoqApp {
                                                 );
                                             }
                                             for p in &specs.partitions {
-                                                spec_row(ui, "Partiție", p);
+                                                spec_row(ui, tr("Partition", "Partiție"), p);
                                             }
                                         }
                                     },
@@ -2912,7 +3560,7 @@ impl eframe::App for LoqApp {
                                     ui,
                                     "specs_grid_bat_net",
                                     IconKind::Battery,
-                                    "Baterie & Rețea",
+                                    tr("Battery & Network", "Baterie & Rețea"),
                                     |ui| {
                                         let bat = &tel_snapshot.latest.battery;
                                         let bat_cap = match (
@@ -2921,18 +3569,31 @@ impl eframe::App for LoqApp {
                                             bat.health_percent,
                                         ) {
                                             (Some(f), Some(d), Some(h)) => {
-                                                format!("{f} / {d} mWh (Sănătate {h:.1}%)")
+                                                if is_ro() {
+                                                    format!("{f} / {d} mWh (Sănătate {h:.1}%)")
+                                                } else {
+                                                    format!("{f} / {d} mWh (Health {h:.1}%)")
+                                                }
                                             }
                                             _ => format!("{}%", bat.percent),
                                         };
-                                        spec_row(ui, "Baterie", &bat_cap);
+                                        spec_row(ui, tr("Battery", "Baterie"), &bat_cap);
                                         if specs.network_adapters.is_empty() {
-                                            spec_row(ui, "Rețea", "Nedetectată");
+                                            spec_row(
+                                                ui,
+                                                tr("Network", "Rețea"),
+                                                tr("Not detected", "Nedetectată"),
+                                            );
                                         } else {
                                             for (idx, nic) in
                                                 specs.network_adapters.iter().enumerate()
                                             {
-                                                spec_row(ui, &format!("Rețea #{}", idx + 1), nic);
+                                                let key = if is_ro() {
+                                                    format!("Rețea #{}", idx + 1)
+                                                } else {
+                                                    format!("Network #{}", idx + 1)
+                                                };
+                                                spec_row(ui, &key, nic);
                                             }
                                         }
                                     },
@@ -2944,15 +3605,21 @@ impl eframe::App for LoqApp {
                             ui.spinner();
                             ui.add_space(8.0);
                             ui.label(strong_text(
-                                "Se citesc specificațiile sistemului...",
+                                tr(
+                                    "Reading system specifications...",
+                                    "Se citesc specificațiile sistemului...",
+                                ),
                                 13.0,
                                 TEXT_PRIMARY,
                             ));
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new("Interogare Windows CIM / NVML în fundal.")
-                                    .size(11.5)
-                                    .color(TEXT_MUTED),
+                                RichText::new(tr(
+                                    "Querying Windows CIM / NVML in background.",
+                                    "Interogare Windows CIM / NVML în fundal.",
+                                ))
+                                .size(11.5)
+                                .color(TEXT_MUTED),
                             );
                         });
                     } else {
@@ -2961,15 +3628,21 @@ impl eframe::App for LoqApp {
                             draw_icon(ui, IconKind::Info, 22.0, TEXT_MUTED);
                             ui.add_space(8.0);
                             ui.label(strong_text(
-                                "Nu s-au putut încărca specificațiile sistemului.",
+                                tr(
+                                    "Could not load system specifications.",
+                                    "Nu s-au putut încărca specificațiile sistemului.",
+                                ),
                                 13.0,
                                 TEXT_PRIMARY,
                             ));
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new("Apasă 'Reîncarcă' pentru a interoga Windows CIM.")
-                                    .size(11.5)
-                                    .color(TEXT_MUTED),
+                                RichText::new(tr(
+                                    "Click 'Reload' to query Windows CIM.",
+                                    "Apasă 'Reîncarcă' pentru a interoga Windows CIM.",
+                                ))
+                                .size(11.5)
+                                .color(TEXT_MUTED),
                             );
                         });
                     }
@@ -2985,7 +3658,10 @@ impl eframe::App for LoqApp {
                         format_system_specs_summary(specs, &self.snap, &tel_snapshot);
                     ctx.copy_text(summary);
                     self.notify(
-                        "Specificațiile sistemului au fost copiate în clipboard (fără serial).",
+                        tr(
+                            "System specs copied to clipboard (without serial).",
+                            "Specificațiile sistemului au fost copiate în clipboard (fără serial).",
+                        ),
                         false,
                     );
                 }
@@ -3075,7 +3751,10 @@ impl eframe::App for LoqApp {
                                 }
                                 if close_resp
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text("Închide notificarea")
+                                    .on_hover_text(tr(
+                                        "Dismiss notification",
+                                        "Închide notificarea",
+                                    ))
                                     .clicked()
                                 {
                                     dismiss = true;
@@ -3118,13 +3797,21 @@ fn format_system_specs_summary(
 ) -> String {
     // Base summary intentionally omits Serial Number via SystemSpecs::format_redacted_summary()
     let mut out = vec![
-        "=== Specificații Sistem ===".to_string(),
+        tr("=== System Specs ===", "=== Specificații Sistem ===").to_string(),
         specs.format_redacted_summary().trim_end().to_string(),
-        format!(
-            "Compatibilitate: {} ({})",
-            snap.machine.support_tier.label(),
-            snap.machine.generation.label()
-        ),
+        if is_ro() {
+            format!(
+                "Compatibilitate: {} ({})",
+                snap.machine.support_tier.label(),
+                snap.machine.generation.label()
+            )
+        } else {
+            format!(
+                "Compatibility: {} ({})",
+                snap.machine.support_tier.label(),
+                snap.machine.generation.label()
+            )
+        },
     ];
     let rates: Vec<String> = snap
         .display
@@ -3132,15 +3819,29 @@ fn format_system_specs_summary(
         .iter()
         .map(|r| format!("{r}"))
         .collect();
-    out.push(format!(
-        "Display: {}x{} @ {} Hz (suportat: {} Hz)",
-        snap.display.width,
-        snap.display.height,
-        snap.display.current_hz,
-        rates.join("/")
-    ));
+    out.push(if is_ro() {
+        format!(
+            "Display: {}x{} @ {} Hz (suportat: {} Hz)",
+            snap.display.width,
+            snap.display.height,
+            snap.display.current_hz,
+            rates.join("/")
+        )
+    } else {
+        format!(
+            "Display: {}x{} @ {} Hz (supported: {} Hz)",
+            snap.display.width,
+            snap.display.height,
+            snap.display.current_hz,
+            rates.join("/")
+        )
+    });
     for p in &specs.partitions {
-        out.push(format!("  Partiție: {p}"));
+        out.push(if is_ro() {
+            format!("  Partiție: {p}")
+        } else {
+            format!("  Partition: {p}")
+        });
     }
     let bat = &telemetry.latest.battery;
     let bat_cap = match (
@@ -3148,12 +3849,26 @@ fn format_system_specs_summary(
         bat.design_capacity_mwh,
         bat.health_percent,
     ) {
-        (Some(f), Some(d), Some(h)) => format!("{f} / {d} mWh (Sănătate {h:.1}%)"),
+        (Some(f), Some(d), Some(h)) => {
+            if is_ro() {
+                format!("{f} / {d} mWh (Sănătate {h:.1}%)")
+            } else {
+                format!("{f} / {d} mWh (Health {h:.1}%)")
+            }
+        }
         _ => format!("{}%", bat.percent),
     };
-    out.push(format!("Baterie: {bat_cap}"));
+    out.push(if is_ro() {
+        format!("Baterie: {bat_cap}")
+    } else {
+        format!("Battery: {bat_cap}")
+    });
     for (idx, nic) in specs.network_adapters.iter().enumerate() {
-        out.push(format!("Rețea #{}: {nic}", idx + 1));
+        out.push(if is_ro() {
+            format!("Rețea #{}: {nic}", idx + 1)
+        } else {
+            format!("Network #{}: {nic}", idx + 1)
+        });
     }
     out.join("\n")
 }
@@ -3295,17 +4010,23 @@ fn spawn_ensure_dgpu_ejected(
 
             if eject_gen.load(Ordering::Acquire) == my_gen && report_outcome {
                 if ejected {
-                    let _ = toast_tx.send((
-                        format!("dGPU deconectat complet ({active_mode_lbl} · 0 W)."),
-                        false,
-                    ));
+                    let msg = if is_ro() {
+                        format!("dGPU deconectat complet ({active_mode_lbl} · 0 W).")
+                    } else {
+                        format!("dGPU completely disconnected ({active_mode_lbl} · 0 W).")
+                    };
+                    let _ = toast_tx.send((msg, false));
                 } else {
-                    let _ = toast_tx.send((
+                    let msg = if is_ro() {
                         format!(
                             "{active_mode_lbl} setat în BIOS, dar o aplicație (ex. NVIDIA Overlay) sau un monitor extern împiedică deconectarea dGPU."
-                        ),
-                        true,
-                    ));
+                        )
+                    } else {
+                        format!(
+                            "{active_mode_lbl} set in BIOS, but an app (e.g. NVIDIA Overlay) or an external monitor is preventing dGPU disconnection."
+                        )
+                    };
+                    let _ = toast_tx.send((msg, true));
                 }
                 ctx.request_repaint();
             }

@@ -5,6 +5,7 @@ use crate::config::{AppConfig, PowerAutomationRule};
 use crate::hardware::gamezone::PowerMode;
 use crate::hardware::lighting::WhiteKeyboardBacklight;
 use crate::hardware::FullHardwareSnapshot;
+use crate::i18n::{is_ro, tr, Language};
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
     card_frame, icon_button, page_header, section_heading, segmented_button, status_badge,
@@ -15,6 +16,7 @@ use crate::ui::theme::{
 #[derive(Debug, Clone)]
 pub enum AutomationUiAction {
     SaveConfig,
+    SetLanguage(Language),
     SetAutostartMode(AutostartMode),
     TestRule { on_ac: bool },
     RefreshDiagnostic,
@@ -31,30 +33,88 @@ pub fn render_automation_tab(
 ) {
     page_header(
         ui,
-        "Automatizări & Diagnostic",
-        "Reguli automate la trecerea pe Baterie / Încărcător, System Tray și diagnostic BIOS",
+        tr("Automation & Diagnostics", "Automatizări & Diagnostic"),
+        tr(
+            "Automatic rules on Battery / Charger switch, System Tray, and BIOS diagnostics",
+            "Reguli automate la trecerea pe Baterie / Încărcător, System Tray și diagnostic BIOS",
+        ),
     );
 
     let mut changed = false;
 
     // 1. App Behavior & Startup Mode
     card_frame().show(ui, |ui| {
-        section_heading(ui, "Pornire & Comportament Aplicație");
+        section_heading(
+            ui,
+            tr("Startup & App Behavior", "Pornire & Comportament Aplicație"),
+        );
         ui.add_space(6.0);
 
-        // Unified Startup Mode (Dezactivat | Fereastră Normală | Minimizat în Tray) stacked cleanly
+        // Language selector
+        let lang_right_w = 180.0_f32;
+        let lang_label_w = (ui.available_width() - lang_right_w - 16.0).max(160.0);
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(lang_label_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(lang_label_w);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(
+                        RichText::new(tr("Language", "Limbă"))
+                            .size(12.5)
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new(tr(
+                            "Interface language (applied immediately)",
+                            "Limba interfeței (se aplică imediat)",
+                        ))
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                    );
+                },
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                well_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        for lang in Language::ALL {
+                            let selected = config.ui.language == lang;
+                            if segmented_button(ui, lang.label(), selected, ACCENT_QUIET).clicked()
+                                && !selected
+                            {
+                                config.ui.language = lang;
+                                changed = true;
+                                actions.push(AutomationUiAction::SetLanguage(lang));
+                            }
+                        }
+                    });
+                });
+            });
+        });
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // Unified Startup Mode (Disabled | Normal Window | Minimized to Tray) stacked cleanly
         // beneath its description so it never collides at 860px.
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.label(
-                RichText::new("Pornire automată cu Windows")
-                    .size(12.5)
-                    .color(TEXT_PRIMARY),
+                RichText::new(tr(
+                    "Start automatically with Windows",
+                    "Pornire automată cu Windows",
+                ))
+                .size(12.5)
+                .color(TEXT_PRIMARY),
             );
             ui.label(
-                RichText::new(
+                RichText::new(tr(
+                    "Elevated Task Scheduler (no UAC prompt) — choose Disabled, Normal Window, or Minimized to Tray",
                     "Task Scheduler elevat (fără UAC pop-up) — poți alege Dezactivat, Fereastră Normală sau Minimizat în Tray",
-                )
+                ))
                 .size(11.0)
                 .color(TEXT_MUTED),
             );
@@ -100,14 +160,18 @@ pub fn render_automation_tab(
                     ui.set_max_width(label_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(
-                        RichText::new("Power Mode la pornirea aplicației")
-                            .size(12.5)
-                            .color(TEXT_PRIMARY),
+                        RichText::new(tr(
+                            "Power Mode on app startup",
+                            "Power Mode la pornirea aplicației",
+                        ))
+                        .size(12.5)
+                        .color(TEXT_PRIMARY),
                     );
                     ui.label(
-                        RichText::new(
+                        RichText::new(tr(
+                            "Automatically apply a power profile on startup, or leave Disabled to keep the current BIOS mode",
                             "Aplică automat un profil de putere la pornire, sau lasă Dezactivat pentru a păstra modul BIOS curent",
-                        )
+                        ))
                         .size(11.0)
                         .color(TEXT_MUTED),
                     );
@@ -115,14 +179,15 @@ pub fn render_automation_tab(
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(hw.gamezone_caps.smart_fan_supported, |ui| {
+                    let disabled_bios_lbl = tr("Disabled (keep BIOS)", "Dezactivat (păstrează BIOS)");
                     let startup_pm_lbl = if !hw.gamezone_caps.smart_fan_supported {
-                        "Indisponibil"
+                        tr("Unavailable", "Indisponibil")
                     } else {
                         config
                             .ui
                             .startup_power_mode
                             .map(PowerMode::label)
-                            .unwrap_or("Dezactivat (păstrează BIOS)")
+                            .unwrap_or(disabled_bios_lbl)
                     };
                     egui::ComboBox::from_id_salt("startup_power_mode_combo")
                         .width(combo_w)
@@ -132,7 +197,7 @@ pub fn render_automation_tab(
                                 .selectable_value(
                                     &mut config.ui.startup_power_mode,
                                     None,
-                                    "Dezactivat (păstrează BIOS)",
+                                    disabled_bios_lbl,
                                 )
                                 .changed()
                             {
@@ -168,9 +233,10 @@ pub fn render_automation_tab(
             ui.horizontal_wrapped(|ui| {
                 draw_icon(ui, IconKind::Warning, 13.0, ACCENT_WARN);
                 ui.label(
-                    RichText::new(
+                    RichText::new(tr(
+                        "Note: the fixed startup power mode takes priority over the AC / Battery rule when the app opens.",
                         "Notă: modul de putere fix la pornire are prioritate față de regula AC / Baterie la deschiderea aplicației.",
-                    )
+                    ))
                     .size(11.0)
                     .color(ACCENT_WARN),
                 );
@@ -183,8 +249,14 @@ pub fn render_automation_tab(
 
         if setting_toggle_row(
             ui,
-            "Minimizează în System Tray la închiderea ferestrei (X)",
-            "Păstrează telemetria, Fn+Q și regulile AC/DC active în fundal",
+            tr(
+                "Minimize to System Tray on close (X)",
+                "Minimizează în System Tray la închiderea ferestrei (X)",
+            ),
+            tr(
+                "Keeps telemetry, Fn+Q, and AC/DC rules active in the background",
+                "Păstrează telemetria, Fn+Q și regulile AC/DC active în fundal",
+            ),
             config.ui.close_to_tray,
             true,
             None,
@@ -199,8 +271,14 @@ pub fn render_automation_tab(
 
         if setting_toggle_row(
             ui,
-            "Activează automatizările AC / Baterie",
-            "Aplică profilurile de mai jos la conectarea sau deconectarea încărcătorului",
+            tr(
+                "Enable AC / Battery automation",
+                "Activează automatizările AC / Baterie",
+            ),
+            tr(
+                "Applies the profiles below when connecting or disconnecting the charger",
+                "Aplică profilurile de mai jos la conectarea sau deconectarea încărcătorului",
+            ),
             config.automation.enabled,
             true,
             None,
@@ -215,11 +293,20 @@ pub fn render_automation_tab(
 
         if setting_toggle_row(
             ui,
-            "Aplică regula AC / Baterie la pornirea aplicației",
-            "Sincronizează automat profilul (ex. Quiet pe baterie / Balanced pe AC) imediat la boot, fără să aștepte schimbarea încărcătorului",
+            tr(
+                "Apply AC / Battery rule on startup",
+                "Aplică regula AC / Baterie la pornirea aplicației",
+            ),
+            tr(
+                "Automatically syncs the matching profile (e.g. Quiet on battery / Balanced on AC) right at startup without waiting for a charger change",
+                "Sincronizează automat profilul (ex. Quiet pe baterie / Balanced pe AC) imediat la boot, fără să aștepte schimbarea încărcătorului",
+            ),
             config.automation.run_on_startup,
             config.automation.enabled,
-            Some("Activează mai întâi automatizările AC / Baterie de mai sus."),
+            Some(tr(
+                "Enable AC / Battery automation above first.",
+                "Activează mai întâi automatizările AC / Baterie de mai sus.",
+            )),
         ) {
             config.automation.run_on_startup = !config.automation.run_on_startup;
             changed = true;
@@ -230,13 +317,15 @@ pub fn render_automation_tab(
 
     // 2. AC vs Battery Rule Editors (2 columns, or stacked when very narrow)
     let global_enabled = config.automation.enabled;
+    let dc_title = tr("On Battery (DC)", "Pe Baterie (DC)");
+    let ac_title = tr("On Charger (AC)", "Pe Încărcător (AC)");
     if ui.available_width() < 540.0 {
         if render_rule_card(
             ui,
             "dc",
             IconKind::Battery,
             ACCENT_WARN,
-            "Pe Baterie (DC)",
+            dc_title,
             global_enabled,
             &mut config.automation.on_battery,
             hw,
@@ -251,7 +340,7 @@ pub fn render_automation_tab(
             "ac",
             IconKind::Bolt,
             ACCENT_OK,
-            "Pe Încărcător (AC)",
+            ac_title,
             global_enabled,
             &mut config.automation.on_ac,
             hw,
@@ -267,7 +356,7 @@ pub fn render_automation_tab(
                 "dc",
                 IconKind::Battery,
                 ACCENT_WARN,
-                "Pe Baterie (DC)",
+                dc_title,
                 global_enabled,
                 &mut config.automation.on_battery,
                 hw,
@@ -281,7 +370,7 @@ pub fn render_automation_tab(
                 "ac",
                 IconKind::Bolt,
                 ACCENT_OK,
-                "Pe Încărcător (AC)",
+                ac_title,
                 global_enabled,
                 &mut config.automation.on_ac,
                 hw,
@@ -302,27 +391,48 @@ pub fn render_automation_tab(
     // 3. Hardware Diagnostic Panel
     card_frame().show(ui, |ui| {
         let diag_wide = ui.available_width() >= 660.0;
+        let limits_badge = if is_ro() {
+            format!("{} limite BIOS", hw.power_limits.len())
+        } else {
+            format!("{} BIOS limits", hw.power_limits.len())
+        };
         ui.horizontal(|ui| {
             draw_icon(ui, IconKind::Hardware, 15.0, ACCENT_QUIET);
-            ui.label(strong_text("Diagnostic Hardware & BIOS", 13.5, TEXT_PRIMARY));
+            ui.label(strong_text(
+                tr("Hardware & BIOS Diagnostics", "Diagnostic Hardware & BIOS"),
+                13.5,
+                TEXT_PRIMARY,
+            ));
             if diag_wide {
                 if hw.is_elevated {
                     status_badge(ui, "Administrator", ACCENT_OK);
                 } else {
-                    status_badge(ui, "Fără Admin", ACCENT_WARN);
+                    status_badge(ui, tr("Not Admin", "Fără Admin"), ACCENT_WARN);
                 }
-                status_badge(
-                    ui,
-                    &format!("{} limite BIOS", hw.power_limits.len()),
-                    ACCENT_QUIET,
-                );
+                status_badge(ui, &limits_badge, ACCENT_QUIET);
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icon_button(ui, IconKind::Refresh, "Reîncarcă", None, true).clicked() {
+                if icon_button(
+                    ui,
+                    IconKind::Refresh,
+                    tr("Reload", "Reîncarcă"),
+                    None,
+                    true,
+                )
+                .clicked()
+                {
                     actions.push(AutomationUiAction::RefreshDiagnostic);
                 }
-                if icon_button(ui, IconKind::Copy, "Copiază Raport", None, true).clicked() {
+                if icon_button(
+                    ui,
+                    IconKind::Copy,
+                    tr("Copy Report", "Copiază Raport"),
+                    None,
+                    true,
+                )
+                .clicked()
+                {
                     ui.ctx().copy_text(diagnostic_text.to_string());
                     actions.push(AutomationUiAction::NotifyCopied);
                 }
@@ -335,13 +445,9 @@ pub fn render_automation_tab(
                 if hw.is_elevated {
                     status_badge(ui, "Administrator", ACCENT_OK);
                 } else {
-                    status_badge(ui, "Fără Admin", ACCENT_WARN);
+                    status_badge(ui, tr("Not Admin", "Fără Admin"), ACCENT_WARN);
                 }
-                status_badge(
-                    ui,
-                    &format!("{} limite BIOS", hw.power_limits.len()),
-                    ACCENT_QUIET,
-                );
+                status_badge(ui, &limits_badge, ACCENT_QUIET);
             });
         }
 
@@ -482,9 +588,9 @@ fn render_rule_card(
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !global_enabled {
-                    status_badge(ui, "Oprit global", ACCENT_WARN);
+                    status_badge(ui, tr("Disabled globally", "Oprit global"), ACCENT_WARN);
                 } else if !rule.enabled {
-                    status_badge(ui, "Oprit", TEXT_MUTED);
+                    status_badge(ui, tr("Disabled", "Oprit"), TEXT_MUTED);
                 }
             });
         });
@@ -506,18 +612,25 @@ fn render_rule_card(
                     let resp = icon_button(
                         ui,
                         IconKind::Bolt,
-                        "Testează acum",
+                        tr("Test now", "Testează acum"),
                         if can_test { Some(ACCENT_QUIET) } else { None },
                         can_test,
                     );
                     let resp = if !global_enabled {
-                        resp.on_disabled_hover_text(
+                        resp.on_disabled_hover_text(tr(
+                            "Enable AC / Battery automation to test this rule.",
                             "Activează automatizările AC / Baterie pentru a testa regula.",
-                        )
+                        ))
                     } else if !rule.enabled {
-                        resp.on_hover_text("Activează această regulă pentru a o testa.")
+                        resp.on_hover_text(tr(
+                            "Enable this rule to test it.",
+                            "Activează această regulă pentru a o testa.",
+                        ))
                     } else {
-                        resp.on_hover_text("Aplică imediat setările din această regulă.")
+                        resp.on_hover_text(tr(
+                            "Immediately apply the settings in this rule.",
+                            "Aplică imediat setările din această regulă.",
+                        ))
                     };
                     if can_test && resp.clicked() {
                         actions.push(AutomationUiAction::TestRule { on_ac });
@@ -544,9 +657,15 @@ fn edit_power_rule(
     let fs_ok = hw.capabilities.has_other_method || hw.gamezone_caps.fan_cooling_supported;
     let card_w = ui.available_width();
     let combo_w = (card_w - 126.0).clamp(110.0, 185.0);
+    let unchanged_lbl = tr("Unchanged", "Neschimbat");
+    let unavail_lbl = tr("Unavailable", "Indisponibil");
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Regulă activă").size(12.5).color(TEXT_PRIMARY));
+        ui.label(
+            RichText::new(tr("Rule enabled", "Regulă activă"))
+                .size(12.5)
+                .color(TEXT_PRIMARY),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if toggle_switch(ui, rule.enabled, global_enabled).clicked() && global_enabled {
                 rule.enabled = !rule.enabled;
@@ -567,18 +686,16 @@ fn edit_power_rule(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(smart_fan_ok, |ui| {
                     let current_label = if !smart_fan_ok {
-                        "Indisponibil"
+                        unavail_lbl
                     } else {
-                        rule.power_mode
-                            .map(PowerMode::label)
-                            .unwrap_or("Neschimbat")
+                        rule.power_mode.map(PowerMode::label).unwrap_or(unchanged_lbl)
                     };
                     egui::ComboBox::from_id_salt((id_salt, "pm"))
                         .width(combo_w)
                         .selected_text(current_label)
                         .show_ui(ui, |ui| {
                             if ui
-                                .selectable_value(&mut rule.power_mode, None, "Neschimbat")
+                                .selectable_value(&mut rule.power_mode, None, unchanged_lbl)
                                 .changed()
                             {
                                 changed = true;
@@ -609,24 +726,25 @@ fn edit_power_rule(
                     let resp = ui
                         .add_enabled(
                             false,
-                            egui::Button::new(RichText::new("Indisponibil").size(11.5))
+                            egui::Button::new(RichText::new(unavail_lbl).size(11.5))
                                 .min_size(Vec2::new(combo_w, 22.0)),
                         )
-                        .on_disabled_hover_text(
+                        .on_disabled_hover_text(tr(
+                            "Display refresh rates could not be detected.",
                             "Ratele de refresh ale ecranului nu au putut fi detectate.",
-                        );
+                        ));
                     let _ = resp;
                 } else {
                     let hz_label = rule
                         .refresh_rate_hz
                         .map(|hz| format!("{hz} Hz"))
-                        .unwrap_or_else(|| "Neschimbat".into());
+                        .unwrap_or_else(|| unchanged_lbl.into());
                     egui::ComboBox::from_id_salt((id_salt, "hz"))
                         .width(combo_w)
                         .selected_text(hz_label)
                         .show_ui(ui, |ui| {
                             if ui
-                                .selectable_value(&mut rule.refresh_rate_hz, None, "Neschimbat")
+                                .selectable_value(&mut rule.refresh_rate_hz, None, unchanged_lbl)
                                 .changed()
                             {
                                 changed = true;
@@ -648,21 +766,28 @@ fn edit_power_rule(
             });
         });
 
-        // Overdrive Ecran (LCD pixel response time)
+        // Screen Overdrive (LCD pixel response time)
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Overdrive Ecran").size(12.0).color(TEXT_MUTED))
-                .on_hover_text(
-                    "Reduce timpul de răspuns al ecranului LCD (mai puțin ghosting în jocuri).",
-                );
+            ui.label(
+                RichText::new(tr("Screen Overdrive", "Overdrive Ecran"))
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+            )
+            .on_hover_text(tr(
+                "Reduces LCD pixel response time (less ghosting in games).",
+                "Reduce timpul de răspuns al ecranului LCD (mai puțin ghosting în jocuri).",
+            ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(od_ok, |ui| {
+                    let on_lbl = tr("On", "Pornit");
+                    let off_lbl = tr("Off", "Oprit");
                     let od_label = if !od_ok {
-                        "Indisponibil"
+                        unavail_lbl
                     } else {
                         match rule.overdrive {
-                            None => "Neschimbat",
-                            Some(true) => "Pornit",
-                            Some(false) => "Oprit",
+                            None => unchanged_lbl,
+                            Some(true) => on_lbl,
+                            Some(false) => off_lbl,
                         }
                     };
                     egui::ComboBox::from_id_salt((id_salt, "od"))
@@ -670,9 +795,9 @@ fn edit_power_rule(
                         .selected_text(od_label)
                         .show_ui(ui, |ui| {
                             for (val, lbl) in [
-                                (None, "Neschimbat"),
-                                (Some(true), "Pornit"),
-                                (Some(false), "Oprit"),
+                                (None, unchanged_lbl),
+                                (Some(true), on_lbl),
+                                (Some(false), off_lbl),
                             ] {
                                 if ui.selectable_value(&mut rule.overdrive, val, lbl).changed() {
                                     changed = true;
@@ -686,17 +811,17 @@ fn edit_power_rule(
         // Keyboard Backlight
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Iluminare Tastatură")
+                RichText::new(tr("Keyboard Backlight", "Iluminare Tastatură"))
                     .size(12.0)
                     .color(TEXT_MUTED),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(kb_ok, |ui| {
                     let kb_label = if !kb_ok {
-                        "Indisponibil"
+                        unavail_lbl
                     } else {
                         match rule.keyboard_brightness {
-                            None => "Neschimbat",
+                            None => unchanged_lbl,
                             Some(level) => WhiteKeyboardBacklight::from_level_index(level).label(),
                         }
                     };
@@ -705,7 +830,7 @@ fn edit_power_rule(
                         .selected_text(kb_label)
                         .show_ui(ui, |ui| {
                             for (val, lbl) in [
-                                (None, "Neschimbat"),
+                                (None, unchanged_lbl),
                                 (Some(0), WhiteKeyboardBacklight::Off.label()),
                                 (Some(1), WhiteKeyboardBacklight::Low.label()),
                                 (Some(2), WhiteKeyboardBacklight::High.label()),
@@ -732,9 +857,12 @@ fn edit_power_rule(
                 |ui| {
                     ui.set_max_width(toggle_label_w);
                     ui.label(
-                        RichText::new("Oprește Full Speed automat")
-                            .size(12.0)
-                            .color(if fs_ok { TEXT_MUTED } else { TEXT_DISABLED }),
+                        RichText::new(tr(
+                            "Auto-disable Full Speed",
+                            "Oprește Full Speed automat",
+                        ))
+                        .size(12.0)
+                        .color(if fs_ok { TEXT_MUTED } else { TEXT_DISABLED }),
                     );
                 },
             );

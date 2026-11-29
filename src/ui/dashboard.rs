@@ -12,6 +12,7 @@ use crate::hardware::gamezone::{GpuWorkingMode, PowerMode};
 use crate::hardware::lighting::WhiteKeyboardBacklight;
 use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::FullHardwareSnapshot;
+use crate::i18n::{is_ro, tr};
 use crate::ui::icons::{draw_icon, paint_icon, IconKind};
 use crate::ui::theme::{
     card_frame, icon_button, labeled_toggle, mode_color, mono_strong, multi_meter_bar,
@@ -61,12 +62,15 @@ pub fn render_dashboard(
     page_header_with_action(
         ui,
         "Dashboard",
-        "Control rapid moduri de putere, telemetrie live și comutatoare hardware",
+        tr(
+            "Quick power mode control, live telemetry, and hardware toggles",
+            "Control rapid moduri de putere, telemetrie live și comutatoare hardware",
+        ),
         |ui| {
             let label = if *customize_cards {
-                "Finalizează"
+                tr("Done", "Finalizează")
             } else {
-                "Personalizează"
+                tr("Customize", "Personalizează")
             };
             let accent = if *customize_cards {
                 Some(ACCENT_QUIET)
@@ -90,10 +94,26 @@ pub fn render_dashboard(
     let custom_mode_ok = hw.capabilities.custom_mode_backend
         != crate::hardware::compatibility::CustomModeBackend::Unsupported;
     let modes = [
-        (PowerMode::Quiet, "Silențios & autonomie", false),
-        (PowerMode::Balanced, "Echilibrat zilnic", false),
-        (PowerMode::Performance, "Putere maximă jocuri", true),
-        (PowerMode::Custom, "Curbe & limite proprii", true),
+        (
+            PowerMode::Quiet,
+            tr("Silent & battery life", "Silențios & autonomie"),
+            false,
+        ),
+        (
+            PowerMode::Balanced,
+            tr("Daily balanced", "Echilibrat zilnic"),
+            false,
+        ),
+        (
+            PowerMode::Performance,
+            tr("Max gaming power", "Putere maximă jocuri"),
+            true,
+        ),
+        (
+            PowerMode::Custom,
+            tr("Custom curves & limits", "Curbe & limite proprii"),
+            true,
+        ),
     ];
     let mut render_mode_tile = |col: &mut Ui, mode: PowerMode, desc: &str, needs_ac: bool| {
         let active = hw.gamezone_state.power_mode == Some(mode);
@@ -150,7 +170,11 @@ pub fn render_dashboard(
                 // Non-wrapped top row: title + Reset button (never clips on narrow viewports)
                 ui.horizontal(|ui| {
                     draw_icon(ui, IconKind::Sliders, 14.0, ACCENT_QUIET);
-                    ui.label(strong_text("Carduri Dashboard", 12.5, TEXT_PRIMARY));
+                    ui.label(strong_text(
+                        tr("Dashboard Cards", "Carduri Dashboard"),
+                        12.5,
+                        TEXT_PRIMARY,
+                    ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icon_button(ui, IconKind::Reset, "Reset", None, true).clicked() {
                             *dashboard_cards = default_dashboard_cards();
@@ -187,29 +211,53 @@ pub fn render_dashboard(
                     let all_graphs = dashboard_cards.iter().all(|c| c.show_graph);
 
                     ui.label(strong_text("Global:", 11.5, TEXT_MUTED));
-                    if mini_pill_button(ui, "Toate Barele ON", all_bars, ACCENT_QUIET).clicked() {
+                    if mini_pill_button(
+                        ui,
+                        tr("All Bars ON", "Toate Barele ON"),
+                        all_bars,
+                        ACCENT_QUIET,
+                    )
+                    .clicked()
+                    {
                         for slot in dashboard_cards.iter_mut() {
                             slot.show_bar = true;
                         }
                         layout_changed = true;
                     }
-                    if mini_pill_button(ui, "Toate Barele OFF", !any_bar, ACCENT_QUIET).clicked() {
+                    if mini_pill_button(
+                        ui,
+                        tr("All Bars OFF", "Toate Barele OFF"),
+                        !any_bar,
+                        ACCENT_QUIET,
+                    )
+                    .clicked()
+                    {
                         for slot in dashboard_cards.iter_mut() {
                             slot.show_bar = false;
                         }
                         layout_changed = true;
                     }
                     ui.add_space(4.0);
-                    if mini_pill_button(ui, "Toate Graficele ON", all_graphs, ACCENT_QUIET)
-                        .clicked()
+                    if mini_pill_button(
+                        ui,
+                        tr("All Graphs ON", "Toate Graficele ON"),
+                        all_graphs,
+                        ACCENT_QUIET,
+                    )
+                    .clicked()
                     {
                         for slot in dashboard_cards.iter_mut() {
                             slot.show_graph = true;
                         }
                         layout_changed = true;
                     }
-                    if mini_pill_button(ui, "Toate Graficele OFF", !any_graph, ACCENT_QUIET)
-                        .clicked()
+                    if mini_pill_button(
+                        ui,
+                        tr("All Graphs OFF", "Toate Graficele OFF"),
+                        !any_graph,
+                        ACCENT_QUIET,
+                    )
+                    .clicked()
                     {
                         for slot in dashboard_cards.iter_mut() {
                             slot.show_graph = false;
@@ -219,9 +267,10 @@ pub fn render_dashboard(
                 });
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(
+                    RichText::new(tr(
+                        "On each card you can choose 1 or 2 progress bars, 1 or 2 graph lines, or hide them. Drag cards or use the arrows to reorder.",
                         "Pe fiecare card poți alege 1 sau 2 bare de progres, 1 sau 2 linii pe grafic, sau să le ascunzi. Trage cardurile ori folosește săgețile pentru a reordona.",
-                    )
+                    ))
                     .size(11.0)
                     .color(TEXT_MUTED),
                 );
@@ -249,9 +298,10 @@ pub fn render_dashboard(
             ui.horizontal(|ui| {
                 draw_icon(ui, IconKind::Info, 15.0, TEXT_MUTED);
                 ui.label(
-                    RichText::new(
+                    RichText::new(tr(
+                        "All telemetry cards are hidden. Click 'Customize' to enable the cards you want.",
                         "Toate cardurile de telemetrie sunt ascunse. Apasă 'Personalizează' pentru a activa cardurile dorite.",
-                    )
+                    ))
                     .color(TEXT_MUTED),
                 );
             });
@@ -447,7 +497,7 @@ pub fn render_dashboard(
                         egui::StrokeKind::Inside,
                     );
                     let badge_galley = ui.painter().layout_no_wrap(
-                        "Plasează aici".to_owned(),
+                        tr("Drop here", "Plasează aici").to_owned(),
                         egui::FontId::proportional(11.5),
                         Color32::from_rgb(10, 14, 20),
                     );
@@ -572,7 +622,7 @@ pub fn render_dashboard(
                         let (kb_rect, kb_resp) =
                             ui.allocate_exact_size(Vec2::splat(13.5), Sense::hover());
                         paint_icon(ui.painter(), kb_rect, IconKind::Keyboard, TEXT_MUTED);
-                        kb_resp.on_hover_text("Iluminare Tastatură");
+                        kb_resp.on_hover_text(tr("Keyboard Backlight", "Iluminare Tastatură"));
                         ui.add_space(3.0);
                         for state in [
                             WhiteKeyboardBacklight::Off,
@@ -594,14 +644,22 @@ pub fn render_dashboard(
 
         if header_avail >= 560.0 {
             ui.horizontal(|ui| {
-                ui.label(strong_text("Comutatoare Rapide", 13.0, TEXT_PRIMARY));
+                ui.label(strong_text(
+                    tr("Quick Controls", "Comutatoare Rapide"),
+                    13.0,
+                    TEXT_PRIMARY,
+                ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     render_refresh_btn(ui, actions);
                     render_backlight_well(ui, actions);
                 });
             });
         } else {
-            ui.label(strong_text("Comutatoare Rapide", 13.0, TEXT_PRIMARY));
+            ui.label(strong_text(
+                tr("Quick Controls", "Comutatoare Rapide"),
+                13.0,
+                TEXT_PRIMARY,
+            ));
             ui.add_space(5.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
@@ -618,22 +676,22 @@ pub fn render_dashboard(
         let energy_avail = hw.energy_state.available;
         let energy_off_sub = if !energy_avail {
             if hw.is_elevated {
-                "Indisponibil"
+                tr("Unavailable", "Indisponibil")
             } else {
-                "Necesită Admin"
+                tr("Requires Admin", "Necesită Admin")
             }
         } else {
-            "Oprit"
+            tr("Off", "Oprit")
         };
         let fs = hw.gamezone_state.fan_full_speed;
         let fs_sub = if !fs_supported {
-            "Indisponibil"
+            tr("Unavailable", "Indisponibil")
         } else if fs {
-            "Activ (EC Max)"
+            tr("Active (EC Max)", "Activ (EC Max)")
         } else if !on_ac {
-            "Necesită AC"
+            tr("Requires AC", "Necesită AC")
         } else {
-            "Oprit"
+            tr("Off", "Oprit")
         };
         let cons = hw.energy_state.battery_mode == Some(BatteryChargeMode::Conservation);
         let rapid = hw.energy_state.battery_mode == Some(BatteryChargeMode::RapidCharge);
@@ -661,7 +719,11 @@ pub fn render_dashboard(
             QuickToggle {
                 icon: IconKind::Battery,
                 label: "Conservation",
-                sub: if cons { "Limită 75–80%" } else { energy_off_sub },
+                sub: if cons {
+                    tr("75–80% Limit", "Limită 75–80%")
+                } else {
+                    energy_off_sub
+                },
                 on: cons,
                 enabled: energy_avail,
                 action: DashboardAction::SetBatteryMode(if cons {
@@ -673,7 +735,11 @@ pub fn render_dashboard(
             QuickToggle {
                 icon: IconKind::Bolt,
                 label: "Rapid Charge",
-                sub: if rapid { "Rapidă" } else { energy_off_sub },
+                sub: if rapid {
+                    tr("Fast", "Rapidă")
+                } else {
+                    energy_off_sub
+                },
                 on: rapid,
                 enabled: energy_avail,
                 action: DashboardAction::SetBatteryMode(if rapid {
@@ -686,11 +752,11 @@ pub fn render_dashboard(
                 icon: IconKind::Lock,
                 label: "Win Key",
                 sub: if !win_key_supported {
-                    "Indisponibil"
+                    tr("Unavailable", "Indisponibil")
                 } else if win_locked {
-                    "Blocat"
+                    tr("Locked", "Blocat")
                 } else {
-                    "Activ"
+                    tr("Active", "Activ")
                 },
                 on: win_locked,
                 enabled: win_key_supported,
@@ -700,8 +766,12 @@ pub fn render_dashboard(
         if show_night {
             toggle_items.push(QuickToggle {
                 icon: IconKind::Moon,
-                label: "Încărcare de Noapte",
-                sub: if night { "Pornit" } else { energy_off_sub },
+                label: tr("Night Charge", "Încărcare de Noapte"),
+                sub: if night {
+                    tr("On", "Pornit")
+                } else {
+                    energy_off_sub
+                },
                 on: night,
                 enabled: energy_avail,
                 action: DashboardAction::SetNightCharge(!night),
@@ -745,8 +815,8 @@ fn short_card_label(id: DashboardCardId) -> &'static str {
         DashboardCardId::Cpu => "CPU",
         DashboardCardId::IGpu => "iGPU",
         DashboardCardId::Gpu => "dGPU",
-        DashboardCardId::Fans => "Ventilatoare",
-        DashboardCardId::Battery => "Baterie",
+        DashboardCardId::Fans => tr("Fans", "Ventilatoare"),
+        DashboardCardId::Battery => tr("Battery", "Baterie"),
         DashboardCardId::Ram => "RAM",
         DashboardCardId::Disk => "Disk",
     }
@@ -1011,7 +1081,7 @@ fn render_card_slot(
                             ui,
                             IconKind::ChevronRight,
                             can_move_next,
-                            "Mută cardul înainte",
+                            tr("Move card forward", "Mută cardul înainte"),
                         )
                         .clicked()
                         {
@@ -1021,7 +1091,7 @@ fn render_card_slot(
                             ui,
                             IconKind::ChevronLeft,
                             can_move_prev,
-                            "Mută cardul înapoi",
+                            tr("Move card back", "Mută cardul înapoi"),
                         )
                         .clicked()
                         {
@@ -1090,7 +1160,7 @@ fn render_card_slot(
                         );
                         paint_icon(painter, icon_rect, IconKind::Grip, grip_col);
                         let label_galley = painter.layout_no_wrap(
-                            "Mută cardul".to_owned(),
+                            tr("Drag card", "Mută cardul").to_owned(),
                             egui::FontId::proportional(11.0),
                             grip_col,
                         );
@@ -1115,11 +1185,18 @@ fn render_card_slot(
                         Vec2::new(42.0, 20.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
-                            ui.label(RichText::new("Bară:").size(10.5).color(TEXT_MUTED));
+                            ui.label(
+                                RichText::new(tr("Bar:", "Bară:"))
+                                    .size(10.5)
+                                    .color(TEXT_MUTED),
+                            );
                         },
                     );
-                    if mini_pill_button(ui, "Oprit", !edited.show_bar, ACCENT_QUIET)
-                        .on_hover_text("Ascunde bara de progres pe acest card")
+                    if mini_pill_button(ui, tr("Off", "Oprit"), !edited.show_bar, ACCENT_QUIET)
+                        .on_hover_text(tr(
+                            "Hide the progress bar on this card",
+                            "Ascunde bara de progres pe acest card",
+                        ))
                         .clicked()
                         && edited.show_bar
                     {
@@ -1129,7 +1206,7 @@ fn render_card_slot(
                     for (mode, lbl) in [
                         (CardGraphMode::PrimaryOnly, pri_lbl),
                         (CardGraphMode::SecondaryOnly, sec_lbl),
-                        (CardGraphMode::Both, "Ambele"),
+                        (CardGraphMode::Both, tr("Both", "Ambele")),
                     ] {
                         let selected = edited.show_bar && edited.bar_mode == mode;
                         if mini_pill_button(ui, lbl, selected, ACCENT_QUIET).clicked() && !selected
@@ -1148,11 +1225,18 @@ fn render_card_slot(
                         Vec2::new(42.0, 20.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
-                            ui.label(RichText::new("Grafic:").size(10.5).color(TEXT_MUTED));
+                            ui.label(
+                                RichText::new(tr("Graph:", "Grafic:"))
+                                    .size(10.5)
+                                    .color(TEXT_MUTED),
+                            );
                         },
                     );
-                    if mini_pill_button(ui, "Oprit", !edited.show_graph, ACCENT_QUIET)
-                        .on_hover_text("Ascunde graficul live pe acest card")
+                    if mini_pill_button(ui, tr("Off", "Oprit"), !edited.show_graph, ACCENT_QUIET)
+                        .on_hover_text(tr(
+                            "Hide the live graph on this card",
+                            "Ascunde graficul live pe acest card",
+                        ))
                         .clicked()
                         && edited.show_graph
                     {
@@ -1162,7 +1246,7 @@ fn render_card_slot(
                     for (mode, lbl) in [
                         (CardGraphMode::PrimaryOnly, pri_lbl),
                         (CardGraphMode::SecondaryOnly, sec_lbl),
-                        (CardGraphMode::Both, "Ambele"),
+                        (CardGraphMode::Both, tr("Both", "Ambele")),
                     ] {
                         let selected = edited.show_graph && edited.graph_mode == mode;
                         if mini_pill_button(ui, lbl, selected, ACCENT_QUIET).clicked() && !selected
@@ -1236,7 +1320,7 @@ fn render_cpu_card(
         .collect();
     let temp_color = temp_badge_color(latest.cpu_temp_c);
     let cpu_full = if hw.machine.cpu_brand.is_empty() {
-        "Procesor"
+        tr("Processor", "Procesor")
     } else {
         hw.machine.cpu_brand.as_str()
     };
@@ -1244,8 +1328,12 @@ fn render_cpu_card(
 
     ui.horizontal(|ui| {
         draw_icon(ui, IconKind::Hardware, 14.0, ACCENT_QUIET);
-        ui.label(strong_text("Procesor", 13.0, TEXT_PRIMARY))
-            .on_hover_text(cpu_full);
+        ui.label(strong_text(
+            tr("Processor", "Procesor"),
+            13.0,
+            TEXT_PRIMARY,
+        ))
+        .on_hover_text(cpu_full);
         if !cpu_short.is_empty() && ui.available_width() >= 210.0 {
             ui.add(
                 egui::Label::new(RichText::new(&cpu_short).size(11.0).color(TEXT_MUTED)).truncate(),
@@ -1353,7 +1441,10 @@ fn render_igpu_card(
     let latest = &telemetry.latest;
     let igpu = &latest.igpu;
     let is_mux_only = hw.gamezone_state.gpu_mode == Some(GpuWorkingMode::DGpuOnly);
-    let igpu_name = igpu.name.as_deref().unwrap_or("GPU Integrat");
+    let igpu_name = igpu
+        .name
+        .as_deref()
+        .unwrap_or_else(|| tr("Integrated GPU", "GPU Integrat"));
     let igpu_short = igpu.name.as_deref().map(short_gpu_label).unwrap_or_default();
     let util_hist: Vec<f32> = telemetry
         .history
@@ -1374,8 +1465,12 @@ fn render_igpu_card(
             14.0,
             if igpu_active { ACCENT_OK } else { TEXT_MUTED },
         );
-        ui.label(strong_text("GPU Integrat", 13.0, TEXT_PRIMARY))
-            .on_hover_text(igpu_name);
+        ui.label(strong_text(
+            tr("Integrated GPU", "GPU Integrat"),
+            13.0,
+            TEXT_PRIMARY,
+        ))
+        .on_hover_text(igpu_name);
         if !igpu_short.is_empty() && ui.available_width() >= 260.0 {
             ui.add(
                 egui::Label::new(RichText::new(&igpu_short).size(11.0).color(TEXT_MUTED))
@@ -1391,14 +1486,14 @@ fn render_igpu_card(
                 status_badge(
                     ui,
                     if is_mux_only {
-                        "Inactiv (MUX)"
+                        tr("Inactive (MUX)", "Inactiv (MUX)")
                     } else {
-                        "Indisponibil"
+                        tr("Unavailable", "Indisponibil")
                     },
                     TEXT_MUTED,
                 );
             } else {
-                status_badge(ui, "iGPU Activ", ACCENT_OK);
+                status_badge(ui, tr("iGPU Active", "iGPU Activ"), ACCENT_OK);
             }
         });
     });
@@ -1416,7 +1511,7 @@ fn render_igpu_card(
         };
         let shared_str = igpu
             .shared_used_mb
-            .map(|s| format!("{sep}Partajat {s} MB"))
+            .map(|s| format!("{sep}{} {s} MB", tr("Shared", "Partajat")))
             .unwrap_or_default();
 
         ui.allocate_ui_with_layout(
@@ -1487,11 +1582,25 @@ fn render_igpu_card(
             .filter(|s| !s.is_empty());
         let mux_note = if is_mux_only {
             match dgpu_short {
-                Some(ref name) => format!("Ecranul este conectat direct la {name}"),
-                None => "Ecranul este conectat direct la placa video dedicată".to_string(),
+                Some(ref name) => {
+                    if is_ro() {
+                        format!("Ecranul este conectat direct la {name}")
+                    } else {
+                        format!("Display is connected directly to {name}")
+                    }
+                }
+                None => tr(
+                    "Display is connected directly to the dedicated GPU",
+                    "Ecranul este conectat direct la placa video dedicată",
+                )
+                .to_string(),
             }
         } else {
-            "Nu a fost detectat un GPU integrat activ.".to_string()
+            tr(
+                "No active integrated GPU was detected.",
+                "Nu a fost detectat un GPU integrat activ.",
+            )
+            .to_string()
         };
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), 26.0),
@@ -1499,9 +1608,9 @@ fn render_igpu_card(
             |ui| {
                 ui.label(strong_text(
                     if is_mux_only {
-                        "Oprit (dGPU MUX)"
+                        tr("Off (dGPU MUX)", "Oprit (dGPU MUX)")
                     } else {
-                        "iGPU Indisponibil"
+                        tr("iGPU Unavailable", "iGPU Indisponibil")
                     },
                     18.0,
                     TEXT_MUTED,
@@ -1589,7 +1698,10 @@ fn render_gpu_card(
             }
         })
         .collect();
-    let gpu_label = dgpu.name.as_deref().unwrap_or("GPU Dedicat");
+    let gpu_label = dgpu
+        .name
+        .as_deref()
+        .unwrap_or_else(|| tr("Dedicated GPU", "GPU Dedicat"));
     let gpu_short = dgpu.name.as_deref().map(short_gpu_label).unwrap_or_default();
     let gpu_temp = dgpu.temp_c.unwrap_or(latest.gpu_temp_c);
     let killable_count = dgpu.processes.iter().filter(|p| p.killable).count();
@@ -1597,29 +1709,51 @@ fn render_gpu_card(
     let no_dgpu = !hw.capabilities.has_nvidia_dgpu && !dgpu.pnp_present;
 
     let (state_text, state_col) = if no_dgpu {
-        ("Fără dGPU".to_string(), TEXT_MUTED)
+        (tr("No dGPU", "Fără dGPU").to_string(), TEXT_MUTED)
     } else {
         match dgpu.state {
             DgpuPowerState::PoweredOff => {
                 if !dgpu.pnp_present {
-                    ("Oprit (iGPU Only)".to_string(), ACCENT_OK)
+                    (
+                        tr("Off (iGPU Only)", "Oprit (iGPU Only)").to_string(),
+                        ACCENT_OK,
+                    )
                 } else {
-                    ("Oprit (D3 Sleep)".to_string(), ACCENT_OK)
+                    (
+                        tr("Off (D3 Sleep)", "Oprit (D3 Sleep)").to_string(),
+                        ACCENT_OK,
+                    )
                 }
             }
-            DgpuPowerState::Inactive => ("Inactiv (0 apl.)".to_string(), ACCENT_QUIET),
+            DgpuPowerState::Inactive => (
+                tr("Inactive (0 apps)", "Inactiv (0 apl.)").to_string(),
+                ACCENT_QUIET,
+            ),
             DgpuPowerState::Active => (
-                format!("Activ ({} apl.)", dgpu.processes.len()),
+                if is_ro() {
+                    format!("Activ ({} apl.)", dgpu.processes.len())
+                } else {
+                    let n = dgpu.processes.len();
+                    let unit = if n == 1 { "app" } else { "apps" };
+                    format!("Active ({n} {unit})")
+                },
                 ACCENT_CUSTOM,
             ),
-            DgpuPowerState::MonitorConnected => ("Monitor extern".to_string(), ACCENT_WARN),
+            DgpuPowerState::MonitorConnected => (
+                tr("External display", "Monitor extern").to_string(),
+                ACCENT_WARN,
+            ),
         }
     };
 
     ui.horizontal(|ui| {
         draw_icon(ui, IconKind::Bolt, 14.0, state_col);
-        ui.label(strong_text("GPU Dedicat", 13.0, TEXT_PRIMARY))
-            .on_hover_text(gpu_label);
+        ui.label(strong_text(
+            tr("Dedicated GPU", "GPU Dedicat"),
+            13.0,
+            TEXT_PRIMARY,
+        ))
+        .on_hover_text(gpu_label);
         if !gpu_short.is_empty() && ui.available_width() >= 270.0 {
             ui.add(
                 egui::Label::new(RichText::new(&gpu_short).size(11.0).color(TEXT_MUTED)).truncate(),
@@ -1717,14 +1851,20 @@ fn render_gpu_card(
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let can_restart = dgpu.pnp_present && !is_mux_only && !dgpu_restarting;
                 let restart_lbl = if dgpu_restarting {
-                    "Repornește..."
+                    tr("Restarting...", "Repornește...")
                 } else {
                     "Restart dGPU"
                 };
                 let restart_tip = if is_mux_only {
-                    "Indisponibil în modul dGPU Only (MUX)."
+                    tr(
+                        "Unavailable in dGPU Only (MUX) mode.",
+                        "Indisponibil în modul dGPU Only (MUX).",
+                    )
                 } else {
-                    "Dezactivează și reactivează placa NVIDIA pentru a o readuce în sleep D3."
+                    tr(
+                        "Disables and re-enables the NVIDIA GPU to return it to D3 sleep.",
+                        "Dezactivează și reactivează placa NVIDIA pentru a o readuce în sleep D3.",
+                    )
                 };
                 ui.add_enabled_ui(can_restart, |ui| {
                     if mini_pill_button(ui, restart_lbl, false, ACCENT_QUIET)
@@ -1739,13 +1879,18 @@ fn render_gpu_card(
                 if killable_count > 0
                     && mini_pill_button(
                         ui,
-                        &format!("Oprește ({killable_count})"),
+                        &if is_ro() {
+                            format!("Oprește ({killable_count})")
+                        } else {
+                            format!("Kill ({killable_count})")
+                        },
                         true,
                         ACCENT_PERFORMANCE,
                     )
-                    .on_hover_text(
+                    .on_hover_text(tr(
+                        "Terminates all user applications running on the NVIDIA GPU",
                         "Oprește toate aplicațiile utilizator care rulează pe placa video NVIDIA",
-                    )
+                    ))
                     .clicked()
                 {
                     actions.push(DashboardAction::KillAllDgpuApps);
@@ -1790,7 +1935,7 @@ fn render_gpu_card(
                     } else {
                         ui.add(
                             egui::Label::new(
-                                RichText::new("Fără aplicații active")
+                                RichText::new(tr("No active apps", "Fără aplicații active"))
                                     .size(10.5)
                                     .color(TEXT_MUTED),
                             )
@@ -1811,24 +1956,39 @@ fn render_gpu_card(
             Layout::left_to_right(Align::Center),
             |ui| {
                 if no_dgpu {
-                    ui.label(strong_text("Fără dGPU", 18.0, TEXT_MUTED));
+                    ui.label(strong_text(
+                        tr("No dGPU", "Fără dGPU"),
+                        18.0,
+                        TEXT_MUTED,
+                    ));
                     ui.add_space(6.0);
                     ui.add(
                         egui::Label::new(
-                            RichText::new("Acest laptop nu are placă video dedicată NVIDIA.")
-                                .size(11.5)
-                                .color(TEXT_MUTED),
+                            RichText::new(tr(
+                                "This laptop does not have a dedicated NVIDIA GPU.",
+                                "Acest laptop nu are placă video dedicată NVIDIA.",
+                            ))
+                            .size(11.5)
+                            .color(TEXT_MUTED),
                         )
                         .truncate(),
                     );
                 } else {
-                    ui.label(strong_text("dGPU Oprit", 18.0, ACCENT_OK));
+                    ui.label(strong_text(
+                        tr("dGPU Off", "dGPU Oprit"),
+                        18.0,
+                        ACCENT_OK,
+                    ));
                     ui.add_space(6.0);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!("0 W · iGPU activ · {mode_str}"))
-                                .size(11.5)
-                                .color(TEXT_MUTED),
+                            RichText::new(if is_ro() {
+                                format!("0 W · iGPU activ · {mode_str}")
+                            } else {
+                                format!("0 W · iGPU active · {mode_str}")
+                            })
+                            .size(11.5)
+                            .color(TEXT_MUTED),
                         )
                         .truncate(),
                     );
@@ -1875,9 +2035,15 @@ fn render_gpu_card(
             Some("0–100%"),
             Some("0–100%"),
             Some(if no_dgpu {
-                "Sistem fără placă video dedicată NVIDIA"
+                tr(
+                    "System without a dedicated NVIDIA GPU",
+                    "Sistem fără placă video dedicată NVIDIA",
+                )
             } else {
-                "dGPU oprit (D3 Sleep / iGPU Only) — istoric GPU % și VRAM %"
+                tr(
+                    "dGPU off (D3 Sleep / iGPU Only) — GPU % and VRAM % history",
+                    "dGPU oprit (D3 Sleep / iGPU Only) — istoric GPU % și VRAM %",
+                )
             }),
         );
 
@@ -1888,11 +2054,20 @@ fn render_gpu_card(
             Layout::left_to_right(Align::Center),
             |ui| {
                 let sleep_note = if no_dgpu {
-                    "Sistem doar cu grafică integrată (iGPU)"
+                    tr(
+                        "Integrated graphics only (iGPU) system",
+                        "Sistem doar cu grafică integrată (iGPU)",
+                    )
                 } else if !dgpu.pnp_present {
-                    "Deconectat PCIe (iGPU Only) · 0 aplicații pe NVIDIA"
+                    tr(
+                        "PCIe disconnected (iGPU Only) · 0 apps on NVIDIA",
+                        "Deconectat PCIe (iGPU Only) · 0 aplicații pe NVIDIA",
+                    )
                 } else {
-                    "D3 Cold Sleep activ · 0 aplicații pe NVIDIA"
+                    tr(
+                        "D3 Cold Sleep active · 0 apps on NVIDIA",
+                        "D3 Cold Sleep activ · 0 aplicații pe NVIDIA",
+                    )
                 };
                 ui.add(
                     egui::Label::new(RichText::new(sleep_note).size(10.5).color(TEXT_MUTED))
@@ -1933,18 +2108,30 @@ fn render_fans_card(
 
     ui.horizontal(|ui| {
         draw_icon(ui, IconKind::Fan, 14.0, ACCENT_QUIET);
-        ui.label(strong_text("Ventilatoare", 13.0, TEXT_PRIMARY));
+        ui.label(strong_text(tr("Fans", "Ventilatoare"), 13.0, TEXT_PRIMARY));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if !has_fan_sensors {
-                status_badge(ui, "Senzori indisponibili", TEXT_MUTED);
+                status_badge(
+                    ui,
+                    tr("Sensors unavailable", "Senzori indisponibili"),
+                    TEXT_MUTED,
+                );
             } else if hw.gamezone_state.fan_cooling_boost {
                 status_badge(ui, "MAX BOOST", ACCENT_PERFORMANCE);
             } else if hw.gamezone_state.fan_full_speed {
                 status_badge(ui, "FULL SPEED", ACCENT_PERFORMANCE);
             } else if hw.gamezone_caps.fan_max_speed > 0 {
-                status_badge(ui, &format!("Curbă {bios_table_max} RPM"), TEXT_MUTED);
+                status_badge(
+                    ui,
+                    &if is_ro() {
+                        format!("Curbă {bios_table_max} RPM")
+                    } else {
+                        format!("Curve {bios_table_max} RPM")
+                    },
+                    TEXT_MUTED,
+                );
             } else {
-                status_badge(ui, "Control BIOS", TEXT_MUTED);
+                status_badge(ui, tr("BIOS Control", "Control BIOS"), TEXT_MUTED);
             }
         });
     });
@@ -2070,18 +2257,30 @@ fn render_battery_card(
             14.0,
             if bat.on_ac { ACCENT_OK } else { ACCENT_WARN },
         );
-        ui.label(strong_text("Baterie & Alimentare", 13.0, TEXT_PRIMARY));
+        ui.label(strong_text(
+            tr("Battery & Power", "Baterie & Alimentare"),
+            13.0,
+            TEXT_PRIMARY,
+        ));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if bat.on_ac {
                 status_badge(
                     ui,
-                    if bat_narrow { "AC" } else { "Pe Încărcător (AC)" },
+                    if bat_narrow {
+                        "AC"
+                    } else {
+                        tr("On AC Power", "Pe Încărcător (AC)")
+                    },
                     ACCENT_OK,
                 );
             } else {
                 status_badge(
                     ui,
-                    if bat_narrow { "Baterie" } else { "Pe Baterie (DC)" },
+                    if bat_narrow {
+                        tr("Battery", "Baterie")
+                    } else {
+                        tr("On Battery (DC)", "Pe Baterie (DC)")
+                    },
                     ACCENT_WARN,
                 );
             }
@@ -2095,8 +2294,14 @@ fn render_battery_card(
         .unwrap_or_else(|| "— W".into());
     let health_str = bat
         .health_percent
-        .map(|h| format!("Sănătate {h:.1}%"))
-        .unwrap_or_else(|| "Sănătate —".into());
+        .map(|h| {
+            if is_ro() {
+                format!("Sănătate {h:.1}%")
+            } else {
+                format!("Health {h:.1}%")
+            }
+        })
+        .unwrap_or_else(|| tr("Health —", "Sănătate —").to_string());
 
     let card_w = ui.available_width();
     let sep = if card_w < 330.0 { " · " } else { "   ·   " };
@@ -2132,13 +2337,13 @@ fn render_battery_card(
         ui,
         slot,
         BarSeries {
-            label: "Nivel",
+            label: tr("Level", "Nivel"),
             fraction: frac,
             color: bar_col,
             value_text: format!("{}%", bat.percent),
         },
         BarSeries {
-            label: "Putere",
+            label: tr("Power", "Putere"),
             fraction: power_frac,
             color: ACCENT_QUIET,
             value_text: pwr_str.clone(),
@@ -2146,12 +2351,22 @@ fn render_battery_card(
     );
 
     let w_scale = format!("0–{max_w:.0} W");
-    let tip = format!("Baterie: {}%   ·   Putere: {pwr_str}   ·   {health_str}", bat.percent);
+    let tip = if is_ro() {
+        format!(
+            "Baterie: {}%   ·   Putere: {pwr_str}   ·   {health_str}",
+            bat.percent
+        )
+    } else {
+        format!(
+            "Battery: {}%   ·   Power: {pwr_str}   ·   {health_str}",
+            bat.percent
+        )
+    };
     render_card_graph(
         ui,
         slot,
         SparklineSeries {
-            label: "Nivel",
+            label: tr("Level", "Nivel"),
             values: &pct_hist,
             min_v: 0.0,
             max_v: 100.0,
@@ -2159,7 +2374,7 @@ fn render_battery_card(
             current_text: format!("{}%", bat.percent),
         },
         SparklineSeries {
-            label: "Putere",
+            label: tr("Power", "Putere"),
             values: &watts_hist,
             min_v: 0.0,
             max_v: max_w,
@@ -2178,15 +2393,19 @@ fn render_battery_card(
         .energy_state
         .battery_mode
         .map(BatteryChargeMode::label)
-        .unwrap_or("Indisponibil");
+        .unwrap_or_else(|| tr("Unavailable", "Indisponibil"));
     let cap_str = match (bat.full_charge_capacity_mwh, bat.design_capacity_mwh) {
         (Some(f), Some(d)) => format!("   ·   {f}/{d} mWh"),
         _ => String::new(),
     };
     ui.label(
-        RichText::new(format!("Mod încărcare: {mode_text}{cap_str}"))
-            .size(11.0)
-            .color(TEXT_MUTED),
+        RichText::new(if is_ro() {
+            format!("Mod încărcare: {mode_text}{cap_str}")
+        } else {
+            format!("Charge mode: {mode_text}{cap_str}")
+        })
+        .size(11.0)
+        .color(TEXT_MUTED),
     );
 }
 
@@ -2235,7 +2454,11 @@ fn render_ram_card(ui: &mut Ui, slot: &DashboardCardSlot, telemetry: &TelemetryS
 
     ui.horizontal(|ui| {
         draw_icon(ui, IconKind::Memory, 14.0, accent);
-        ui.label(strong_text("Memorie RAM", 13.0, TEXT_PRIMARY));
+        ui.label(strong_text(
+            tr("RAM Memory", "Memorie RAM"),
+            13.0,
+            TEXT_PRIMARY,
+        ));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             status_badge(
                 ui,
@@ -2256,10 +2479,17 @@ fn render_ram_card(ui: &mut Ui, slot: &DashboardCardSlot, telemetry: &TelemetryS
             ui.add_space(4.0);
             ui.add(
                 egui::Label::new(
-                    RichText::new(format!(
-                        "Liber {:.1} GB{sep}Swap {:.1}/{:.1} GB",
-                        latest.ram_available_gb, latest.swap_used_gb, latest.swap_total_gb
-                    ))
+                    RichText::new(if is_ro() {
+                        format!(
+                            "Liber {:.1} GB{sep}Swap {:.1}/{:.1} GB",
+                            latest.ram_available_gb, latest.swap_used_gb, latest.swap_total_gb
+                        )
+                    } else {
+                        format!(
+                            "Free {:.1} GB{sep}Swap {:.1}/{:.1} GB",
+                            latest.ram_available_gb, latest.swap_used_gb, latest.swap_total_gb
+                        )
+                    })
                     .monospace()
                     .size(11.5)
                     .color(TEXT_MUTED),
@@ -2339,7 +2569,11 @@ fn render_disk_card(ui: &mut Ui, slot: &DashboardCardSlot, telemetry: &Telemetry
 
     ui.horizontal(|ui| {
         draw_icon(ui, IconKind::Disk, 14.0, ACCENT_QUIET);
-        ui.label(strong_text("Disk & Stocare", 13.0, TEXT_PRIMARY));
+        ui.label(strong_text(
+            tr("Disk & Storage", "Disk & Stocare"),
+            13.0,
+            TEXT_PRIMARY,
+        ));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if let Some(t) = disk.temp_c {
                 status_badge(ui, &format!("{t}°C"), temp_col);
@@ -2538,7 +2772,7 @@ fn power_mode_tile(
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if active {
-                        status_badge(ui, "ACTIV", accent);
+                        status_badge(ui, tr("ACTIVE", "ACTIV"), accent);
                     }
                 });
             });
@@ -2558,48 +2792,77 @@ fn power_mode_tile(
             if let Some(reason) = block_reason {
                 ui.add_space(6.0);
                 match reason {
-                    TileBlockReason::NeedsAc => status_badge(ui, "Doar AC", ACCENT_WARN),
-                    TileBlockReason::Unsupported => status_badge(ui, "Nesuportat", TEXT_MUTED),
+                    TileBlockReason::NeedsAc => {
+                        status_badge(ui, tr("AC Only", "Doar AC"), ACCENT_WARN)
+                    }
+                    TileBlockReason::Unsupported => {
+                        status_badge(ui, tr("Unsupported", "Nesuportat"), TEXT_MUTED)
+                    }
                 }
             } else if active && mode == PowerMode::Balanced && ai_status.supported {
                 ui.add_space(6.0);
                 let (label, btn_accent, tooltip) = if ai_status.enabled {
                     if ai_status.active_submode > 0 {
-                        let game = ai_status.detected_game.as_deref().unwrap_or("Joc activ");
+                        let game = ai_status
+                            .detected_game
+                            .as_deref()
+                            .unwrap_or_else(|| tr("Active game", "Joc activ"));
                         (
                             format!("AI Engine: SM {}", ai_status.active_submode),
                             Some(ACCENT_OK),
-                            format!(
-                                "Lenovo AI Engine ACTIV în BIOS (SubMode {}) pentru '{game}'. Apasă pentru a opri.",
-                                ai_status.active_submode
-                            ),
+                            if is_ro() {
+                                format!(
+                                    "Lenovo AI Engine ACTIV în BIOS (SubMode {}) pentru '{game}'. Apasă pentru a opri.",
+                                    ai_status.active_submode
+                                )
+                            } else {
+                                format!(
+                                    "Lenovo AI Engine ACTIVE in BIOS (SubMode {}) for '{game}'. Click to disable.",
+                                    ai_status.active_submode
+                                )
+                            },
                         )
                     } else if !on_ac {
                         (
-                            "AI Engine: Pornit".to_string(),
+                            tr("AI Engine: On", "AI Engine: Pornit").to_string(),
                             Some(ACCENT_QUIET),
-                            "AI Engine este pornit (identic cu Legion Toolkit), dar aplică SubMode 1–4 doar pe încărcător (AC) când rulează un joc.".to_string(),
+                            tr(
+                                "AI Engine is on (same as Legion Toolkit), but only applies SubMode 1–4 on AC power when a game is running.",
+                                "AI Engine este pornit (identic cu Legion Toolkit), dar aplică SubMode 1–4 doar pe încărcător (AC) când rulează un joc.",
+                            )
+                            .to_string(),
                         )
                     } else {
                         let sync_note = if ai_status.synced_with_llt {
-                            " Sincronizat cu Legion Toolkit."
+                            tr(" Synced with Legion Toolkit.", " Sincronizat cu Legion Toolkit.")
                         } else {
                             ""
                         };
                         (
-                            "AI Engine: Pornit".to_string(),
+                            tr("AI Engine: On", "AI Engine: Pornit").to_string(),
                             Some(ACCENT_QUIET),
-                            format!(
-                                "AI Engine activ în fundal ({} jocuri BIOS + {} GameConfigStore). Aplică automat SubMode 1–4 când pornești un joc pe AC.{sync_note}",
-                                ai_status.op_list_count, ai_status.game_store_count
-                            ),
+                            if is_ro() {
+                                format!(
+                                    "AI Engine activ în fundal ({} jocuri BIOS + {} GameConfigStore). Aplică automat SubMode 1–4 când pornești un joc pe AC.{sync_note}",
+                                    ai_status.op_list_count, ai_status.game_store_count
+                                )
+                            } else {
+                                format!(
+                                    "AI Engine active in background ({} BIOS games + {} GameConfigStore). Automatically applies SubMode 1–4 when launching a game on AC.{sync_note}",
+                                    ai_status.op_list_count, ai_status.game_store_count
+                                )
+                            },
                         )
                     }
                 } else {
                     (
-                        "AI Engine: Oprit".to_string(),
+                        tr("AI Engine: Off", "AI Engine: Oprit").to_string(),
                         None,
-                        "Activează Lenovo AI Engine pentru modul Balanced — optimizează automat puterea și ventilatoarele când detectează un joc pe AC.".to_string(),
+                        tr(
+                            "Enables Lenovo AI Engine for Balanced mode — automatically optimizes power and fans when a game is detected on AC.",
+                            "Activează Lenovo AI Engine pentru modul Balanced — optimizează automat puterea și ventilatoarele când detectează un joc pe AC.",
+                        )
+                        .to_string(),
                     )
                 };
                 if icon_button(ui, IconKind::Bolt, &label, btn_accent, true)
@@ -2610,15 +2873,21 @@ fn power_mode_tile(
                 }
             } else if active && mode == PowerMode::Custom {
                 ui.add_space(6.0);
-                if icon_button(ui, IconKind::Sliders, "Editează", Some(ACCENT_CUSTOM), true)
-                    .clicked()
+                if icon_button(
+                    ui,
+                    IconKind::Sliders,
+                    tr("Edit", "Editează"),
+                    Some(ACCENT_CUSTOM),
+                    true,
+                )
+                .clicked()
                 {
                     inner_outcome = TileOutcome::OpenCustomEditor;
                 }
             } else if !active && mode == PowerMode::Balanced && ai_status.supported && ai_status.enabled {
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("AI Engine: Pornit")
+                    RichText::new(tr("AI Engine: On", "AI Engine: Pornit"))
                         .size(10.5)
                         .color(ACCENT_QUIET),
                 );
@@ -2646,12 +2915,14 @@ fn power_mode_tile(
         ui.data_mut(|d| d.insert_temp(id, false));
         if let Some(reason) = block_reason {
             let tip = match reason {
-                TileBlockReason::NeedsAc => {
-                    "Acest mod de putere necesită conectarea laptopului la încărcător (AC)."
-                }
-                TileBlockReason::Unsupported => {
-                    "Profilurile de putere Lenovo nu sunt raportate ca suportate de BIOS-ul acestui dispozitiv."
-                }
+                TileBlockReason::NeedsAc => tr(
+                    "This power mode requires the laptop to be connected to AC power.",
+                    "Acest mod de putere necesită conectarea laptopului la încărcător (AC).",
+                ),
+                TileBlockReason::Unsupported => tr(
+                    "Lenovo power profiles are not reported as supported by this device's BIOS.",
+                    "Profilurile de putere Lenovo nu sunt raportate ca suportate de BIOS-ul acestui dispozitiv.",
+                ),
             };
             ui.interact(frame_resp.response.rect, id, Sense::hover())
                 .on_hover_text(tip);

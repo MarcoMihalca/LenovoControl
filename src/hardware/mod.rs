@@ -51,7 +51,7 @@ pub enum HardwareError {
     EnergyDrv(#[from] EnergyDrvError),
     #[error("Display error: {0}")]
     Display(#[from] DisplayError),
-    #[error("{0} necesită conectarea încărcătorului (AC)")]
+    #[error("{0} requires AC power")]
     RequiresAc(&'static str),
 }
 
