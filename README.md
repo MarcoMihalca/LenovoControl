@@ -45,11 +45,10 @@ LOQControl replaces heavy background vendor suites with a single portable execut
 - **Hardware Switches** — Toggle `Fn Lock`, `Win Key Lock`, `Touchpad Lock`, `Always-On USB`, LCD **Overdrive**, and White Keyboard Backlight (`Off / Low / High`).
 - **Display & GPU Mode** — Change screen refresh rate in one click, switch between **Hybrid**, **Hybrid-iGPU Only**, **Hybrid-Auto**, and **dGPU Only (MUX)**, see which apps are keeping your NVIDIA GPU awake, and stop or restart the dGPU cleanly.
 
-### AC / Battery Automation & System Tray
+### AC / Battery Automation, System Tray & Languages
 - Automatically switch power mode, screen refresh rate, Overdrive, and keyboard backlight whenever you plug in or unplug your charger (and optionally on startup).
 - Start minimized in the **System Tray** via Windows Task Scheduler (no repetitive UAC prompt at login) with a live temperature/battery/fan tooltip and full right-click quick menu.
-
-> **UI Language Note:** The application interface in `v0.1.0` is currently in **Romanian**, while documentation and issue templates are in **English**. Multi-language UI support is planned for a future release.
+- **Instant Bilingual UI (English & Romanian)** — Defaults to **English**, with a one-click `EN | RO` switcher in the sidebar and in **Automation** settings (updates the interface and System Tray menu live without restarting).
 
 ---
 
@@ -100,7 +99,7 @@ Help expand the **Verified** table above:
    ```powershell
    .\loq-control.exe --probe
    ```
-   *(Or open the **Automatizări** tab in the app and click **Copiază Raport**. Your serial number and personal paths are automatically omitted.)*
+   *(Or open the **Automation** tab in the app and click **Copy Report**. Your serial number and personal paths are automatically omitted.)*
 2. Submit a quick report using the **[Add / Verify Laptop Model](https://github.com/MarcoMihalca/LenovoControl/issues/new?template=add_model.yml)** issue template.
 
 ---
