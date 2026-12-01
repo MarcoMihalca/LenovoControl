@@ -82,6 +82,14 @@ pub struct FullHardwareSnapshot {
     pub display: DisplayInfo,
 }
 
+/// Outcome of toggling Fan Full Speed (with optional Custom-mode limit preservation/restoration).
+#[derive(Debug, Clone)]
+pub struct FanFullSpeedResult {
+    pub full_speed: bool,
+    pub power_mode: Option<PowerMode>,
+    pub applied_limits: Vec<(u32, u32)>,
+}
+
 /// Checks if the current Windows process token has Administrator elevation.
 pub fn is_elevated() -> bool {
     unsafe {
@@ -405,38 +413,87 @@ impl HardwareController {
     }
 
     pub fn set_fan_full_speed(&self, enabled: bool) -> Result<bool, HardwareError> {
+        Ok(self
+            .set_fan_full_speed_with_limits(enabled, &[], None)?
+            .full_speed)
+    }
+
+    /// Toggles Fan Full Speed while optionally preserving an active non-Custom mode's BIOS power
+    /// limits (on enable) or restoring previously saved Custom limits and Power Mode (on disable).
+    pub fn set_fan_full_speed_with_limits(
+        &self,
+        enabled: bool,
+        limits_to_apply: &[(PowerLimitSpec, u32)],
+        restore_mode_on_disable: Option<PowerMode>,
+    ) -> Result<FanFullSpeedResult, HardwareError> {
         if enabled && !telemetry::read_ac_online() {
             return Err(HardwareError::RequiresAc("Fan Full Speed"));
         }
         let custom_code = self.custom_mode_code.load(Ordering::Relaxed);
+        let limits = limits_to_apply.to_vec();
         self.with_wmi(move |wmi| {
             let has_other = wmi
                 .first_instance_path(power_limits::CLASS_OTHER_METHOD)
                 .is_ok();
+            let mut applied_limits = Vec::new();
             // Gen 8+ laptops: FanFullSpeed (0x04020000) via LENOVO_OTHER_METHOD requires Custom mode;
             // only switch Power Mode when LENOVO_OTHER_METHOD actually exists so Gen 6/7 models are not disrupted.
             if enabled && has_other {
                 if let Ok(gz) = GameZone::open(wmi) {
-                    if gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) != Some(PowerMode::Custom) {
+                    if gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) != Some(PowerMode::Custom)
+                    {
                         gz.set_power_mode(PowerMode::Custom, custom_code)?;
                         std::thread::sleep(std::time::Duration::from_millis(150));
                     }
                 }
+                for (spec, val) in &limits {
+                    if let Ok(actual) = power_limits::set_power_limit(wmi, spec, *val) {
+                        applied_limits.push((spec.id, actual));
+                    }
+                }
             }
             if has_other && power_limits::set_fan_full_speed_other(wmi, enabled).is_ok() {
+                let mut final_mode = GameZone::open(wmi)
+                    .ok()
+                    .and_then(|gz| gz.get_power_mode().ok())
+                    .and_then(|(_, m)| m);
                 if !enabled {
+                    // Restore saved Custom-mode limits before leaving Custom mode so user presets aren't clobbered.
+                    if !limits.is_empty() && final_mode == Some(PowerMode::Custom) {
+                        for (spec, val) in &limits {
+                            if let Ok(actual) = power_limits::set_power_limit(wmi, spec, *val) {
+                                applied_limits.push((spec.id, actual));
+                            }
+                        }
+                    }
                     // Also release GameZone FanCooling boost if it was active
                     if let Ok(gz) = GameZone::open(wmi) {
                         let _ = gz.set_fan_full_speed(false);
+                        if let Some(prev_mode) = restore_mode_on_disable {
+                            if gz.set_power_mode(prev_mode, custom_code).is_ok() {
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                                final_mode = gz.get_power_mode().ok().and_then(|(_, m)| m);
+                            }
+                        }
                     }
                 }
                 let actual = power_limits::get_fan_full_speed_other(wmi).unwrap_or(enabled);
-                return Ok(actual);
+                return Ok(FanFullSpeedResult {
+                    full_speed: actual,
+                    power_mode: final_mode,
+                    applied_limits,
+                });
             }
             // Fallback for Gen 6/7 BIOSes using GameZone SetFanCooling directly
             let gz = GameZone::open(wmi)?;
             gz.set_fan_full_speed(enabled)?;
-            Ok(gz.get_fan_cooling_status().unwrap_or(enabled))
+            let actual = gz.get_fan_cooling_status().unwrap_or(enabled);
+            let final_mode = gz.get_power_mode().ok().and_then(|(_, m)| m);
+            Ok(FanFullSpeedResult {
+                full_speed: actual,
+                power_mode: final_mode,
+                applied_limits,
+            })
         })
     }
 

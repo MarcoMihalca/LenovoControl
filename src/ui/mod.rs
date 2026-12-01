@@ -31,7 +31,7 @@ use crate::hardware::compatibility::SupportTier;
 use crate::hardware::events::{spawn_event_watchers, HardwareEvent};
 use crate::hardware::fan::FanCurve;
 use crate::hardware::gamezone::{GpuWorkingMode, PowerMode};
-use crate::hardware::power_limits::PowerLimitSpec;
+use crate::hardware::power_limits::{BiosModePresets, PowerLimitSpec};
 use crate::hardware::specs::SystemSpecs;
 use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::{relaunch_as_admin, FullHardwareSnapshot, HardwareController};
@@ -138,6 +138,8 @@ pub struct LoqApp {
     fan_curve: FanCurve,
     new_preset_name: String,
     draft_limits: BTreeMap<u32, u32>,
+    full_speed_prev_mode: Option<PowerMode>,
+    full_speed_saved_custom_limits: Vec<(PowerLimitSpec, u32)>,
     diagnostic_text: String,
     pending_gpu_reboot_mode: Option<GpuWorkingMode>,
     show_custom_editor: bool,
@@ -353,6 +355,8 @@ impl LoqApp {
             fan_curve,
             new_preset_name: String::new(),
             draft_limits,
+            full_speed_prev_mode: None,
+            full_speed_saved_custom_limits: Vec::new(),
             diagnostic_text: String::new(),
             pending_gpu_reboot_mode: None,
             show_custom_editor: false,
@@ -882,12 +886,153 @@ impl LoqApp {
 
     /// Applies a batch of power limits and/or custom fan curve atomically via
     /// `HardwareController::apply_custom_profile` and syncs local UI/AI state.
+    /// Toggles Fan Full Speed. On Gen 8+ laptops where BIOS `0x04020000` requires Custom mode,
+    /// preserves the active Quiet/Balanced/Performance BIOS power limits when enabling, and
+    /// restores the user's saved Custom limits + previous Power Mode when disabling.
+    fn toggle_fan_full_speed(&mut self, enabled: bool) {
+        if enabled {
+            let cur_mode = self.snap.gamezone_state.power_mode;
+            let non_custom_mode = match cur_mode {
+                Some(m @ (PowerMode::Quiet | PowerMode::Balanced | PowerMode::Performance)) => {
+                    Some(m)
+                }
+                _ => None,
+            };
+            let has_other = self.snap.capabilities.has_other_method;
+            let (limits_to_apply, saved_custom) = match (non_custom_mode, has_other) {
+                (Some(prev_mode), true) => {
+                    let mode_limits = build_mode_limit_overrides(
+                        &self.snap.power_limits,
+                        &self.snap.bios_mode_presets,
+                        prev_mode,
+                    );
+                    let saved: Vec<(PowerLimitSpec, u32)> = self
+                        .snap
+                        .power_limits
+                        .iter()
+                        .map(|spec| {
+                            let val = self
+                                .draft_limits
+                                .get(&spec.id)
+                                .copied()
+                                .unwrap_or(spec.current_value);
+                            (spec.clone(), val)
+                        })
+                        .collect();
+                    (mode_limits, saved)
+                }
+                _ => (Vec::new(), Vec::new()),
+            };
+
+            match self
+                .hw
+                .set_fan_full_speed_with_limits(true, &limits_to_apply, None)
+            {
+                Ok(res) => {
+                    self.snap.gamezone_state.fan_full_speed = res.full_speed;
+                    for (id, actual) in &res.applied_limits {
+                        if let Some(s) = self.snap.power_limits.iter_mut().find(|s| s.id == *id) {
+                            s.current_value = *actual;
+                        }
+                    }
+                    if res.full_speed {
+                        if let Some(pm) = res.power_mode {
+                            self.snap.gamezone_state.power_mode = Some(pm);
+                            *self.shared_power_mode.write() = Some(pm);
+                            self.ai_engine.notify_state_changed();
+                            self.viewed_fan_mode = pm;
+                        }
+                        if let Some(prev) = non_custom_mode {
+                            if res.power_mode == Some(PowerMode::Custom) {
+                                self.full_speed_prev_mode = Some(prev);
+                                self.full_speed_saved_custom_limits = saved_custom;
+                                let msg = if is_ro() {
+                                    format!(
+                                        "Full Speed pornit (limite {} păstrate în modul Custom)",
+                                        prev.label()
+                                    )
+                                } else {
+                                    format!(
+                                        "Full Speed enabled ({} limits preserved in Custom mode)",
+                                        prev.label()
+                                    )
+                                };
+                                self.notify(msg, false);
+                                return;
+                            }
+                        }
+                        self.notify(tr("Full Speed enabled", "Full Speed pornit"), false);
+                    } else {
+                        self.notify(tr("Full Speed disabled", "Full Speed oprit"), false);
+                    }
+                }
+                Err(e) => {
+                    let msg = if is_ro() {
+                        format!("Eroare Full Speed: {e}")
+                    } else {
+                        format!("Full Speed error: {e}")
+                    };
+                    self.notify(msg, true);
+                }
+            }
+        } else {
+            let restore_mode = self.full_speed_prev_mode.take();
+            let restore_custom = std::mem::take(&mut self.full_speed_saved_custom_limits);
+            match self
+                .hw
+                .set_fan_full_speed_with_limits(false, &restore_custom, restore_mode)
+            {
+                Ok(res) => {
+                    self.snap.gamezone_state.fan_full_speed = res.full_speed;
+                    if !res.full_speed {
+                        self.snap.gamezone_state.fan_cooling_boost = false;
+                    }
+                    for (id, actual) in &res.applied_limits {
+                        if let Some(s) = self.snap.power_limits.iter_mut().find(|s| s.id == *id) {
+                            s.current_value = *actual;
+                        }
+                    }
+                    if let Some(pm) = res.power_mode {
+                        self.snap.gamezone_state.power_mode = Some(pm);
+                        *self.shared_power_mode.write() = Some(pm);
+                        self.ai_engine.notify_state_changed();
+                        self.viewed_fan_mode = pm;
+                    }
+                    if let Some(prev) = restore_mode {
+                        if res.power_mode == Some(prev) {
+                            let msg = if is_ro() {
+                                format!("Full Speed oprit — revenire la modul {}", prev.label())
+                            } else {
+                                format!("Full Speed disabled — restored {} mode", prev.label())
+                            };
+                            self.notify(msg, false);
+                            return;
+                        }
+                    }
+                    self.notify(tr("Full Speed disabled", "Full Speed oprit"), false);
+                }
+                Err(e) => {
+                    self.full_speed_prev_mode = restore_mode;
+                    self.full_speed_saved_custom_limits = restore_custom;
+                    let msg = if is_ro() {
+                        format!("Eroare Full Speed: {e}")
+                    } else {
+                        format!("Full Speed error: {e}")
+                    };
+                    self.notify(msg, true);
+                }
+            }
+        }
+    }
+
     fn apply_custom_profile_batch(
         &mut self,
         batch: Vec<(PowerLimitSpec, u32)>,
         apply_fans: bool,
         fan_full_speed: Option<bool>,
     ) {
+        self.full_speed_prev_mode = None;
+        self.full_speed_saved_custom_limits.clear();
         let ladder = self.snap.bios_default_curve.rpm_points;
         let curve_ref = apply_fans.then_some(&self.fan_curve);
         match self
@@ -2119,6 +2264,11 @@ impl eframe::App for LoqApp {
                                     DashboardAction::SetPowerMode(m) => {
                                         match self.hw.set_power_mode(m) {
                                             Ok(actual) => {
+                                                self.full_speed_prev_mode = None;
+                                                self.full_speed_saved_custom_limits.clear();
+                                                if actual != PowerMode::Custom {
+                                                    self.snap.gamezone_state.fan_full_speed = false;
+                                                }
                                                 self.snap.gamezone_state.power_mode = Some(actual);
                                                 self.viewed_fan_mode = actual;
                                                 *self.shared_power_mode.write() = Some(actual);
@@ -2192,40 +2342,7 @@ impl eframe::App for LoqApp {
                                         self.show_custom_editor = true;
                                     }
                                     DashboardAction::SetFullSpeed(v) => {
-                                        match self.hw.set_fan_full_speed(v) {
-                                            Ok(actual) => {
-                                                self.snap.gamezone_state.fan_full_speed = actual;
-                                                if actual {
-                                                    self.snap.gamezone_state.power_mode =
-                                                        Some(PowerMode::Custom);
-                                                    self.viewed_fan_mode = PowerMode::Custom;
-                                                } else {
-                                                    self.snap.gamezone_state.fan_cooling_boost = false;
-                                                }
-                                                self.notify(
-                                                    if actual {
-                                                        tr(
-                                                            "Full Speed enabled",
-                                                            "Full Speed pornit",
-                                                        )
-                                                    } else {
-                                                        tr(
-                                                            "Full Speed disabled",
-                                                            "Full Speed oprit",
-                                                        )
-                                                    },
-                                                    false,
-                                                );
-                                            }
-                                            Err(e) => {
-                                                let msg = if is_ro() {
-                                                    format!("Eroare Full Speed: {e}")
-                                                } else {
-                                                    format!("Full Speed error: {e}")
-                                                };
-                                                self.notify(msg, true);
-                                            }
-                                        }
+                                        self.toggle_fan_full_speed(v);
                                     }
                                     DashboardAction::SetBatteryMode(m) => {
                                         match self.hw.set_battery_charge_mode(m) {
@@ -2401,41 +2518,7 @@ impl eframe::App for LoqApp {
                                         self.trigger_cool_shutdown_for(m);
                                     }
                                     FanUiAction::SetFullSpeed(v) => {
-                                        match self.hw.set_fan_full_speed(v) {
-                                            Ok(actual) => {
-                                                self.snap.gamezone_state.fan_full_speed = actual;
-                                                if actual {
-                                                    self.snap.gamezone_state.power_mode =
-                                                        Some(PowerMode::Custom);
-                                                    self.viewed_fan_mode = PowerMode::Custom;
-                                                } else {
-                                                    self.snap.gamezone_state.fan_cooling_boost =
-                                                        false;
-                                                }
-                                                self.notify(
-                                                    if actual {
-                                                        tr(
-                                                            "Full Speed enabled",
-                                                            "Full Speed pornit",
-                                                        )
-                                                    } else {
-                                                        tr(
-                                                            "Full Speed disabled",
-                                                            "Full Speed oprit",
-                                                        )
-                                                    },
-                                                    false,
-                                                );
-                                            }
-                                            Err(e) => {
-                                                let msg = if is_ro() {
-                                                    format!("Eroare Full Speed: {e}")
-                                                } else {
-                                                    format!("Full Speed error: {e}")
-                                                };
-                                                self.notify(msg, true);
-                                            }
-                                        }
+                                        self.toggle_fan_full_speed(v);
                                     }
                                     FanUiAction::SetFanCoolingBoost(v) => {
                                         match self.hw.set_fan_cooling_boost(v) {
@@ -3092,35 +3175,9 @@ impl eframe::App for LoqApp {
             self.show_custom_editor = open;
             for act in actions {
                 match act {
-                    PowerLimitUiAction::SetFullSpeed(v) => match self.hw.set_fan_full_speed(v) {
-                        Ok(actual) => {
-                            self.snap.gamezone_state.fan_full_speed = actual;
-                            if actual {
-                                self.snap.gamezone_state.power_mode = Some(PowerMode::Custom);
-                                *self.shared_power_mode.write() = Some(PowerMode::Custom);
-                                self.ai_engine.notify_state_changed();
-                                self.viewed_fan_mode = PowerMode::Custom;
-                            } else {
-                                self.snap.gamezone_state.fan_cooling_boost = false;
-                            }
-                            self.notify(
-                                if actual {
-                                    tr("Full Speed enabled", "Full Speed pornit")
-                                } else {
-                                    tr("Full Speed disabled", "Full Speed oprit")
-                                },
-                                false,
-                            );
-                        }
-                        Err(e) => {
-                            let msg = if is_ro() {
-                                format!("Eroare Full Speed: {e}")
-                            } else {
-                                format!("Full Speed error: {e}")
-                            };
-                            self.notify(msg, true);
-                        }
-                    },
+                    PowerLimitUiAction::SetFullSpeed(v) => {
+                        self.toggle_fan_full_speed(v);
+                    }
                     PowerLimitUiAction::OpenFanCurve => {
                         self.show_custom_editor = false;
                         self.viewed_fan_mode = PowerMode::Custom;
@@ -4061,6 +4118,26 @@ fn spawn_notify_dgpu_later(
         });
 }
 
+/// Builds the list of `(PowerLimitSpec, value)` pairs needed to mirror a non-Custom BIOS power
+/// mode's limits (Quiet / Balanced / Performance) inside Custom mode when enabling Fan Full Speed.
+fn build_mode_limit_overrides(
+    specs: &[PowerLimitSpec],
+    presets: &BiosModePresets,
+    mode: PowerMode,
+) -> Vec<(PowerLimitSpec, u32)> {
+    let Some(mode_map) = presets.for_mode(mode) else {
+        return Vec::new();
+    };
+    specs
+        .iter()
+        .filter_map(|spec| {
+            mode_map
+                .get(&spec.id)
+                .map(|&val| (spec.clone(), spec.snap_value(val)))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4075,5 +4152,48 @@ mod tests {
         assert!(!should_eject_dgpu(Some(GpuWorkingMode::Hybrid), true));
         assert!(!should_eject_dgpu(Some(GpuWorkingMode::DGpuOnly), false));
         assert!(!should_eject_dgpu(None, false));
+    }
+
+    #[test]
+    fn mode_limit_overrides_preserve_active_bios_mode_limits() {
+        let specs = vec![
+            PowerLimitSpec {
+                id: 0x0101_FF00,
+                name: "CPU PL2".into(),
+                unit: "W",
+                min: 45,
+                max: 100,
+                step: 1,
+                default_value: 54,
+                current_value: 65,
+            },
+            PowerLimitSpec {
+                id: 0x0202_FF00,
+                name: "GPU cTGP".into(),
+                unit: "W",
+                min: 60,
+                max: 115,
+                step: 1,
+                default_value: 60,
+                current_value: 70,
+            },
+        ];
+        let mut presets = BiosModePresets::default();
+        presets.quiet.insert(0x0101_FF00, 50);
+        presets.quiet.insert(0x0202_FF00, 60);
+        presets.performance.insert(0x0101_FF00, 100);
+        presets.performance.insert(0x0202_FF00, 90);
+
+        let perf = build_mode_limit_overrides(&specs, &presets, PowerMode::Performance);
+        assert_eq!(perf.len(), 2);
+        assert_eq!(perf[0].1, 100);
+        assert_eq!(perf[1].1, 90);
+
+        let quiet = build_mode_limit_overrides(&specs, &presets, PowerMode::Quiet);
+        assert_eq!(quiet.len(), 2);
+        assert_eq!(quiet[0].1, 50);
+        assert_eq!(quiet[1].1, 60);
+
+        assert!(build_mode_limit_overrides(&specs, &presets, PowerMode::Custom).is_empty());
     }
 }

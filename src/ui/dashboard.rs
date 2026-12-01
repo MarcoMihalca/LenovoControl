@@ -1584,14 +1584,14 @@ fn render_igpu_card(
             match dgpu_short {
                 Some(ref name) => {
                     if is_ro() {
-                        format!("Ecranul este conectat direct la {name}")
+                        format!("Ecranul este conectat direct la {name}. iGPU rămâne listat în Windows, dar este inactiv.")
                     } else {
-                        format!("Display is connected directly to {name}")
+                        format!("Display is connected directly to {name}. The iGPU stays listed in Windows but is idle.")
                     }
                 }
                 None => tr(
-                    "Display is connected directly to the dedicated GPU",
-                    "Ecranul este conectat direct la placa video dedicată",
+                    "Display is connected directly to the dedicated GPU. The iGPU stays listed in Windows but is idle.",
+                    "Ecranul este conectat direct la placa video dedicată. iGPU rămâne listat în Windows, dar este inactiv.",
                 )
                 .to_string(),
             }

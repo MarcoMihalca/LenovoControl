@@ -11,8 +11,8 @@ use crate::i18n::{is_ro, tr};
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
     close_icon_button, icon_button, mode_color, status_badge, strong_text, toggle_switch,
-    well_frame, ACCENT_CUSTOM, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN, BG_WELL,
-    BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+    well_frame, ACCENT_CUSTOM, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN,
+    TEXT_MUTED, TEXT_PRIMARY,
 };
 
 #[derive(Debug, Clone)]
@@ -240,26 +240,57 @@ fn render_bios_and_profiles_section(
     );
 
     ui.add_space(7.0);
+    let bios_choice_id = ui.id().with("custom_bios_preset_choice");
+    let mut selected_bios: PowerMode = ui
+        .data(|d| d.get_temp(bios_choice_id))
+        .unwrap_or(PowerMode::Balanced);
+    let bios_label = |m: PowerMode| -> String {
+        if m == PowerMode::Custom {
+            tr("Default Custom (BIOS)", "Default Custom (BIOS)").to_string()
+        } else {
+            format!("{} (BIOS)", m.label())
+        }
+    };
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-        for mode in [
-            PowerMode::Quiet,
-            PowerMode::Balanced,
-            PowerMode::Performance,
-            PowerMode::Custom,
-        ] {
-            let label = if mode == PowerMode::Custom {
-                "Default Custom".to_string()
-            } else {
-                format!("{} {}", tr("Load", "Încarcă"), mode.label())
-            };
-            let tip = bios_mode_preset_tooltip(hw, mode);
-            if icon_button(ui, IconKind::Copy, &label, Some(mode_color(mode)), true)
-                .on_hover_text(tip)
-                .clicked()
-            {
-                actions.push(PowerLimitUiAction::LoadBiosModePreset(mode));
-            }
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+        egui::ComboBox::from_id_salt("custom_bios_baseline_combo")
+            .width(195.0)
+            .selected_text(
+                RichText::new(bios_label(selected_bios))
+                    .size(12.0)
+                    .color(mode_color(selected_bios)),
+            )
+            .show_ui(ui, |ui| {
+                for mode in [
+                    PowerMode::Quiet,
+                    PowerMode::Balanced,
+                    PowerMode::Performance,
+                    PowerMode::Custom,
+                ] {
+                    let resp = ui
+                        .selectable_value(
+                            &mut selected_bios,
+                            mode,
+                            RichText::new(bios_label(mode)).color(mode_color(mode)),
+                        )
+                        .on_hover_text(bios_mode_preset_tooltip(hw, mode));
+                    let _ = resp;
+                }
+            });
+        ui.data_mut(|d| d.insert_temp(bios_choice_id, selected_bios));
+
+        let tip = bios_mode_preset_tooltip(hw, selected_bios);
+        if icon_button(
+            ui,
+            IconKind::Copy,
+            tr("Load Profile", "Încarcă Profil"),
+            Some(mode_color(selected_bios)),
+            true,
+        )
+        .on_hover_text(tip)
+        .clicked()
+        {
+            actions.push(PowerLimitUiAction::LoadBiosModePreset(selected_bios));
         }
     });
 
@@ -305,174 +336,163 @@ fn render_bios_and_profiles_section(
             .color(TEXT_MUTED),
         );
     } else {
+        let saved_choice_id = ui.id().with("custom_saved_preset_choice");
+        let default_name = config
+            .active_preset
+            .clone()
+            .filter(|a| {
+                config
+                    .custom_presets
+                    .iter()
+                    .any(|p| p.name.eq_ignore_ascii_case(a))
+            })
+            .unwrap_or_else(|| config.custom_presets[0].name.clone());
+        let mut selected_name: String = ui
+            .data(|d| d.get_temp::<String>(saved_choice_id))
+            .filter(|n| {
+                config
+                    .custom_presets
+                    .iter()
+                    .any(|p| p.name.eq_ignore_ascii_case(n))
+            })
+            .unwrap_or(default_name);
+
+        let preset_summary = |preset: &crate::config::CustomPreset| -> String {
+            if preset.fan_full_speed {
+                format!("{} lim. · Full Speed", preset.power_limits.len())
+            } else if !preset.power_limits.is_empty() {
+                if is_ro() {
+                    format!("{} lim. · Curbă", preset.power_limits.len())
+                } else {
+                    format!("{} lim. · Curve", preset.power_limits.len())
+                }
+            } else {
+                tr("Curve only", "Doar curbă").to_string()
+            }
+        };
+
+        let selected_preset = config
+            .custom_presets
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&selected_name))
+            .unwrap_or(&config.custom_presets[0]);
+        selected_name = selected_preset.name.clone();
+
+        let is_confirming = pending_delete
+            .as_ref()
+            .is_some_and(|(n, _)| n.eq_ignore_ascii_case(&selected_name));
+
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            for preset in &config.custom_presets {
-                let is_active = config
-                    .active_preset
-                    .as_deref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(&preset.name));
-                let is_confirming = pending_delete
-                    .as_ref()
-                    .is_some_and(|(n, _)| n.eq_ignore_ascii_case(&preset.name));
-                let stroke_col = if is_confirming {
-                    ACCENT_PERFORMANCE
-                } else if is_active {
-                    ACCENT_CUSTOM
-                } else {
-                    BORDER_SUBTLE
-                };
-                let fill_col = if is_active {
-                    Color32::from_rgba_unmultiplied(
-                        ACCENT_CUSTOM.r(),
-                        ACCENT_CUSTOM.g(),
-                        ACCENT_CUSTOM.b(),
-                        22,
+            egui::ComboBox::from_id_salt("custom_saved_profiles_combo")
+                .width(235.0)
+                .selected_text(
+                    RichText::new(format!(
+                        "{} ({})",
+                        selected_preset.name,
+                        preset_summary(selected_preset)
+                    ))
+                    .size(12.0)
+                    .color(TEXT_PRIMARY),
+                )
+                .show_ui(ui, |ui| {
+                    for preset in &config.custom_presets {
+                        let label = format!("{} ({})", preset.name, preset_summary(preset));
+                        if ui
+                            .selectable_value(&mut selected_name, preset.name.clone(), label)
+                            .clicked()
+                        {
+                            pending_delete = None;
+                        }
+                    }
+                });
+            ui.data_mut(|d| d.insert_temp(saved_choice_id, selected_name.clone()));
+
+            if icon_button(
+                ui,
+                IconKind::Copy,
+                tr("Load", "Încarcă"),
+                Some(ACCENT_QUIET),
+                true,
+            )
+            .on_hover_text(tr(
+                "Load profile values into the editor for review before applying.",
+                "Încarcă valorile profilului în editor pentru revizuire înainte de aplicare.",
+            ))
+            .clicked()
+            {
+                pending_delete = None;
+                actions.push(PowerLimitUiAction::LoadSavedPreset {
+                    name: selected_name.clone(),
+                    apply_now: false,
+                });
+            }
+
+            if icon_button(
+                ui,
+                IconKind::Power,
+                tr("Apply", "Aplică"),
+                Some(ACCENT_CUSTOM),
+                on_ac,
+            )
+            .on_hover_text(tr(
+                "Load and immediately apply in Custom Mode (limits + fans).",
+                "Încarcă și aplică imediat în Custom Mode (limite + ventilatoare).",
+            ))
+            .clicked()
+            {
+                pending_delete = None;
+                actions.push(PowerLimitUiAction::LoadSavedPreset {
+                    name: selected_name.clone(),
+                    apply_now: true,
+                });
+            }
+
+            if is_confirming {
+                let confirm_resp = ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(tr("Delete?", "Șterge?"))
+                                .size(11.5)
+                                .strong()
+                                .color(ACCENT_PERFORMANCE),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(
+                            ACCENT_PERFORMANCE.r(),
+                            ACCENT_PERFORMANCE.g(),
+                            ACCENT_PERFORMANCE.b(),
+                            28,
+                        ))
+                        .stroke(Stroke::new(1.0_f32, ACCENT_PERFORMANCE))
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(Vec2::new(0.0, 26.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(tr(
+                        "Click again to confirm deletion.",
+                        "Click din nou pentru a confirma ștergerea.",
+                    ));
+                if confirm_resp.clicked() {
+                    pending_delete = None;
+                    actions.push(PowerLimitUiAction::DeleteSavedPreset {
+                        name: selected_name.clone(),
+                    });
+                }
+            } else {
+                let del_tip = if is_ro() {
+                    format!(
+                        "Șterge profilul '{}' (click x2 pentru confirmare)",
+                        selected_name
                     )
                 } else {
-                    BG_WELL
+                    format!(
+                        "Delete profile '{}' (click twice to confirm)",
+                        selected_name
+                    )
                 };
-
-                Frame::new()
-                    .fill(fill_col)
-                    .stroke(Stroke::new(1.0_f32, stroke_col))
-                    .corner_radius(CornerRadius::same(7))
-                    .inner_margin(Margin::symmetric(9, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let summary = if preset.fan_full_speed {
-                                format!("{} lim. · Full Speed", preset.power_limits.len())
-                            } else if !preset.power_limits.is_empty() {
-                                if is_ro() {
-                                    format!("{} lim. · Curbă", preset.power_limits.len())
-                                } else {
-                                    format!("{} lim. · Curve", preset.power_limits.len())
-                                }
-                            } else {
-                                tr("Curve only", "Doar curbă").to_string()
-                            };
-                            ui.vertical(|ui| {
-                                ui.set_max_width(145.0);
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                ui.add(
-                                    egui::Label::new(strong_text(&preset.name, 12.0, TEXT_PRIMARY))
-                                        .truncate(),
-                                )
-                                .on_hover_text(&preset.name);
-                                ui.label(
-                                    RichText::new(summary)
-                                        .monospace()
-                                        .size(10.0)
-                                        .color(TEXT_MUTED),
-                                );
-                            });
-
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(tr("Load", "Încarcă"))
-                                            .size(11.0)
-                                            .color(ACCENT_QUIET),
-                                    )
-                                    .small(),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(tr(
-                                    "Load profile values into the editor for review before applying.",
-                                    "Încarcă valorile profilului în editor pentru revizuire înainte de aplicare.",
-                                ))
-                                .clicked()
-                            {
-                                pending_delete = None;
-                                actions.push(PowerLimitUiAction::LoadSavedPreset {
-                                    name: preset.name.clone(),
-                                    apply_now: false,
-                                });
-                            }
-
-                            if ui
-                                .add_enabled(
-                                    on_ac,
-                                    egui::Button::new(
-                                        RichText::new(tr("Apply", "Aplică"))
-                                            .size(11.0)
-                                            .strong()
-                                            .color(if on_ac {
-                                                ACCENT_CUSTOM
-                                            } else {
-                                                TEXT_MUTED
-                                            }),
-                                    )
-                                    .small(),
-                                )
-                                .on_hover_cursor(if on_ac {
-                                    egui::CursorIcon::PointingHand
-                                } else {
-                                    egui::CursorIcon::Default
-                                })
-                                .on_hover_text(tr(
-                                    "Load and immediately apply in Custom Mode (limits + fans).",
-                                    "Încarcă și aplică imediat în Custom Mode (limite + ventilatoare).",
-                                ))
-                                .clicked()
-                            {
-                                pending_delete = None;
-                                actions.push(PowerLimitUiAction::LoadSavedPreset {
-                                    name: preset.name.clone(),
-                                    apply_now: true,
-                                });
-                            }
-
-                            ui.add_space(4.0);
-                            if is_confirming {
-                                let confirm_resp = ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(tr("Delete?", "Șterge?"))
-                                                .size(11.0)
-                                                .strong()
-                                                .color(ACCENT_PERFORMANCE),
-                                        )
-                                        .fill(Color32::from_rgba_unmultiplied(
-                                            ACCENT_PERFORMANCE.r(),
-                                            ACCENT_PERFORMANCE.g(),
-                                            ACCENT_PERFORMANCE.b(),
-                                            28,
-                                        ))
-                                        .stroke(Stroke::new(1.0_f32, ACCENT_PERFORMANCE))
-                                        .corner_radius(CornerRadius::same(5))
-                                        .small(),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(tr(
-                                        "Click again to confirm deletion.",
-                                        "Click din nou pentru a confirma ștergerea.",
-                                    ));
-                                if confirm_resp.clicked() {
-                                    pending_delete = None;
-                                    actions.push(PowerLimitUiAction::DeleteSavedPreset {
-                                        name: preset.name.clone(),
-                                    });
-                                }
-                            } else {
-                                let del_tip = if is_ro() {
-                                    format!(
-                                        "Șterge profilul '{}' (click x2 pentru confirmare)",
-                                        preset.name
-                                    )
-                                } else {
-                                    format!(
-                                        "Delete profile '{}' (click twice to confirm)",
-                                        preset.name
-                                    )
-                                };
-                                if close_icon_button(ui, &del_tip).clicked() {
-                                    pending_delete = Some((preset.name.clone(), Instant::now()));
-                                }
-                            }
-                        });
-                    });
+                if close_icon_button(ui, &del_tip).clicked() {
+                    pending_delete = Some((selected_name.clone(), Instant::now()));
+                }
             }
         });
     }

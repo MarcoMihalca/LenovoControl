@@ -441,9 +441,9 @@ pub fn render_hardware_tab(
                                     .to_string(),
                                     GpuWorkingMode::DGpuOnly => {
                                         if is_ro() {
-                                            format!("dGPU Only (MUX): conectează ecranul laptopului direct la {dgpu_tip_target} (necesită repornirea Windows).")
+                                            format!("dGPU Only (MUX): conectează ecranul laptopului direct la {dgpu_tip_target} (necesită repornirea Windows). GPU-ul integrat rămâne listat în Windows (Task Manager / Device Manager), dar este inactiv; doar setarea \"Discrete Graphics\" din BIOS îl ascunde complet.")
                                         } else {
-                                            format!("dGPU Only (MUX): connects the laptop display directly to {dgpu_tip_target} (requires a Windows restart).")
+                                            format!("dGPU Only (MUX): connects the laptop display directly to {dgpu_tip_target} (requires a Windows restart). The integrated GPU stays listed in Windows (Task Manager / Device Manager) but sits idle; only the BIOS \"Discrete Graphics\" setting hides it completely.")
                                         }
                                     }
                                 };

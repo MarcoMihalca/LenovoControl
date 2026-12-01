@@ -873,44 +873,78 @@ fn render_custom_mode_footer(
 
     // Compact BIOS preset loader in a single well_frame strip
     well_frame().show(ui, |ui| {
+        let fan_bios_choice_id = ui.id().with("fans_bios_preset_choice");
+        let mut selected_mode: PowerMode = ui
+            .data(|d| d.get_temp(fan_bios_choice_id))
+            .unwrap_or(PowerMode::Balanced);
+        let mode_display = |m: PowerMode| -> String {
+            if m == PowerMode::Custom {
+                tr("Default Custom (BIOS)", "Default Custom (BIOS)").to_string()
+            } else {
+                format!("{} (BIOS)", m.label())
+            }
+        };
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.x = 8.0;
             ui.add_space(2.0);
             draw_icon(ui, IconKind::Copy, 13.0, TEXT_MUTED);
             ui.label(
-                RichText::new(tr("Load BIOS base:", "Încarcă bază BIOS:"))
+                RichText::new(tr("Load BIOS profile:", "Încarcă profil BIOS:"))
                     .size(11.5)
                     .color(TEXT_MUTED),
             );
-            for mode in [PowerMode::Quiet, PowerMode::Balanced, PowerMode::Performance] {
-                let col = mode_color(mode);
-                let tip = if is_ro() {
-                    format!(
-                        "Încarcă în Custom Mode curba de ventilatoare și limitele BIOS din '{}'.",
-                        mode.label()
+            egui::ComboBox::from_id_salt("fans_bios_baseline_combo")
+                .width(185.0)
+                .selected_text(
+                    RichText::new(mode_display(selected_mode))
+                        .size(11.5)
+                        .color(mode_color(selected_mode)),
+                )
+                .show_ui(ui, |ui| {
+                    for mode in [
+                        PowerMode::Quiet,
+                        PowerMode::Balanced,
+                        PowerMode::Performance,
+                        PowerMode::Custom,
+                    ] {
+                        ui.selectable_value(
+                            &mut selected_mode,
+                            mode,
+                            RichText::new(mode_display(mode)).color(mode_color(mode)),
+                        );
+                    }
+                });
+            ui.data_mut(|d| d.insert_temp(fan_bios_choice_id, selected_mode));
+
+            let col = mode_color(selected_mode);
+            let tip = if is_ro() {
+                format!(
+                    "Încarcă în Custom Mode curba de ventilatoare și limitele BIOS din '{}'.",
+                    mode_display(selected_mode)
+                )
+            } else {
+                format!(
+                    "Load the fan curve and BIOS limits from '{}' into Custom Mode.",
+                    mode_display(selected_mode)
+                )
+            };
+            let btn = ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(tr("Load", "Încarcă")).size(11.5).color(col),
                     )
-                } else {
-                    format!(
-                        "Load the fan curve and BIOS limits from '{}' into Custom Mode.",
-                        mode.label()
-                    )
-                };
-                let btn = ui
-                    .add(
-                        egui::Button::new(RichText::new(mode.label()).size(11.5).color(col))
-                            .fill(Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 18))
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 95),
-                            ))
-                            .corner_radius(CornerRadius::same(5))
-                            .min_size(Vec2::new(0.0, 24.0)),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(tip);
-                if btn.clicked() {
-                    actions.push(FanUiAction::LoadBiosModePreset(mode));
-                }
+                    .fill(Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 18))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 95),
+                    ))
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(Vec2::new(0.0, 24.0)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            if btn.clicked() {
+                actions.push(FanUiAction::LoadBiosModePreset(selected_mode));
             }
         });
     });
