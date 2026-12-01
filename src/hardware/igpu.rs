@@ -1,10 +1,16 @@
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::mem::size_of;
+use std::ptr;
 use std::time::{Duration, Instant};
 
-use windows::core::PCWSTR;
+use windows::core::{PCSTR, PCWSTR};
+use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
@@ -26,24 +32,28 @@ pub struct IgpuTelemetry {
     pub dedicated_total_mb: Option<u64>,
     pub shared_used_mb: Option<u64>,
     pub shared_total_mb: Option<u64>,
+    pub power_watts: Option<f32>,
     pub temp_c: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
 struct IgpuAdapterInfo {
     name: String,
+    vendor_id: u32,
     luid_str: String,
     dedicated_total_mb: u64,
     shared_total_mb: u64,
 }
 
-/// Persistent Win32 PDH query handle for low-overhead (<1ms) live iGPU utilization & VRAM polling.
+/// Persistent Win32 PDH query handle for low-overhead (<1ms) live iGPU utilization & VRAM polling,
+/// paired with optional AMD ADLX (`amdadlx64.dll`) power/temperature telemetry on AMD iGPUs.
 pub struct IgpuMonitor {
     adapter: Option<IgpuAdapterInfo>,
     query: isize,
     engine_counter: isize,
     dedicated_counter: isize,
     shared_counter: isize,
+    adlx: Option<AdlxIgpuMonitor>,
     last_init_attempt: Option<Instant>,
 }
 
@@ -55,6 +65,7 @@ impl IgpuMonitor {
             engine_counter: 0,
             dedicated_counter: 0,
             shared_counter: 0,
+            adlx: None,
             last_init_attempt: None,
         };
         mon.try_init();
@@ -96,6 +107,9 @@ impl IgpuMonitor {
             let _ = PdhAddEnglishCounterW(query, PCWSTR(shr_path.as_ptr()), 0, &mut shr_c);
             let _ = PdhCollectQueryData(query);
 
+            if info.vendor_id == 0x1002 && self.adlx.is_none() {
+                self.adlx = AdlxIgpuMonitor::try_open();
+            }
             self.adapter = Some(info);
             self.query = query;
             self.engine_counter = eng_c;
@@ -136,6 +150,12 @@ impl IgpuMonitor {
             }
         }
 
+        let (power_watts, adlx_temp) = self
+            .adlx
+            .as_ref()
+            .map(AdlxIgpuMonitor::sample)
+            .unwrap_or((None, None));
+
         IgpuTelemetry {
             available: true,
             name: Some(info.name.clone()),
@@ -144,7 +164,8 @@ impl IgpuMonitor {
             dedicated_total_mb: Some(info.dedicated_total_mb),
             shared_used_mb: shr_used_mb,
             shared_total_mb: Some(info.shared_total_mb),
-            temp_c: igpu_temp_c,
+            power_watts,
+            temp_c: igpu_temp_c.or(adlx_temp),
         }
     }
 }
@@ -208,6 +229,7 @@ fn discover_igpu_dxgi() -> Option<IgpuAdapterInfo> {
                 } else {
                     name
                 },
+                vendor_id: desc.VendorId,
                 luid_str,
                 dedicated_total_mb: (desc.DedicatedVideoMemory as u64) / (1024 * 1024),
                 shared_total_mb: (desc.SharedSystemMemory as u64) / (1024 * 1024),
@@ -296,6 +318,307 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+// ---------------------------------------------------------------------------
+// AMD ADLX (amdadlx64.dll) minimal C ABI bindings for integrated GPU power/temp
+// Official SDK headers: GPUOpen-LibrariesAndSDKs/ADLX (ADLX.h, ISystem.h, IPerformanceMonitoring.h)
+// ---------------------------------------------------------------------------
+
+const ADLX_OK: i32 = 0;
+const ADLX_ALREADY_INITIALIZED: i32 = 1;
+const ADLX_GPUTYPE_INTEGRATED: i32 = 1;
+
+type AdlxQueryFullVersionFn = unsafe extern "C" fn(*mut u64) -> i32;
+type AdlxInitializeFn = unsafe extern "C" fn(u64, *mut *mut AdlxSystem) -> i32;
+type AdlxTerminateFn = unsafe extern "C" fn() -> i32;
+
+#[repr(C)]
+struct AdlxSystem {
+    vtbl: *const AdlxSystemVtbl,
+}
+
+#[repr(C)]
+struct AdlxSystemVtbl {
+    _get_hybrid_graphics_type: *const c_void, // 0
+    get_gpus: unsafe extern "system" fn(*mut AdlxSystem, *mut *mut AdlxGpuList) -> i32, // 1
+    _query_interface: *const c_void,          // 2
+    _get_displays_services: *const c_void,    // 3
+    _get_desktops_services: *const c_void,    // 4
+    _get_gpus_changed_handling: *const c_void, // 5
+    _enable_log: *const c_void,               // 6
+    _get_3d_settings_services: *const c_void, // 7
+    _get_gpu_tuning_services: *const c_void,  // 8
+    get_performance_monitoring_services:
+        unsafe extern "system" fn(*mut AdlxSystem, *mut *mut AdlxPerfServices) -> i32, // 9
+}
+
+#[repr(C)]
+struct AdlxGpuList {
+    vtbl: *const AdlxGpuListVtbl,
+}
+
+#[repr(C)]
+struct AdlxGpuListVtbl {
+    _acquire: *const c_void,                                              // 0
+    release: unsafe extern "system" fn(*mut AdlxGpuList) -> i32,          // 1
+    _query_interface: *const c_void,                                      // 2
+    size: unsafe extern "system" fn(*mut AdlxGpuList) -> u32,             // 3
+    _empty: *const c_void,                                                // 4
+    _begin: *const c_void,                                                // 5
+    _end: *const c_void,                                                  // 6
+    _at: *const c_void,                                                   // 7
+    _clear: *const c_void,                                                // 8
+    _remove_back: *const c_void,                                          // 9
+    _add_back: *const c_void,                                             // 10
+    at_gpu_list: unsafe extern "system" fn(*mut AdlxGpuList, u32, *mut *mut AdlxGpu) -> i32, // 11
+}
+
+#[repr(C)]
+struct AdlxGpu {
+    vtbl: *const AdlxGpuVtbl,
+}
+
+#[repr(C)]
+struct AdlxGpuVtbl {
+    _acquire: *const c_void,                                     // 0
+    release: unsafe extern "system" fn(*mut AdlxGpu) -> i32,     // 1
+    _query_interface: *const c_void,                             // 2
+    _vendor_id: *const c_void,                                   // 3
+    _asic_family_type: *const c_void,                            // 4
+    gpu_type: unsafe extern "system" fn(*mut AdlxGpu, *mut i32) -> i32, // 5
+}
+
+#[repr(C)]
+struct AdlxPerfServices {
+    vtbl: *const AdlxPerfServicesVtbl,
+}
+
+#[repr(C)]
+struct AdlxPerfServicesVtbl {
+    _acquire: *const c_void,                                           // 0
+    release: unsafe extern "system" fn(*mut AdlxPerfServices) -> i32,  // 1
+    _query_interface: *const c_void,                                   // 2
+    _reserved_3_to_17: [*const c_void; 15],                            // 3..=17
+    get_current_gpu_metrics: unsafe extern "system" fn(
+        *mut AdlxPerfServices,
+        *mut AdlxGpu,
+        *mut *mut AdlxGpuMetrics,
+    ) -> i32, // 18
+}
+
+#[repr(C)]
+struct AdlxGpuMetrics {
+    vtbl: *const AdlxGpuMetricsVtbl,
+}
+
+#[repr(C)]
+struct AdlxGpuMetricsVtbl {
+    _acquire: *const c_void,                                            // 0
+    release: unsafe extern "system" fn(*mut AdlxGpuMetrics) -> i32,     // 1
+    _query_interface: *const c_void,                                    // 2
+    _timestamp: *const c_void,                                          // 3
+    _gpu_usage: *const c_void,                                          // 4
+    _gpu_clock_speed: *const c_void,                                    // 5
+    _gpu_vram_clock_speed: *const c_void,                               // 6
+    gpu_temperature: unsafe extern "system" fn(*mut AdlxGpuMetrics, *mut f64) -> i32, // 7
+    _gpu_hotspot_temperature: *const c_void,                            // 8
+    gpu_power: unsafe extern "system" fn(*mut AdlxGpuMetrics, *mut f64) -> i32, // 9
+    gpu_total_board_power: unsafe extern "system" fn(*mut AdlxGpuMetrics, *mut f64) -> i32, // 10
+}
+
+struct AdlxIgpuMonitor {
+    hmod: HMODULE,
+    terminate_fn: AdlxTerminateFn,
+    perf: *mut AdlxPerfServices,
+    gpu: *mut AdlxGpu,
+}
+
+// SAFETY: AdlxIgpuMonitor is owned exclusively by IgpuMonitor on the single telemetry polling thread.
+unsafe impl Send for AdlxIgpuMonitor {}
+
+impl AdlxIgpuMonitor {
+    fn try_open() -> Option<Self> {
+        unsafe {
+            let dll_w = to_wide_null("amdadlx64.dll");
+            let hmod = LoadLibraryExW(PCWSTR(dll_w.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                .ok()?;
+            if hmod.is_invalid() {
+                return None;
+            }
+
+            let query_ver: AdlxQueryFullVersionFn = std::mem::transmute(
+                GetProcAddress(hmod, PCSTR(c"ADLXQueryFullVersion".as_ptr() as *const u8))
+                    .or_else(|| {
+                        let _ = FreeLibrary(hmod);
+                        None
+                    })?,
+            );
+            let init_fn: AdlxInitializeFn = std::mem::transmute(
+                GetProcAddress(hmod, PCSTR(c"ADLXInitialize".as_ptr() as *const u8)).or_else(
+                    || {
+                        let _ = FreeLibrary(hmod);
+                        None
+                    },
+                )?,
+            );
+            let terminate_fn: AdlxTerminateFn = std::mem::transmute(
+                GetProcAddress(hmod, PCSTR(c"ADLXTerminate".as_ptr() as *const u8)).or_else(
+                    || {
+                        let _ = FreeLibrary(hmod);
+                        None
+                    },
+                )?,
+            );
+
+            let mut full_ver: u64 = 0;
+            let qrc = query_ver(&mut full_ver);
+            if qrc != ADLX_OK || full_ver == 0 {
+                tracing::debug!("ADLXQueryFullVersion failed: rc={qrc}, ver={full_ver}");
+                let _ = FreeLibrary(hmod);
+                return None;
+            }
+
+            let mut sys: *mut AdlxSystem = ptr::null_mut();
+            let mut init_rc = init_fn(full_ver, &mut sys);
+            if (init_rc != ADLX_OK && init_rc != ADLX_ALREADY_INITIALIZED) || sys.is_null() {
+                if let Some(compat_ptr) = GetProcAddress(
+                    hmod,
+                    PCSTR(c"ADLXInitializeWithIncompatibleDriver".as_ptr() as *const u8),
+                ) {
+                    let compat_fn: AdlxInitializeFn = std::mem::transmute(compat_ptr);
+                    init_rc = compat_fn(full_ver, &mut sys);
+                }
+            }
+            if (init_rc != ADLX_OK && init_rc != ADLX_ALREADY_INITIALIZED) || sys.is_null() {
+                tracing::debug!("ADLXInitialize failed: rc={init_rc}, ver=0x{full_ver:X}");
+                let _ = FreeLibrary(hmod);
+                return None;
+            }
+
+            let mut gpu_list: *mut AdlxGpuList = ptr::null_mut();
+            if ((*(*sys).vtbl).get_gpus)(sys, &mut gpu_list) != ADLX_OK || gpu_list.is_null() {
+                let _ = terminate_fn();
+                let _ = FreeLibrary(hmod);
+                return None;
+            }
+
+            let count = ((*(*gpu_list).vtbl).size)(gpu_list);
+            let mut chosen: *mut AdlxGpu = ptr::null_mut();
+            let mut fallback: *mut AdlxGpu = ptr::null_mut();
+            for i in 0..count {
+                let mut item: *mut AdlxGpu = ptr::null_mut();
+                let at_rc = ((*(*gpu_list).vtbl).at_gpu_list)(gpu_list, i, &mut item);
+                if at_rc == ADLX_OK && !item.is_null() {
+                    let mut gtype: i32 = 0;
+                    let gt_rc = ((*(*item).vtbl).gpu_type)(item, &mut gtype);
+                    if gt_rc == ADLX_OK && gtype == ADLX_GPUTYPE_INTEGRATED {
+                        chosen = item;
+                        break;
+                    }
+                    if fallback.is_null() && count == 1 {
+                        fallback = item;
+                    } else {
+                        ((*(*item).vtbl).release)(item);
+                    }
+                }
+            }
+            ((*(*gpu_list).vtbl).release)(gpu_list);
+
+            if chosen.is_null() {
+                chosen = fallback;
+            } else if !fallback.is_null() {
+                ((*(*fallback).vtbl).release)(fallback);
+            }
+
+            if chosen.is_null() {
+                let _ = terminate_fn();
+                let _ = FreeLibrary(hmod);
+                return None;
+            }
+
+            let mut perf: *mut AdlxPerfServices = ptr::null_mut();
+            let perf_rc = ((*(*sys).vtbl).get_performance_monitoring_services)(sys, &mut perf);
+            if perf_rc != ADLX_OK || perf.is_null() {
+                ((*(*chosen).vtbl).release)(chosen);
+                let _ = terminate_fn();
+                let _ = FreeLibrary(hmod);
+                return None;
+            }
+
+            Some(Self {
+                hmod,
+                terminate_fn,
+                perf,
+                gpu: chosen,
+            })
+        }
+    }
+
+    fn sample(&self) -> (Option<f32>, Option<u32>) {
+        unsafe {
+            let mut metrics: *mut AdlxGpuMetrics = ptr::null_mut();
+            let rc = ((*(*self.perf).vtbl).get_current_gpu_metrics)(
+                self.perf,
+                self.gpu,
+                &mut metrics,
+            );
+            if rc != ADLX_OK || metrics.is_null() {
+                return (None, None);
+            }
+
+            let mut watts: Option<f32> = None;
+            let mut pwr = 0.0_f64;
+            if ((*(*metrics).vtbl).gpu_power)(metrics, &mut pwr) == ADLX_OK
+                && pwr.is_finite()
+                && (0.0..=500.0).contains(&pwr)
+            {
+                watts = Some(pwr as f32);
+            }
+            if watts.is_none_or(|w| w <= 0.0) {
+                let mut tbp = 0.0_f64;
+                if ((*(*metrics).vtbl).gpu_total_board_power)(metrics, &mut tbp) == ADLX_OK
+                    && tbp.is_finite()
+                    && (0.0..=500.0).contains(&tbp)
+                    && tbp > 0.0
+                {
+                    watts = Some(tbp as f32);
+                }
+            }
+
+            let mut temp_c = None;
+            let mut t = 0.0_f64;
+            if ((*(*metrics).vtbl).gpu_temperature)(metrics, &mut t) == ADLX_OK
+                && t.is_finite()
+                && (1.0..=150.0).contains(&t)
+            {
+                temp_c = Some(t.round() as u32);
+            }
+
+            ((*(*metrics).vtbl).release)(metrics);
+            (watts, temp_c)
+        }
+    }
+}
+
+impl Drop for AdlxIgpuMonitor {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.gpu.is_null() {
+                ((*(*self.gpu).vtbl).release)(self.gpu);
+                self.gpu = ptr::null_mut();
+            }
+            if !self.perf.is_null() {
+                ((*(*self.perf).vtbl).release)(self.perf);
+                self.perf = ptr::null_mut();
+            }
+            let _ = (self.terminate_fn)();
+            if !self.hmod.is_invalid() {
+                let _ = FreeLibrary(self.hmod);
+                self.hmod = HMODULE::default();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,5 +642,18 @@ mod tests {
         // 3D sum = 20.0, VideoDecode = 31.0 -> max = 31.0
         assert!((aggregate_gpu_engine_utilization(&samples) - 31.0).abs() < 0.01);
         assert_eq!(aggregate_gpu_engine_utilization(&[]), 0.0);
+    }
+
+    #[test]
+    fn adlx_probe_is_safe_and_non_crashing() {
+        if let Some(adlx) = AdlxIgpuMonitor::try_open() {
+            let (watts, temp) = adlx.sample();
+            if let Some(w) = watts {
+                assert!((0.0..=500.0).contains(&w));
+            }
+            if let Some(t) = temp {
+                assert!((1..=150).contains(&t));
+            }
+        }
     }
 }

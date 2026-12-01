@@ -1509,6 +1509,10 @@ fn render_igpu_card(
             (Some(u), _) => format!("VRAM {u} MB"),
             _ => "VRAM —".into(),
         };
+        let pwr_prefix = igpu
+            .power_watts
+            .map(|w| format!("{w:.1} W{sep}"))
+            .unwrap_or_default();
         let shared_str = igpu
             .shared_used_mb
             .map(|s| format!("{sep}{} {s} MB", tr("Shared", "Partajat")))
@@ -1522,7 +1526,7 @@ fn render_igpu_card(
                 ui.add_space(4.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("{vram_str}{shared_str}"))
+                        RichText::new(format!("{pwr_prefix}{vram_str}{shared_str}"))
                             .monospace()
                             .size(11.5)
                             .color(TEXT_MUTED),
@@ -1547,7 +1551,7 @@ fn render_igpu_card(
                 value_text: format!("{vram_pct:.0}%"),
             },
         );
-        let tip = format!("iGPU: {util:.1}%   ·   {vram_str} ({vram_pct:.0}%){shared_str}");
+        let tip = format!("iGPU: {util:.1}%   ·   {pwr_prefix}{vram_str} ({vram_pct:.0}%){shared_str}");
         render_card_graph(
             ui,
             slot,
