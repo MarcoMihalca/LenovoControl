@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use egui::{
     Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Pos2, Rect, RichText, Sense, Stroke,
     Ui, Vec2, ViewportCommand,
@@ -26,7 +26,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::automation::ai_engine::{self, AiEngineHandle};
 use crate::automation::autostart::{self, AutostartMode};
-use crate::config::{AppConfig, CustomPreset};
+use crate::automation::{AutomationCapabilities, AutomationSummary};
+use crate::config::{AppConfig, AutomationConfig, CustomPreset};
 use crate::hardware::compatibility::SupportTier;
 use crate::hardware::events::{spawn_event_watchers, HardwareEvent};
 use crate::hardware::fan::FanCurve;
@@ -97,6 +98,15 @@ enum Tab {
     Automation,
 }
 
+enum UiHardwareNotification {
+    Raw(HardwareEvent),
+    PowerSourceHandled {
+        on_ac: bool,
+        summary: Option<AutomationSummary>,
+        fallback_mode: Option<PowerMode>,
+    },
+}
+
 pub struct LoqApp {
     tab: Tab,
     hw: Arc<HardwareController>,
@@ -112,7 +122,9 @@ pub struct LoqApp {
     dgpu_action_rx: Receiver<(String, bool)>,
     gpu_mode_tx: Sender<GpuWorkingMode>,
     gpu_mode_rx: Receiver<GpuWorkingMode>,
-    event_rx: Receiver<HardwareEvent>,
+    event_rx: Receiver<UiHardwareNotification>,
+    shared_automation_cfg: Arc<RwLock<AutomationConfig>>,
+    shared_automation_caps: Arc<RwLock<AutomationCapabilities>>,
     tray_rx: Receiver<TrayUiNotification>,
     refresh_tx: Sender<FullHardwareSnapshot>,
     refresh_rx: Receiver<FullHardwareSnapshot>,
@@ -228,15 +240,19 @@ impl LoqApp {
 
         // Spawn event watchers AFTER startup automation completes so initial mode changes never
         // emit a spurious "Fn+Q detectat" toast on launch.
-        let (evt_tx, event_rx) = unbounded();
+        let (raw_evt_tx, raw_evt_rx) = unbounded();
         let _evt_handles = spawn_event_watchers(
-            evt_tx,
+            raw_evt_tx,
             cc.egui_ctx.clone(),
             Arc::clone(&window_visible),
             Arc::clone(&stop_flag),
         );
 
         let shared_power_mode = Arc::new(RwLock::new(snap.gamezone_state.power_mode));
+        let shared_automation_cfg = Arc::new(RwLock::new(config.automation.clone()));
+        let shared_automation_caps = Arc::new(RwLock::new(AutomationCapabilities::from_snapshot(
+            &snap,
+        )));
         let cool_shutdown_state = Arc::new(RwLock::new(None));
         let cool_shutdown_default_mins =
             Arc::new(AtomicU64::new(config.ui.cool_shutdown_minutes_clamped()));
@@ -261,6 +277,118 @@ impl LoqApp {
         let dgpu_eject_gen = Arc::new(AtomicU64::new(0));
         let (dgpu_action_tx, dgpu_action_rx) = unbounded();
         let (gpu_mode_tx, gpu_mode_rx) = unbounded();
+
+        // Dedicated background automation dispatcher: processes AC/DC automation rules,
+        // battery-safe power mode fallback, dGPU eject/notify, and Fn+Q AI Engine sync
+        // immediately — even while the eframe UI window is hidden in the system tray!
+        let (ui_evt_tx, event_rx) = unbounded();
+        {
+            let hw_bg = Arc::clone(&hw);
+            let cfg_bg = Arc::clone(&shared_automation_cfg);
+            let caps_bg = Arc::clone(&shared_automation_caps);
+            let power_mode_bg = Arc::clone(&shared_power_mode);
+            let ai_bg = ai_engine.clone();
+            let eject_gen_bg = Arc::clone(&dgpu_eject_gen);
+            let nvml_paused_bg = Arc::clone(&dgpu_nvml_paused);
+            let force_refresh_bg = Arc::clone(&dgpu_force_refresh);
+            let dgpu_action_bg = dgpu_action_tx.clone();
+            let stop_bg = Arc::clone(&stop_flag);
+            let ctx_bg = cc.egui_ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("loq-automation-worker".into())
+                .spawn(move || {
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        match raw_evt_rx.recv_timeout(Duration::from_millis(250)) {
+                            Ok(HardwareEvent::PowerSourceChanged { on_ac }) => {
+                                ai_bg.notify_state_changed();
+                                let caps = caps_bg.read().clone();
+                                let cfg = cfg_bg.read().clone();
+
+                                // LLT PowerStateListener + HybridModeFeature parity:
+                                // on battery in Hybrid-Auto / Hybrid-iGPU Only, run the eject loop;
+                                // otherwise cancel any in-flight eject and notify BIOS after 5s.
+                                let gen = eject_gen_bg.fetch_add(1, Ordering::AcqRel) + 1;
+                                if should_eject_dgpu(caps.gpu_mode, on_ac)
+                                    && crate::hardware::dgpu::is_dgpu_display_interface_available()
+                                {
+                                    spawn_ensure_dgpu_ejected(
+                                        Arc::clone(&hw_bg),
+                                        Arc::clone(&eject_gen_bg),
+                                        gen,
+                                        caps.gpu_mode,
+                                        Arc::clone(&nvml_paused_bg),
+                                        Arc::clone(&force_refresh_bg),
+                                        Arc::clone(&stop_bg),
+                                        dgpu_action_bg.clone(),
+                                        ctx_bg.clone(),
+                                        false,
+                                    );
+                                } else {
+                                    spawn_notify_dgpu_later(
+                                        Arc::clone(&hw_bg),
+                                        Arc::clone(&eject_gen_bg),
+                                        gen,
+                                        Arc::clone(&force_refresh_bg),
+                                        Arc::clone(&stop_bg),
+                                    );
+                                }
+
+                                let summary = crate::automation::apply_power_source_rule_with_caps(
+                                    &cfg, &hw_bg, &caps, on_ac,
+                                );
+                                if let Ok(Some(live_pm)) = hw_bg.get_power_mode_live() {
+                                    *power_mode_bg.write() = Some(live_pm);
+                                    ai_bg.notify_state_changed();
+                                }
+
+                                // Guard against BIOS GetSmartFanMode staying stuck on Custom/Performance on DC
+                                let mut fallback_mode = None;
+                                if !on_ac {
+                                    let live_mode = hw_bg
+                                        .get_power_mode_live()
+                                        .ok()
+                                        .flatten()
+                                        .or(*power_mode_bg.read());
+                                    if let Some(fallback) =
+                                        crate::automation::resolve_battery_fallback_power_mode(
+                                            live_mode,
+                                            false,
+                                            cfg.on_battery.power_mode,
+                                        )
+                                    {
+                                        if let Ok(actual) = hw_bg.set_power_mode(fallback) {
+                                            *power_mode_bg.write() = Some(actual);
+                                            ai_bg.notify_state_changed();
+                                            fallback_mode = Some(actual);
+                                        }
+                                    }
+                                }
+
+                                let _ = ui_evt_tx.send(UiHardwareNotification::PowerSourceHandled {
+                                    on_ac,
+                                    summary,
+                                    fallback_mode,
+                                });
+                                ctx_bg.request_repaint();
+                            }
+                            Ok(HardwareEvent::PowerModeChanged(mode)) => {
+                                *power_mode_bg.write() = Some(mode);
+                                ai_bg.notify_state_changed();
+                                let _ = ui_evt_tx.send(UiHardwareNotification::Raw(
+                                    HardwareEvent::PowerModeChanged(mode),
+                                ));
+                                ctx_bg.request_repaint();
+                            }
+                            Ok(other) => {
+                                let _ = ui_evt_tx.send(UiHardwareNotification::Raw(other));
+                                ctx_bg.request_repaint();
+                            }
+                            Err(RecvTimeoutError::Timeout) => {}
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                });
+        }
 
         let _tray_thread = spawn_tray_thread(TraySpawnConfig {
             ctx: cc.egui_ctx.clone(),
@@ -330,6 +458,8 @@ impl LoqApp {
             gpu_mode_tx,
             gpu_mode_rx,
             event_rx,
+            shared_automation_cfg,
+            shared_automation_caps,
             tray_rx,
             refresh_tx,
             refresh_rx,
@@ -1240,6 +1370,7 @@ impl LoqApp {
             latest_snap = Some(snap);
         }
         if let Some(snap) = latest_snap {
+            *self.shared_automation_caps.write() = AutomationCapabilities::from_snapshot(&snap);
             self.apply_hardware_snapshot(snap);
         }
         while let Ok(specs) = self.specs_rx.try_recv() {
@@ -1255,60 +1386,23 @@ impl LoqApp {
         }
         while let Ok(mode) = self.gpu_mode_rx.try_recv() {
             self.snap.gamezone_state.gpu_mode = Some(mode);
+            self.shared_automation_caps.write().gpu_mode = Some(mode);
         }
 
-        // 1. Hardware events (Fn+Q & AC/DC transition)
-        while let Ok(evt) = self.event_rx.try_recv() {
-            match evt {
-                HardwareEvent::PowerModeChanged(mode) => {
-                    self.snap.gamezone_state.power_mode = Some(mode);
-                    self.viewed_fan_mode = mode;
-                    *self.shared_power_mode.write() = Some(mode);
-                    self.ai_engine.notify_state_changed();
-                    let msg = if is_ro() {
-                        format!("Fn+Q detectat → {}", mode.label())
-                    } else {
-                        format!("Fn+Q detected → {}", mode.label())
-                    };
-                    self.notify(msg, false);
-                }
-                HardwareEvent::PowerSourceChanged { on_ac } => {
+        // 1. Hardware events (Fn+Q & AC/DC transition — automation already ran in background)
+        while let Ok(notif) = self.event_rx.try_recv() {
+            match notif {
+                UiHardwareNotification::PowerSourceHandled {
+                    on_ac,
+                    summary,
+                    fallback_mode,
+                } => {
                     self.snap.on_ac = on_ac;
-                    self.ai_engine.notify_state_changed();
-                    // LLT PowerStateListener + HybridModeFeature parity:
-                    // on battery in Hybrid-Auto / Hybrid-iGPU Only, run the full eject retry loop;
-                    // otherwise cancel any in-flight eject and notify BIOS after 5s.
-                    let gen = self.dgpu_eject_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                    if should_eject_dgpu(self.snap.gamezone_state.gpu_mode, on_ac)
-                        && crate::hardware::dgpu::is_dgpu_display_interface_available()
-                    {
-                        spawn_ensure_dgpu_ejected(
-                            Arc::clone(&self.hw),
-                            Arc::clone(&self.dgpu_eject_gen),
-                            gen,
-                            self.snap.gamezone_state.gpu_mode,
-                            Arc::clone(&self.dgpu_nvml_paused),
-                            Arc::clone(&self.dgpu_force_refresh),
-                            Arc::clone(&self.stop_flag),
-                            self.dgpu_action_tx.clone(),
-                            ctx.clone(),
-                            false,
-                        );
-                    } else {
-                        spawn_notify_dgpu_later(
-                            Arc::clone(&self.hw),
-                            Arc::clone(&self.dgpu_eject_gen),
-                            gen,
-                            Arc::clone(&self.dgpu_force_refresh),
-                            Arc::clone(&self.stop_flag),
-                        );
+                    if let Some(actual) = fallback_mode {
+                        self.snap.gamezone_state.power_mode = Some(actual);
+                        self.viewed_fan_mode = actual;
                     }
-                    if let Some(summary) = crate::automation::apply_power_source_rule(
-                        &self.config.automation,
-                        &self.hw,
-                        &self.snap,
-                        on_ac,
-                    ) {
+                    if let Some(summary) = summary {
                         if summary.errors.is_empty() {
                             let msg = if is_ro() {
                                 format!(
@@ -1341,70 +1435,65 @@ impl LoqApp {
                             self.notify(msg, true);
                         }
                     }
-                    // Guard against BIOS GetSmartFanMode staying stuck on Custom/Performance on DC
-                    if !on_ac {
-                        let live_mode = self
-                            .hw
-                            .get_power_mode_live()
-                            .ok()
-                            .flatten()
-                            .or(self.snap.gamezone_state.power_mode);
-                        if let Some(fallback) =
-                            crate::automation::resolve_battery_fallback_power_mode(
-                                live_mode,
-                                false,
-                                self.config.automation.on_battery.power_mode,
-                            )
-                        {
-                            if let Ok(actual) = self.hw.set_power_mode(fallback) {
-                                self.snap.gamezone_state.power_mode = Some(actual);
-                                self.viewed_fan_mode = actual;
-                                *self.shared_power_mode.write() = Some(actual);
-                                self.ai_engine.notify_state_changed();
-                            }
-                        }
-                    }
                     self.request_async_refresh(ctx);
                 }
-                HardwareEvent::KeyboardBacklightChanged(state) => {
-                    self.snap.keyboard_backlight.supported = true;
-                    self.snap.keyboard_backlight.state = Some(state);
-                }
-                HardwareEvent::KeyboardBacklightRefreshNeeded => {
-                    let info = self.hw.get_keyboard_backlight_live();
-                    if info.supported {
-                        self.snap.keyboard_backlight = info;
+                UiHardwareNotification::Raw(evt) => match evt {
+                    HardwareEvent::PowerModeChanged(mode) => {
+                        self.snap.gamezone_state.power_mode = Some(mode);
+                        self.viewed_fan_mode = mode;
+                        *self.shared_power_mode.write() = Some(mode);
+                        self.ai_engine.notify_state_changed();
+                        let msg = if is_ro() {
+                            format!("Fn+Q detectat → {}", mode.label())
+                        } else {
+                            format!("Fn+Q detected → {}", mode.label())
+                        };
+                        self.notify(msg, false);
                     }
-                }
-                HardwareEvent::FnLockChanged(locked) => {
-                    self.snap.energy_state.fn_lock = Some(locked);
-                }
-                HardwareEvent::TouchpadLockRefreshNeeded => {
-                    if let Some(locked) = self.hw.get_touchpad_lock_live() {
-                        self.snap.gamezone_state.touchpad_locked = locked;
+                    HardwareEvent::PowerSourceChanged { on_ac } => {
+                        self.snap.on_ac = on_ac;
+                        self.request_async_refresh(ctx);
                     }
-                }
-                HardwareEvent::DisplaySettingsChanged => {
-                    if let Ok(info) = crate::hardware::display::get_display_info() {
-                        self.snap.display = info;
-                    }
-                }
-                HardwareEvent::LiveControlsSynced {
-                    energy,
-                    display,
-                    keyboard,
-                } => {
-                    if let Some(e) = energy {
-                        self.snap.energy_state = e;
-                    }
-                    if let Some(d) = display {
-                        self.snap.display = d;
-                    }
-                    if let Some(kb) = keyboard {
+                    HardwareEvent::KeyboardBacklightChanged(state) => {
                         self.snap.keyboard_backlight.supported = true;
-                        self.snap.keyboard_backlight.state = Some(kb);
+                        self.snap.keyboard_backlight.state = Some(state);
                     }
-                }
+                    HardwareEvent::KeyboardBacklightRefreshNeeded => {
+                        let info = self.hw.get_keyboard_backlight_live();
+                        if info.supported {
+                            self.snap.keyboard_backlight = info;
+                        }
+                    }
+                    HardwareEvent::FnLockChanged(locked) => {
+                        self.snap.energy_state.fn_lock = Some(locked);
+                    }
+                    HardwareEvent::TouchpadLockRefreshNeeded => {
+                        if let Some(locked) = self.hw.get_touchpad_lock_live() {
+                            self.snap.gamezone_state.touchpad_locked = locked;
+                        }
+                    }
+                    HardwareEvent::DisplaySettingsChanged => {
+                        if let Ok(info) = crate::hardware::display::get_display_info() {
+                            self.snap.display = info;
+                        }
+                    }
+                    HardwareEvent::LiveControlsSynced {
+                        energy,
+                        display,
+                        keyboard,
+                    } => {
+                        if let Some(e) = energy {
+                            self.snap.energy_state = e;
+                        }
+                        if let Some(d) = display {
+                            self.snap.display = d;
+                        }
+                        if let Some(kb) = keyboard {
+                            self.snap.keyboard_backlight.supported = true;
+                            self.snap.keyboard_backlight.state = Some(kb);
+                        }
+                    }
+                },
             }
         }
 
@@ -2895,6 +2984,7 @@ impl eframe::App for LoqApp {
                                 diag_view,
                                 &mut actions,
                             );
+                            *self.shared_automation_cfg.write() = self.config.automation.clone();
                             for act in actions {
                                 match act {
                                     AutomationUiAction::SaveConfig => match self.config.save() {
@@ -3109,6 +3199,7 @@ impl eframe::App for LoqApp {
                             match self.hw.set_gpu_mode(target_mode) {
                                 Ok(actual) => {
                                     self.snap.gamezone_state.gpu_mode = Some(actual);
+                                    self.shared_automation_caps.write().gpu_mode = Some(actual);
                                     let msg = if is_ro() {
                                         format!(
                                             "Mod GPU setat la '{}' — repornește Windows pentru aplicare.",

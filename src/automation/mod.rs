@@ -54,18 +54,51 @@ pub fn select_rule(
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AutomationCapabilities {
+    pub full_speed_supported: bool,
+    pub smart_fan_supported: bool,
+    pub overdrive_supported: bool,
+    pub keyboard_backlight_supported: bool,
+    pub supported_refresh_rates: Vec<u32>,
+    pub gpu_mode: Option<crate::hardware::gamezone::GpuWorkingMode>,
+}
+
+impl AutomationCapabilities {
+    pub fn from_snapshot(snap: &FullHardwareSnapshot) -> Self {
+        Self {
+            full_speed_supported: snap.capabilities.has_other_method
+                || snap.gamezone_caps.fan_cooling_supported,
+            smart_fan_supported: snap.gamezone_caps.smart_fan_supported,
+            overdrive_supported: snap.gamezone_caps.overdrive_supported,
+            keyboard_backlight_supported: snap.keyboard_backlight.supported,
+            supported_refresh_rates: snap.display.supported_rates.clone(),
+            gpu_mode: snap.gamezone_state.gpu_mode,
+        }
+    }
+}
+
 pub fn apply_power_source_rule(
     cfg: &AutomationConfig,
     hw: &HardwareController,
     snap: &FullHardwareSnapshot,
     on_ac: bool,
 ) -> Option<AutomationSummary> {
+    let caps = AutomationCapabilities::from_snapshot(snap);
+    apply_power_source_rule_with_caps(cfg, hw, &caps, on_ac)
+}
+
+pub fn apply_power_source_rule_with_caps(
+    cfg: &AutomationConfig,
+    hw: &HardwareController,
+    caps: &AutomationCapabilities,
+    on_ac: bool,
+) -> Option<AutomationSummary> {
     let (trigger, rule) = select_rule(cfg, on_ac)?;
     let mut actions = Vec::new();
     let mut errors = Vec::new();
 
-    let fs_supported = snap.capabilities.has_other_method || snap.gamezone_caps.fan_cooling_supported;
-    if rule.disable_full_speed && fs_supported {
+    if rule.disable_full_speed && caps.full_speed_supported {
         match hw.set_fan_full_speed(false) {
             Ok(_) => actions.push(tr("Full Speed -> Off", "Full Speed -> Oprit").into()),
             Err(e) => errors.push(format!("Full Speed: {e}")),
@@ -73,7 +106,7 @@ pub fn apply_power_source_rule(
     }
 
     if let Some(mode) = rule.power_mode {
-        if snap.gamezone_caps.smart_fan_supported {
+        if caps.smart_fan_supported {
             match hw.set_power_mode(mode) {
                 Ok(actual) => actions.push(format!("Power Mode -> {}", actual.label())),
                 Err(e) => errors.push(format!("Power Mode: {e}")),
@@ -82,7 +115,7 @@ pub fn apply_power_source_rule(
     }
 
     if let Some(hz) = rule.refresh_rate_hz {
-        if snap.display.supported_rates.contains(&hz) {
+        if caps.supported_refresh_rates.contains(&hz) {
             match hw.set_refresh_rate(hz) {
                 Ok(()) => actions.push(format!("Refresh Rate -> {hz} Hz")),
                 Err(e) => errors.push(format!("Refresh Rate: {e}")),
@@ -91,7 +124,7 @@ pub fn apply_power_source_rule(
     }
 
     if let Some(od) = rule.overdrive {
-        if snap.gamezone_caps.overdrive_supported {
+        if caps.overdrive_supported {
             match hw.set_overdrive(od) {
                 Ok(()) => actions.push(format!(
                     "Overdrive -> {}",
@@ -107,7 +140,7 @@ pub fn apply_power_source_rule(
     }
 
     if let Some(level) = rule.keyboard_brightness {
-        if snap.keyboard_backlight.supported {
+        if caps.keyboard_backlight_supported {
             let target = crate::hardware::lighting::WhiteKeyboardBacklight::from_level_index(level);
             match hw.set_keyboard_backlight(target) {
                 Ok(actual) => actions.push(format!(
