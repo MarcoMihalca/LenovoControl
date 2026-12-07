@@ -1439,6 +1439,11 @@ impl LoqApp {
                 }
                 UiHardwareNotification::Raw(evt) => match evt {
                     HardwareEvent::PowerModeChanged(mode) => {
+                        self.full_speed_prev_mode = None;
+                        self.full_speed_saved_custom_limits.clear();
+                        if mode != PowerMode::Custom {
+                            self.snap.gamezone_state.fan_full_speed = false;
+                        }
                         self.snap.gamezone_state.power_mode = Some(mode);
                         self.viewed_fan_mode = mode;
                         *self.shared_power_mode.write() = Some(mode);

@@ -300,9 +300,12 @@ impl HardwareController {
                         gz_state.fan2_rpm = f;
                     }
                 }
-                if let Ok(fs) = power_limits::get_fan_full_speed_other(wmi) {
-                    gz_state.fan_full_speed = fs;
-                }
+                let other_fs = power_limits::get_fan_full_speed_other(wmi).ok();
+                gz_state.fan_full_speed = effective_fan_full_speed(
+                    gz_state.power_mode,
+                    other_fs,
+                    gz_state.fan_cooling_boost,
+                );
             }
 
             let (tables, fan_encoding, custom_code, default_curve) =
@@ -400,11 +403,15 @@ impl HardwareController {
 
     pub fn get_fan_full_speed(&self) -> Result<bool, HardwareError> {
         self.with_wmi(|wmi| {
-            if let Ok(fs) = power_limits::get_fan_full_speed_other(wmi) {
-                return Ok(fs);
-            }
             let gz = GameZone::open(wmi)?;
-            Ok(gz.get_fan_cooling_status()?)
+            let power_mode = gz.get_power_mode().ok().and_then(|(_, m)| m);
+            let gamezone_cooling = gz.get_fan_cooling_status().unwrap_or(false);
+            let other_fs = power_limits::get_fan_full_speed_other(wmi).ok();
+            Ok(effective_fan_full_speed(
+                power_mode,
+                other_fs,
+                gamezone_cooling,
+            ))
         })
     }
 
@@ -477,7 +484,8 @@ impl HardwareController {
                         }
                     }
                 }
-                let actual = power_limits::get_fan_full_speed_other(wmi).unwrap_or(enabled);
+                let other_fs = Some(power_limits::get_fan_full_speed_other(wmi).unwrap_or(enabled));
+                let actual = effective_fan_full_speed(final_mode, other_fs, false);
                 return Ok(FanFullSpeedResult {
                     full_speed: actual,
                     power_mode: final_mode,
@@ -1073,6 +1081,21 @@ pub fn build_probe_report() -> String {
     HardwareController::new().build_probe_report()
 }
 
+/// Computes the effective live `fan_full_speed` state.
+/// On Gen 8+ Lenovo BIOSes, `LENOVO_OTHER_METHOD` (`0x04020000`) persists its last Custom-mode
+/// flag in NVRAM even after switching to Quiet / Balanced / Performance, where the EC ignores it.
+/// Therefore `other_full_speed` is only active while `power_mode == Some(PowerMode::Custom)`.
+pub fn effective_fan_full_speed(
+    power_mode: Option<PowerMode>,
+    other_full_speed: Option<bool>,
+    gamezone_cooling: bool,
+) -> bool {
+    match other_full_speed {
+        Some(fs) => (power_mode == Some(PowerMode::Custom) && fs) || gamezone_cooling,
+        None => gamezone_cooling,
+    }
+}
+
 /// Initiates a clean Windows shutdown immediately (used when Cool Shutdown countdown expires).
 pub fn trigger_windows_shutdown() {
     use std::os::windows::process::CommandExt;
@@ -1082,4 +1105,51 @@ pub fn trigger_windows_shutdown() {
         .args(["/s", "/t", "0", "/c", "LOQControl Cool Shutdown"])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_full_speed_ignores_stale_nvram_flag_outside_custom_mode() {
+        // Gen 8+ stale 0x04020000=1 while in Balanced/Quiet/Performance must report false
+        assert!(!effective_fan_full_speed(
+            Some(PowerMode::Balanced),
+            Some(true),
+            false
+        ));
+        assert!(!effective_fan_full_speed(
+            Some(PowerMode::Performance),
+            Some(true),
+            false
+        ));
+        assert!(!effective_fan_full_speed(
+            Some(PowerMode::Quiet),
+            Some(true),
+            false
+        ));
+        // Active in Custom mode
+        assert!(effective_fan_full_speed(
+            Some(PowerMode::Custom),
+            Some(true),
+            false
+        ));
+        assert!(!effective_fan_full_speed(
+            Some(PowerMode::Custom),
+            Some(false),
+            false
+        ));
+        // Gen 6/7 (no LENOVO_OTHER_METHOD) uses GameZone cooling flag directly
+        assert!(effective_fan_full_speed(
+            Some(PowerMode::Balanced),
+            None,
+            true
+        ));
+        assert!(!effective_fan_full_speed(
+            Some(PowerMode::Balanced),
+            None,
+            false
+        ));
+    }
 }
