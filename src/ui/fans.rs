@@ -489,7 +489,9 @@ pub fn render_fans_tab(
         let stack_mode_selector = ui.available_width() < 540.0;
         let render_mode_selector = |ui: &mut Ui, viewed_mode: &mut PowerMode| {
             well_frame().show(ui, |ui| {
-                ui.horizontal(|ui| {
+                // Force left-to-right order even when hosted inside a right-to-left header strip
+                // so modes always match Dashboard order: Quiet -> Balanced -> Performance -> Custom.
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     for mode in [
                         PowerMode::Quiet,

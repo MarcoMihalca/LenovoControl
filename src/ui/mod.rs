@@ -1982,26 +1982,31 @@ impl eframe::App for LoqApp {
                         });
                     });
 
-                ui.add_space(14.0);
-                ui.label(
-                    RichText::new(tr("NAVIGATION", "NAVIGARE"))
-                        .size(10.0)
-                        .color(TEXT_MUTED),
-                );
-                ui.add_space(4.0);
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
 
                 let nav_items = [
-                    (Tab::Dashboard, IconKind::Dashboard, "Dashboard"),
-                    (Tab::Fans, IconKind::Fan, tr("Fans", "Ventilatoare")),
-                    (Tab::Hardware, IconKind::Hardware, "Hardware & Display"),
+                    (Tab::Dashboard, IconKind::Dashboard, "Dashboard", "Ctrl+1"),
+                    (Tab::Fans, IconKind::Fan, tr("Fans", "Ventilatoare"), "Ctrl+2"),
+                    (
+                        Tab::Hardware,
+                        IconKind::Hardware,
+                        "Hardware & Display",
+                        "Ctrl+3",
+                    ),
                     (
                         Tab::Automation,
                         IconKind::Automation,
                         tr("Automation", "Automatizări"),
+                        "Ctrl+4",
                     ),
                 ];
-                for (tab, icon, label) in nav_items {
-                    if sidebar_nav_item(ui, icon, label, self.tab == tab).clicked() {
+                for (tab, icon, label, shortcut) in nav_items {
+                    if sidebar_nav_item(ui, icon, label, self.tab == tab)
+                        .on_hover_text(format!("{label} ({shortcut})"))
+                        .clicked()
+                    {
                         self.tab = tab;
                         if tab == Tab::Automation && self.diagnostic_text.is_empty() {
                             self.request_async_diagnostic(ctx);
@@ -2034,6 +2039,7 @@ impl eframe::App for LoqApp {
                         tr("Refresh", "Reîmprospătează"),
                         None,
                     )
+                    .on_hover_text(tr("Refresh hardware state (F5)", "Reîmprospătează starea hardware (F5)"))
                     .clicked()
                     {
                         self.request_async_refresh(ctx);
@@ -3124,6 +3130,45 @@ impl eframe::App for LoqApp {
         let any_modal_open = self.pending_gpu_reboot_mode.is_some()
             || self.show_custom_editor
             || self.show_specs_modal;
+
+        // Global desktop shortcuts when no modal or text field owns focus (Ctrl+1..4, F5)
+        if !any_modal_open && !ctx.wants_keyboard_input() {
+            let (switch_tab, trigger_refresh) = ctx.input(|i| {
+                let tab = if i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift {
+                    if i.key_pressed(egui::Key::Num1) {
+                        Some(Tab::Dashboard)
+                    } else if i.key_pressed(egui::Key::Num2) {
+                        Some(Tab::Fans)
+                    } else if i.key_pressed(egui::Key::Num3) {
+                        Some(Tab::Hardware)
+                    } else if i.key_pressed(egui::Key::Num4) {
+                        Some(Tab::Automation)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let refresh = i.key_pressed(egui::Key::F5);
+                (tab, refresh)
+            });
+            if let Some(t) = switch_tab {
+                self.tab = t;
+                if t == Tab::Automation && self.diagnostic_text.is_empty() {
+                    self.request_async_diagnostic(ctx);
+                }
+            }
+            if trigger_refresh {
+                self.request_async_refresh(ctx);
+                self.notify(
+                    tr(
+                        "Refreshing hardware state...",
+                        "Se reîmprospătează starea hardware...",
+                    ),
+                    false,
+                );
+            }
+        }
         let screen_rect = ctx.screen_rect();
         let screen_size = screen_rect.size();
 

@@ -2721,7 +2721,12 @@ fn power_mode_tile(
     let hovered = clickable && ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
 
     let fill = if active {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 20)
+        let tint_strength = if mode == PowerMode::Balanced {
+            0.06
+        } else {
+            0.11
+        };
+        crate::ui::theme::tint_surface(BG_CARD, accent, tint_strength)
     } else if hovered {
         BG_HOVER
     } else {

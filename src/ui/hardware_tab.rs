@@ -259,7 +259,7 @@ pub fn render_hardware_tab(
                 } else if win_lock {
                     tr("Windows key locked", "Tasta Windows blocată")
                 } else {
-                    tr("Active", "Activă")
+                    tr("Windows key enabled", "Tasta Windows activă")
                 },
                 win_lock,
                 win_supported,
@@ -273,7 +273,7 @@ pub fn render_hardware_tab(
                 } else if tp_lock {
                     tr("Touchpad disabled", "Touchpad dezactivat")
                 } else {
-                    tr("Active", "Activ")
+                    tr("Touchpad enabled", "Touchpad activ")
                 },
                 tp_lock,
                 tp_supported,
