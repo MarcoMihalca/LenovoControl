@@ -3,13 +3,13 @@ use std::sync::OnceLock;
 use egui::{Color32, Context, Id};
 
 /// Snappy hover / press color blend duration (seconds).
-pub const DUR_FAST: f32 = 0.11;
+pub const DUR_FAST: f32 = 0.15;
 /// Standard UI glide / tab transition duration (seconds).
-pub const DUR_NORMAL: f32 = 0.18;
+pub const DUR_NORMAL: f32 = 0.24;
 /// Expressive accent / tile / modal entrance duration (seconds).
-pub const DUR_EXPRESSIVE: f32 = 0.24;
+pub const DUR_EXPRESSIVE: f32 = 0.32;
 /// Smooth telemetry meter interpolation between 1-second samples (seconds).
-pub const DUR_METER: f32 = 0.35;
+pub const DUR_METER: f32 = 0.45;
 
 #[cfg(windows)]
 #[link(name = "user32")]

@@ -2544,9 +2544,9 @@ impl eframe::App for LoqApp {
                 }
                 let tab_anim_t = if motion::animations_enabled() {
                     let elapsed = self.tab_changed_at.elapsed().as_secs_f32();
-                    if elapsed < 0.16 {
+                    if elapsed < 0.22 {
                         ctx.request_repaint();
-                        motion::ease_out_cubic(elapsed / 0.16)
+                        motion::ease_out_cubic(elapsed / 0.22)
                     } else {
                         1.0
                     }
@@ -2558,7 +2558,7 @@ impl eframe::App for LoqApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if tab_anim_t < 0.999 {
-                            ui.add_space((1.0 - tab_anim_t) * 7.0);
+                            ui.add_space((1.0 - tab_anim_t) * 9.0);
                             ui.multiply_opacity(0.35 + 0.65 * tab_anim_t);
                         }
                         match self.tab {
@@ -4205,12 +4205,12 @@ impl eframe::App for LoqApp {
                 let in_raw = (age / motion::DUR_NORMAL).clamp(0.0, 1.0);
                 let in_t = motion::ease_out_cubic(in_raw);
                 let rem_s = toast.remaining.as_secs_f32();
-                let out_t = if rem_s < 0.28 {
-                    (rem_s / 0.28).clamp(0.0, 1.0)
+                let out_t = if rem_s < 0.34 {
+                    (rem_s / 0.34).clamp(0.0, 1.0)
                 } else {
                     1.0
                 };
-                let animating = in_raw < 1.0 || rem_s < 0.28;
+                let animating = in_raw < 1.0 || rem_s < 0.34;
                 (in_t * out_t, -18.0 + (1.0 - in_t) * 14.0, animating)
             } else {
                 (1.0, -18.0, false)
