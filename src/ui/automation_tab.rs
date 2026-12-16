@@ -12,6 +12,7 @@ use crate::ui::theme::{
     strong_text, toggle_switch, well_frame, ACCENT_OK, ACCENT_QUIET, ACCENT_WARN, BG_WELL,
     BORDER_SUBTLE, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY,
 };
+use crate::updater::{UpdateState, CURRENT_VERSION};
 
 #[derive(Debug, Clone)]
 pub enum AutomationUiAction {
@@ -21,14 +22,19 @@ pub enum AutomationUiAction {
     TestRule { on_ac: bool },
     RefreshDiagnostic,
     NotifyCopied,
+    CheckForUpdates,
+    OpenReleaseUrl(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_automation_tab(
     ui: &mut Ui,
     config: &mut AppConfig,
     autostart_mode: AutostartMode,
     hw: &FullHardwareSnapshot,
     diagnostic_text: &str,
+    update_state: &UpdateState,
+    scroll_to_dc_rule: bool,
     actions: &mut Vec<AutomationUiAction>,
 ) {
     page_header(
@@ -311,6 +317,171 @@ pub fn render_automation_tab(
             config.automation.run_on_startup = !config.automation.run_on_startup;
             changed = true;
         }
+
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // App Updates (GitHub Releases)
+        let has_download_btn = matches!(update_state, UpdateState::Available(_));
+        let updates_sub = match update_state {
+            UpdateState::Idle => {
+                if is_ro() {
+                    format!("Versiune curentă: v{CURRENT_VERSION}")
+                } else {
+                    format!("Current version: v{CURRENT_VERSION}")
+                }
+            }
+            UpdateState::Checking => tr(
+                "Checking GitHub Releases...",
+                "Se verifică GitHub Releases...",
+            )
+            .to_string(),
+            UpdateState::UpToDate => {
+                if is_ro() {
+                    format!("Ești la zi (v{CURRENT_VERSION})")
+                } else {
+                    format!("You are up to date (v{CURRENT_VERSION})")
+                }
+            }
+            UpdateState::Available(info) => {
+                if is_ro() {
+                    format!(
+                        "Versiune nouă disponibilă: {} (curentă: v{CURRENT_VERSION})",
+                        info.tag_name
+                    )
+                } else {
+                    format!(
+                        "New version available: {} (current: v{CURRENT_VERSION})",
+                        info.tag_name
+                    )
+                }
+            }
+            UpdateState::Error(err) => {
+                if is_ro() {
+                    format!("Verificare eșuată: {err}")
+                } else {
+                    format!("Check failed: {err}")
+                }
+            }
+        };
+        let updates_sub_col = match update_state {
+            UpdateState::Available(_) => ACCENT_OK,
+            UpdateState::Error(_) => ACCENT_WARN,
+            _ => TEXT_MUTED,
+        };
+        let updates_right_w = if has_download_btn { 286.0_f32 } else { 176.0_f32 };
+        let updates_wide = ui.available_width() >= updates_right_w + 220.0;
+        let checking = matches!(update_state, UpdateState::Checking);
+
+        if updates_wide {
+            let label_w = (ui.available_width() - updates_right_w - 16.0).max(160.0);
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(label_w, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(label_w);
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(
+                            RichText::new(tr("App Updates", "Actualizări Aplicație"))
+                                .size(12.5)
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&updates_sub)
+                                    .size(11.0)
+                                    .color(updates_sub_col),
+                            )
+                            .wrap(),
+                        );
+                    },
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(
+                        ui,
+                        IconKind::Refresh,
+                        if checking {
+                            tr("Checking...", "Se verifică...")
+                        } else {
+                            tr("Check for Updates", "Verifică actualizări")
+                        },
+                        Some(ACCENT_QUIET),
+                        !checking,
+                    )
+                    .clicked()
+                    {
+                        actions.push(AutomationUiAction::CheckForUpdates);
+                    }
+
+                    if let UpdateState::Available(info) = update_state {
+                        if icon_button(
+                            ui,
+                            IconKind::Bolt,
+                            tr("Download", "Descarcă"),
+                            Some(ACCENT_OK),
+                            true,
+                        )
+                        .on_hover_text(&info.html_url)
+                        .clicked()
+                        {
+                            actions.push(AutomationUiAction::OpenReleaseUrl(info.html_url.clone()));
+                        }
+                    }
+                });
+            });
+        } else {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(
+                    RichText::new(tr("App Updates", "Actualizări Aplicație"))
+                        .size(12.5)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&updates_sub)
+                            .size(11.0)
+                            .color(updates_sub_col),
+                    )
+                    .wrap(),
+                );
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if let UpdateState::Available(info) = update_state {
+                    if icon_button(
+                        ui,
+                        IconKind::Bolt,
+                        tr("Download", "Descarcă"),
+                        Some(ACCENT_OK),
+                        true,
+                    )
+                    .on_hover_text(&info.html_url)
+                    .clicked()
+                    {
+                        actions.push(AutomationUiAction::OpenReleaseUrl(info.html_url.clone()));
+                    }
+                }
+                if icon_button(
+                    ui,
+                    IconKind::Refresh,
+                    if checking {
+                        tr("Checking...", "Se verifică...")
+                    } else {
+                        tr("Check for Updates", "Verifică actualizări")
+                    },
+                    Some(ACCENT_QUIET),
+                    !checking,
+                )
+                .clicked()
+                {
+                    actions.push(AutomationUiAction::CheckForUpdates);
+                }
+            });
+        }
     });
 
     ui.add_space(10.0);
@@ -330,6 +501,7 @@ pub fn render_automation_tab(
             &mut config.automation.on_battery,
             hw,
             false,
+            scroll_to_dc_rule,
             actions,
         ) {
             changed = true;
@@ -345,6 +517,7 @@ pub fn render_automation_tab(
             &mut config.automation.on_ac,
             hw,
             true,
+            false,
             actions,
         ) {
             changed = true;
@@ -361,6 +534,7 @@ pub fn render_automation_tab(
                 &mut config.automation.on_battery,
                 hw,
                 false,
+                scroll_to_dc_rule,
                 actions,
             ) {
                 changed = true;
@@ -375,6 +549,7 @@ pub fn render_automation_tab(
                 &mut config.automation.on_ac,
                 hw,
                 true,
+                false,
                 actions,
             ) {
                 changed = true;
@@ -555,10 +730,11 @@ fn render_rule_card(
     rule: &mut PowerAutomationRule,
     hw: &FullHardwareSnapshot,
     on_ac: bool,
+    scroll_into_view: bool,
     actions: &mut Vec<AutomationUiAction>,
 ) -> bool {
     let mut changed = false;
-    card_frame().show(ui, |ui| {
+    let card_resp = card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
             draw_icon(
                 ui,
@@ -636,6 +812,9 @@ fn render_rule_card(
             });
         });
     });
+    if scroll_into_view {
+        card_resp.response.scroll_to_me(Some(egui::Align::TOP));
+    }
     changed
 }
 

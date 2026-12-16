@@ -59,9 +59,9 @@ pub enum BatteryChargeMode {
 impl BatteryChargeMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Normal => "Normal (100%)",
-            Self::Conservation => "Conservation Mode (~75–80%)",
-            Self::RapidCharge => "Rapid Charge",
+            Self::Normal => tr("Normal (100%)", "Normal (100%)"),
+            Self::Conservation => tr("Conservation (~75–80%)", "Conservare (~75–80%)"),
+            Self::RapidCharge => tr("Rapid Charge", "Încărcare Rapidă"),
         }
     }
 }

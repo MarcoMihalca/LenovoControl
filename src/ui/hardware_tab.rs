@@ -2,7 +2,6 @@ use egui::{RichText, Ui};
 
 use crate::hardware::compatibility::short_gpu_label;
 use crate::hardware::dgpu::DgpuPowerState;
-use crate::hardware::energy_drv::{AlwaysOnUsbMode, BatteryChargeMode};
 use crate::hardware::gamezone::GpuWorkingMode;
 use crate::hardware::lighting::WhiteKeyboardBacklight;
 use crate::hardware::telemetry::TelemetryStore;
@@ -10,32 +9,15 @@ use crate::hardware::FullHardwareSnapshot;
 use crate::i18n::{is_ro, tr};
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    card_frame, icon_button, labeled_toggle, mono_strong, page_header, segmented_button,
-    status_badge, strong_text, well_frame, ACCENT_CUSTOM, ACCENT_OK, ACCENT_PERFORMANCE,
-    ACCENT_QUIET, ACCENT_WARN, TEXT_MUTED, TEXT_PRIMARY,
+    card_frame, icon_button, labeled_toggle, page_header, segmented_button, status_badge,
+    strong_text, well_frame, ACCENT_CUSTOM, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET,
+    ACCENT_WARN, TEXT_MUTED, TEXT_PRIMARY,
 };
-
-fn energy_unavailable_tip(is_elevated: bool) -> &'static str {
-    if is_elevated {
-        tr(
-            "Unavailable: the Lenovo ACPIVPC (EnergyDrv) driver was not detected on this device.",
-            "Indisponibil: driverul Lenovo ACPIVPC (EnergyDrv) nu a fost detectat pe acest dispozitiv.",
-        )
-    } else {
-        tr(
-            "Unavailable: requires the Lenovo ACPIVPC (EnergyDrv) driver and Administrator privileges (UAC).",
-            "Indisponibil: necesită driverul Lenovo ACPIVPC (EnergyDrv) și drepturi de Administrator (UAC).",
-        )
-    }
-}
 
 #[derive(Debug, Clone)]
 pub enum HardwareUiAction {
-    SetBatteryMode(BatteryChargeMode),
-    SetNightCharge(bool),
     SetFnLock(bool),
     SetSmartFnLock(bool),
-    SetAlwaysOnUsb(AlwaysOnUsbMode),
     SetWinKeyLock(bool),
     SetTouchpadLock(bool),
     SetKeyboardBacklight(WhiteKeyboardBacklight),
@@ -60,13 +42,12 @@ pub fn render_hardware_tab(
         ui,
         "Hardware & Display",
         tr(
-            "Battery charging, input locks, display refresh rate, GPU mode, and keyboard lighting",
-            "Încărcare baterie, blocări taste/touchpad, rată de refresh, mod GPU și iluminare tastatură",
+            "Input locks, display refresh rate, GPU mode, and keyboard lighting",
+            "Blocări taste/touchpad, rată de refresh, mod GPU și iluminare tastatură",
         ),
     );
 
     let energy_avail = hw.energy_state.available;
-    let energy_tip = energy_unavailable_tip(hw.is_elevated);
     let energy_sub_unavail = if hw.is_elevated {
         tr(
             "Lenovo power driver not detected on this system",
@@ -79,147 +60,7 @@ pub fn render_hardware_tab(
         )
     };
 
-    // 1. Battery & EnergyDrv Card
-    card_frame().show(ui, |ui| {
-        ui.horizontal(|ui| {
-            draw_icon(ui, IconKind::Battery, 15.0, ACCENT_OK);
-            ui.label(strong_text(
-                tr("Battery & Charge Mode", "Baterie & Mod de Încărcare"),
-                13.5,
-                TEXT_PRIMARY,
-            ));
-            ui.label(
-                RichText::new(tr("Lenovo Power Driver", "Driver Lenovo Power"))
-                    .size(11.5)
-                    .color(TEXT_MUTED),
-            )
-            .on_hover_text("ACPIVPC / EnergyDrv");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if energy_avail {
-                    status_badge(ui, tr("Connected", "Conectat"), ACCENT_OK);
-                } else if hw.is_elevated {
-                    status_badge(
-                        ui,
-                        tr("Driver Not Detected", "Driver nedetectat"),
-                        ACCENT_WARN,
-                    );
-                } else {
-                    status_badge(
-                        ui,
-                        tr("Requires Administrator", "Necesită Administrator"),
-                        ACCENT_WARN,
-                    );
-                }
-            });
-        });
-
-        ui.add_space(10.0);
-        ui.add_enabled_ui(energy_avail, |ui| {
-            well_frame().show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    let cur = hw.energy_state.battery_mode;
-                    for mode in [
-                        BatteryChargeMode::Normal,
-                        BatteryChargeMode::Conservation,
-                        BatteryChargeMode::RapidCharge,
-                    ] {
-                        let selected = cur == Some(mode);
-                        let accent = match mode {
-                            BatteryChargeMode::Conservation => ACCENT_OK,
-                            BatteryChargeMode::RapidCharge => ACCENT_WARN,
-                            BatteryChargeMode::Normal => ACCENT_QUIET,
-                        };
-                        let resp = segmented_button(ui, mode.label(), selected, accent)
-                            .on_disabled_hover_text(energy_tip);
-                        if resp.clicked() && !selected {
-                            actions.push(HardwareUiAction::SetBatteryMode(mode));
-                        }
-                    }
-                });
-            });
-        });
-
-        let bat = &telemetry.latest.battery;
-        ui.add_space(10.0);
-        let bat_stats = [
-            (tr("Level", "Nivel"), format!("{}%", bat.percent)),
-            (
-                tr("Power", "Putere"),
-                bat.power_watts
-                    .map(|w| format!("{w:+.1} W"))
-                    .unwrap_or_else(|| "—".into()),
-            ),
-            (
-                tr("Voltage", "Tensiune"),
-                bat.voltage_v
-                    .map(|v| format!("{v:.2} V"))
-                    .unwrap_or_else(|| "—".into()),
-            ),
-            (
-                tr("Capacity", "Capacitate"),
-                match (bat.full_charge_capacity_mwh, bat.design_capacity_mwh) {
-                    (Some(f), Some(d)) => format!("{f} / {d} mWh"),
-                    _ => "—".into(),
-                },
-            ),
-            (
-                tr("Health", "Sănătate"),
-                bat.health_percent
-                    .map(|h| format!("{h:.1}%"))
-                    .unwrap_or_else(|| "—".into()),
-            ),
-        ];
-        let bat_cols = responsive_columns(ui.available_width(), 5);
-        for (row_idx, chunk) in bat_stats.chunks(bat_cols).enumerate() {
-            if row_idx > 0 {
-                ui.add_space(8.0);
-            }
-            ui.columns(bat_cols, |cols| {
-                for (i, (label, value)) in chunk.iter().enumerate() {
-                    kv_stat(&mut cols[i], label, value);
-                }
-            });
-        }
-
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(8.0);
-        let night_supported = hw.energy_state.night_charge_enabled.is_some();
-        let night_on = hw.energy_state.night_charge_enabled.unwrap_or(false);
-        let night_sub = if !energy_avail {
-            energy_sub_unavail
-        } else if !night_supported {
-            tr(
-                "Reported unsupported by battery firmware",
-                "Raportat nesuportat de firmware-ul bateriei",
-            )
-        } else if night_on {
-            tr(
-                "Slow charging and overnight protection (On)",
-                "Încărcare lentă și protecție pe timpul nopții (Pornit)",
-            )
-        } else {
-            tr(
-                "Reduces battery wear when plugged in overnight",
-                "Reduce stresul bateriei când laptopul rămâne la priză peste noapte",
-            )
-        };
-        if labeled_toggle(
-            ui,
-            IconKind::Moon,
-            tr("Overnight Charging", "Încărcare de Noapte"),
-            Some(night_sub),
-            night_on,
-            energy_avail && night_supported,
-        ) {
-            actions.push(HardwareUiAction::SetNightCharge(!night_on));
-        }
-    });
-
-    ui.add_space(10.0);
-
-    // 2. Lenovo Hardware Switches & Input
+    // 1. Lenovo Hardware Switches & Input
     card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
             draw_icon(ui, IconKind::Hardware, 15.0, ACCENT_QUIET);
@@ -233,7 +74,6 @@ pub fn render_hardware_tab(
 
         let fn_supported = hw.energy_state.fn_lock.is_some();
         let fn_lock = hw.energy_state.fn_lock.unwrap_or(false);
-        let usb_supported = hw.energy_state.always_on_usb.is_some();
         let win_lock = hw.gamezone_state.win_key_locked;
         let tp_lock = hw.gamezone_state.touchpad_locked;
         let win_supported = hw.gamezone_caps.win_key_supported;
@@ -322,44 +162,6 @@ pub fn render_hardware_tab(
                 }
             });
         }
-
-        ui.add_space(10.0);
-        let usb_avail = energy_avail && usb_supported;
-        let usb_tip = if !energy_avail {
-            energy_tip
-        } else {
-            tr(
-                "Unavailable: firmware did not report Always-On USB state.",
-                "Indisponibil: firmware-ul nu a raportat starea Always-On USB.",
-            )
-        };
-        ui.horizontal_wrapped(|ui| {
-            let usb_lbl = ui.label(RichText::new("Always-On USB").size(12.5).color(TEXT_MUTED));
-            if !usb_avail {
-                usb_lbl.on_hover_text(usb_tip);
-            }
-            ui.add_space(6.0);
-            ui.add_enabled_ui(usb_avail, |ui| {
-                well_frame().show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        let cur_usb = hw.energy_state.always_on_usb;
-                        for mode in [
-                            AlwaysOnUsbMode::Off,
-                            AlwaysOnUsbMode::WhenSleeping,
-                            AlwaysOnUsbMode::WhenSleepingAndHibernating,
-                        ] {
-                            let selected = cur_usb == Some(mode);
-                            let resp = segmented_button(ui, mode.label(), selected, ACCENT_QUIET)
-                                .on_disabled_hover_text(usb_tip);
-                            if resp.clicked() && !selected {
-                                actions.push(HardwareUiAction::SetAlwaysOnUsb(mode));
-                            }
-                        }
-                    });
-                });
-            });
-        });
     });
 
     ui.add_space(10.0);
@@ -402,7 +204,11 @@ pub fn render_hardware_tab(
             .min_col_width(108.0)
             .spacing([12.0, 8.0])
             .show(ui, |ui| {
-                ui.label(RichText::new("Refresh Rate").size(12.5).color(TEXT_MUTED));
+                ui.label(
+                    RichText::new(tr("Refresh Rate", "Rată de Refresh"))
+                        .size(12.5)
+                        .color(TEXT_MUTED),
+                );
                 if hw.display.supported_rates.is_empty() {
                     status_badge(ui, tr("Unavailable", "Indisponibil"), TEXT_MUTED);
                 } else {
@@ -896,12 +702,4 @@ fn responsive_columns(avail_width: f32, max_cols: usize) -> usize {
     } else {
         max_cols
     }
-}
-
-fn kv_stat(ui: &mut Ui, label: &str, value: &str) {
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
-        ui.label(RichText::new(label).size(11.0).color(TEXT_MUTED));
-        ui.label(mono_strong(value, 13.0, TEXT_PRIMARY));
-    });
 }

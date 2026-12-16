@@ -1,4 +1,5 @@
 pub mod automation_tab;
+pub mod battery_tab;
 pub mod custom_limits;
 pub mod dashboard;
 pub mod fans;
@@ -44,6 +45,7 @@ use crate::tray::{
     CoolShutdownState, TraySpawnConfig, TrayUiNotification,
 };
 use crate::ui::automation_tab::{render_automation_tab, AutomationUiAction};
+use crate::ui::battery_tab::{render_battery_tab, BatteryUiAction};
 use crate::ui::custom_limits::{render_custom_mode_editor, PowerLimitUiAction};
 use crate::ui::dashboard::{render_dashboard, DashboardAction};
 use crate::ui::fans::{
@@ -57,6 +59,7 @@ use crate::ui::theme::{
     ACCENT_WARN, BG_ACTIVE, BG_CANVAS, BG_CARD, BG_HOVER, BG_SIDEBAR, BG_WELL, BORDER_STRONG,
     BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
 };
+use crate::updater::{self, UpdateState};
 
 /// Reference-counted RAII guard that pauses telemetry NVML polling while any dGPU mode switch,
 /// PCIe eject retry loop, or SetupAPI dGPU restart is in flight.
@@ -95,6 +98,7 @@ struct StatusToast {
 enum Tab {
     Dashboard,
     Fans,
+    Battery,
     Hardware,
     Automation,
 }
@@ -136,6 +140,10 @@ pub struct LoqApp {
     diag_tx: Sender<String>,
     diag_rx: Receiver<String>,
     diag_loading: Arc<AtomicBool>,
+    update_tx: Sender<(UpdateState, bool)>,
+    update_rx: Receiver<(UpdateState, bool)>,
+    update_state: UpdateState,
+    update_banner_dismissed: bool,
     dark_surface_applied: bool,
     pending_start_minimized: bool,
     shared_power_mode: Arc<RwLock<Option<PowerMode>>>,
@@ -161,6 +169,7 @@ pub struct LoqApp {
     show_specs_modal: bool,
     reveal_serial: bool,
     compat_banner_dismissed: bool,
+    scroll_to_dc_rule: bool,
     system_specs: Option<SystemSpecs>,
     status_toast: Option<StatusToast>,
 }
@@ -276,6 +285,27 @@ impl LoqApp {
         let specs_loading = Arc::new(AtomicBool::new(false));
         let (diag_tx, diag_rx) = unbounded();
         let diag_loading = Arc::new(AtomicBool::new(false));
+        let (update_tx, update_rx) = unbounded();
+        // Silent background update check at startup (2s delay so launch stays instant; offline errors stay quiet)
+        {
+            let tx_upd = update_tx.clone();
+            let ctx_upd = cc.egui_ctx.clone();
+            let stop_upd = Arc::clone(&stop_flag);
+            let _ = std::thread::Builder::new()
+                .name("loq-update-check-startup".into())
+                .spawn(move || {
+                    for _ in 0..8 {
+                        if stop_upd.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    if let Ok(Some(info)) = updater::check_latest_release() {
+                        let _ = tx_upd.send((UpdateState::Available(info), false));
+                        ctx_upd.request_repaint();
+                    }
+                });
+        }
         let dgpu_restarting = Arc::new(AtomicBool::new(false));
         let gpu_mode_switching = Arc::new(AtomicBool::new(false));
         let dgpu_eject_gen = Arc::new(AtomicU64::new(0));
@@ -474,6 +504,10 @@ impl LoqApp {
             diag_tx,
             diag_rx,
             diag_loading,
+            update_tx,
+            update_rx,
+            update_state: UpdateState::Idle,
+            update_banner_dismissed: false,
             dark_surface_applied: false,
             pending_start_minimized: start_minimized,
             shared_power_mode,
@@ -499,6 +533,7 @@ impl LoqApp {
             show_specs_modal: false,
             reveal_serial: false,
             compat_banner_dismissed: false,
+            scroll_to_dc_rule: false,
             system_specs: None,
             status_toast: None,
         };
@@ -1379,6 +1414,41 @@ impl LoqApp {
         while let Ok(report) = self.diag_rx.try_recv() {
             self.diagnostic_text = report;
         }
+        while let Ok((state, manual)) = self.update_rx.try_recv() {
+            if matches!(state, UpdateState::Available(_)) {
+                self.update_banner_dismissed = false;
+            }
+            if manual {
+                match &state {
+                    UpdateState::UpToDate => self.notify(
+                        if is_ro() {
+                            format!("Ești deja la ultima versiune (v{}).", updater::CURRENT_VERSION)
+                        } else {
+                            format!("You are already on the latest version (v{}).", updater::CURRENT_VERSION)
+                        },
+                        false,
+                    ),
+                    UpdateState::Available(info) => self.notify(
+                        if is_ro() {
+                            format!("Actualizare disponibilă: {}", info.tag_name)
+                        } else {
+                            format!("Update available: {}", info.tag_name)
+                        },
+                        false,
+                    ),
+                    UpdateState::Error(err) => self.notify(
+                        if is_ro() {
+                            format!("Verificare actualizări eșuată: {err}")
+                        } else {
+                            format!("Update check failed: {err}")
+                        },
+                        true,
+                    ),
+                    _ => {}
+                }
+            }
+            self.update_state = state;
+        }
 
         // 0b. Completed background dGPU actions (Restart dGPU / GPU Mode switch)
         while let Ok((msg, is_err)) = self.dgpu_action_rx.try_recv() {
@@ -1530,7 +1600,7 @@ impl LoqApp {
 }
 
 fn sidebar_nav_item(ui: &mut Ui, icon: IconKind, label: &str, selected: bool) -> egui::Response {
-    let desired = Vec2::new(ui.available_width(), 34.0);
+    let desired = Vec2::new(ui.available_width(), 32.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
 
     if ui.is_rect_visible(rect) {
@@ -1611,7 +1681,7 @@ fn sidebar_action_row(
     label: &str,
     accent: Option<Color32>,
 ) -> egui::Response {
-    let desired = Vec2::new(ui.available_width(), 30.0);
+    let desired = Vec2::new(ui.available_width(), 28.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
 
     if ui.is_rect_visible(rect) {
@@ -1831,9 +1901,10 @@ impl eframe::App for LoqApp {
             .frame(
                 Frame::new()
                     .fill(BG_SIDEBAR)
-                    .inner_margin(Margin::symmetric(12, 16)),
+                    .inner_margin(Margin::symmetric(12, 12)),
             )
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
                 // Clickable top-left device header (opens full Hardware Specs popup)
                 let mode_accent = self
                     .snap
@@ -1982,24 +2053,30 @@ impl eframe::App for LoqApp {
                         });
                     });
 
-                ui.add_space(12.0);
-                ui.separator();
                 ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
 
                 let nav_items = [
                     (Tab::Dashboard, IconKind::Dashboard, "Dashboard", "Ctrl+1"),
                     (Tab::Fans, IconKind::Fan, tr("Fans", "Ventilatoare"), "Ctrl+2"),
                     (
+                        Tab::Battery,
+                        IconKind::Battery,
+                        tr("Battery", "Baterie"),
+                        "Ctrl+3",
+                    ),
+                    (
                         Tab::Hardware,
                         IconKind::Hardware,
                         "Hardware & Display",
-                        "Ctrl+3",
+                        "Ctrl+4",
                     ),
                     (
                         Tab::Automation,
                         IconKind::Automation,
                         tr("Automation", "Automatizări"),
-                        "Ctrl+4",
+                        "Ctrl+5",
                     ),
                 ];
                 for (tab, icon, label, shortcut) in nav_items {
@@ -2183,8 +2260,8 @@ impl eframe::App for LoqApp {
                                     Vec2::new(text_w, 0.0),
                                     egui::Label::new(
                                         RichText::new(tr(
-                                            "Application is not running as Administrator — Lenovo WMI & EnergyDrv controls require UAC.",
-                                            "Aplicația nu rulează ca Administrator — controalele Lenovo WMI & EnergyDrv cer UAC.",
+                                            "Running in standard mode — fan, battery, and hardware controls require Administrator privileges.",
+                                            "Rulează în mod standard — controlul ventilatoarelor, bateriei și hardware-ului necesită drepturi de Administrator.",
                                         ))
                                         .size(12.5)
                                         .color(ACCENT_WARN),
@@ -2277,6 +2354,87 @@ impl eframe::App for LoqApp {
                             });
                         });
                     ui.add_space(10.0);
+                }
+
+                // Discreet update-available banner when a newer GitHub Release exists
+                if !self.update_banner_dismissed {
+                    if let UpdateState::Available(info) = self.update_state.clone() {
+                        Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(
+                                ACCENT_OK.r(),
+                                ACCENT_OK.g(),
+                                ACCENT_OK.b(),
+                                20,
+                            ))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    ACCENT_OK.r(),
+                                    ACCENT_OK.g(),
+                                    ACCENT_OK.b(),
+                                    135,
+                                ),
+                            ))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    draw_icon(ui, IconKind::Bolt, 15.0, ACCENT_OK);
+                                    let msg = if is_ro() {
+                                        format!(
+                                            "Versiune nouă disponibilă: {} (ai v{})",
+                                            info.tag_name,
+                                            updater::CURRENT_VERSION
+                                        )
+                                    } else {
+                                        format!(
+                                            "New update available: {} (current v{})",
+                                            info.tag_name,
+                                            updater::CURRENT_VERSION
+                                        )
+                                    };
+                                    let text_w = (ui.available_width() - 165.0).max(160.0);
+                                    ui.add_sized(
+                                        Vec2::new(text_w, 0.0),
+                                        egui::Label::new(strong_text(msg, 12.5, TEXT_PRIMARY))
+                                            .wrap(),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if close_icon_button(
+                                                ui,
+                                                tr("Dismiss", "Ascunde"),
+                                            )
+                                            .clicked()
+                                            {
+                                                self.update_banner_dismissed = true;
+                                            }
+                                            if icon_button(
+                                                ui,
+                                                IconKind::Bolt,
+                                                tr("Download", "Descarcă"),
+                                                Some(ACCENT_OK),
+                                                true,
+                                            )
+                                            .on_hover_text(&info.html_url)
+                                            .clicked()
+                                            && !updater::open_release_url(&info.html_url)
+                                            {
+                                                self.notify(
+                                                    tr(
+                                                        "Could not open release page in browser.",
+                                                        "Nu s-a putut deschide pagina de download în browser.",
+                                                    ),
+                                                    true,
+                                                );
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        ui.add_space(10.0);
+                    }
                 }
 
                 // Active Cool Shutdown countdown banner with instant Cancel button
@@ -2488,12 +2646,12 @@ impl eframe::App for LoqApp {
                                                 self.notify(
                                                     if v {
                                                         tr(
-                                                            "Night Charge enabled",
+                                                            "Overnight Charging enabled",
                                                             "Încărcare de Noapte pornită",
                                                         )
                                                     } else {
                                                         tr(
-                                                            "Night Charge disabled",
+                                                            "Overnight Charging disabled",
                                                             "Încărcare de Noapte oprită",
                                                         )
                                                     },
@@ -2504,7 +2662,7 @@ impl eframe::App for LoqApp {
                                                 let msg = if is_ro() {
                                                     format!("Eroare Încărcare de Noapte: {e}")
                                                 } else {
-                                                    format!("Night Charge error: {e}")
+                                                    format!("Overnight Charging error: {e}")
                                                 };
                                                 self.notify(msg, true);
                                             }
@@ -2740,22 +2898,18 @@ impl eframe::App for LoqApp {
                             }
                         }
 
-                        Tab::Hardware => {
+                        Tab::Battery => {
                             let mut actions = Vec::new();
-                            let dgpu_busy = self.dgpu_restarting.load(Ordering::Acquire);
-                            let gpu_switching = self.gpu_mode_switching.load(Ordering::Acquire);
-                            render_hardware_tab(
+                            render_battery_tab(
                                 ui,
                                 &self.snap,
                                 &tel_snapshot,
-                                self.config.smart_fn_lock,
-                                dgpu_busy,
-                                gpu_switching,
+                                &self.config.automation,
                                 &mut actions,
                             );
                             for act in actions {
                                 match act {
-                                    HardwareUiAction::SetBatteryMode(m) => {
+                                    BatteryUiAction::SetBatteryMode(m) => {
                                         match self.hw.set_battery_charge_mode(m) {
                                             Ok(()) => {
                                                 self.snap.energy_state.battery_mode = Some(m);
@@ -2776,7 +2930,7 @@ impl eframe::App for LoqApp {
                                             }
                                         }
                                     }
-                                    HardwareUiAction::SetNightCharge(v) => {
+                                    BatteryUiAction::SetNightCharge(v) => {
                                         match self.hw.set_battery_night_charge(v) {
                                             Ok(()) => {
                                                 self.snap.energy_state.night_charge_enabled =
@@ -2784,12 +2938,12 @@ impl eframe::App for LoqApp {
                                                 self.notify(
                                                     if v {
                                                         tr(
-                                                            "Night Charge enabled",
+                                                            "Overnight Charging enabled",
                                                             "Încărcare de Noapte pornită",
                                                         )
                                                     } else {
                                                         tr(
-                                                            "Night Charge disabled",
+                                                            "Overnight Charging disabled",
                                                             "Încărcare de Noapte oprită",
                                                         )
                                                     },
@@ -2800,12 +2954,57 @@ impl eframe::App for LoqApp {
                                                 let msg = if is_ro() {
                                                     format!("Eroare Încărcare de Noapte: {e}")
                                                 } else {
-                                                    format!("Night Charge error: {e}")
+                                                    format!("Overnight Charging error: {e}")
                                                 };
                                                 self.notify(msg, true);
                                             }
                                         }
                                     }
+                                    BatteryUiAction::SetAlwaysOnUsb(m) => {
+                                        match self.hw.set_always_on_usb(m) {
+                                            Ok(()) => {
+                                                self.snap.energy_state.always_on_usb = Some(m);
+                                                self.notify(
+                                                    format!("Always-On USB → {}", m.label()),
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Always-On USB: {e}")
+                                                } else {
+                                                    format!("Always-On USB error: {e}")
+                                                };
+                                                self.notify(msg, true);
+                                            }
+                                        }
+                                    }
+                                    BatteryUiAction::OpenAutomation => {
+                                        self.tab = Tab::Automation;
+                                        self.scroll_to_dc_rule = true;
+                                        if self.diagnostic_text.is_empty() {
+                                            self.request_async_diagnostic(ctx);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Tab::Hardware => {
+                            let mut actions = Vec::new();
+                            let dgpu_busy = self.dgpu_restarting.load(Ordering::Acquire);
+                            let gpu_switching = self.gpu_mode_switching.load(Ordering::Acquire);
+                            render_hardware_tab(
+                                ui,
+                                &self.snap,
+                                &tel_snapshot,
+                                self.config.smart_fn_lock,
+                                dgpu_busy,
+                                gpu_switching,
+                                &mut actions,
+                            );
+                            for act in actions {
+                                match act {
                                     HardwareUiAction::SetSmartFnLock(v) => {
                                         self.config.smart_fn_lock = v;
                                         self.smart_fn_lock.set_enabled(v);
@@ -2843,25 +3042,6 @@ impl eframe::App for LoqApp {
                                                     format!("Eroare Fn Lock: {e}")
                                                 } else {
                                                     format!("Fn Lock error: {e}")
-                                                };
-                                                self.notify(msg, true);
-                                            }
-                                        }
-                                    }
-                                    HardwareUiAction::SetAlwaysOnUsb(m) => {
-                                        match self.hw.set_always_on_usb(m) {
-                                            Ok(()) => {
-                                                self.snap.energy_state.always_on_usb = Some(m);
-                                                self.notify(
-                                                    format!("Always-On USB → {}", m.label()),
-                                                    false,
-                                                );
-                                            }
-                                            Err(e) => {
-                                                let msg = if is_ro() {
-                                                    format!("Eroare Always-On USB: {e}")
-                                                } else {
-                                                    format!("Always-On USB error: {e}")
                                                 };
                                                 self.notify(msg, true);
                                             }
@@ -3022,12 +3202,15 @@ impl eframe::App for LoqApp {
                                 &self.diagnostic_text
                             };
                             let mut actions = Vec::new();
+                            let scroll_dc = std::mem::take(&mut self.scroll_to_dc_rule);
                             render_automation_tab(
                                 ui,
                                 &mut self.config,
                                 self.autostart_mode,
                                 &self.snap,
                                 diag_view,
+                                &self.update_state,
+                                scroll_dc,
                                 &mut actions,
                             );
                             *self.shared_automation_cfg.write() = self.config.automation.clone();
@@ -3134,6 +3317,35 @@ impl eframe::App for LoqApp {
                                             false,
                                         );
                                     }
+                                    AutomationUiAction::CheckForUpdates => {
+                                        if !matches!(self.update_state, UpdateState::Checking) {
+                                            self.update_state = UpdateState::Checking;
+                                            let tx = self.update_tx.clone();
+                                            let ctx_c = ctx.clone();
+                                            let _ = std::thread::Builder::new()
+                                                .name("loq-update-check-manual".into())
+                                                .spawn(move || {
+                                                    let state = match updater::check_latest_release() {
+                                                        Ok(Some(info)) => UpdateState::Available(info),
+                                                        Ok(None) => UpdateState::UpToDate,
+                                                        Err(e) => UpdateState::Error(e),
+                                                    };
+                                                    let _ = tx.send((state, true));
+                                                    ctx_c.request_repaint();
+                                                });
+                                        }
+                                    }
+                                    AutomationUiAction::OpenReleaseUrl(url) => {
+                                        if !updater::open_release_url(&url) {
+                                            self.notify(
+                                                tr(
+                                                    "Could not open release page in browser.",
+                                                    "Nu s-a putut deschide pagina de release în browser.",
+                                                ),
+                                                true,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -3166,7 +3378,7 @@ impl eframe::App for LoqApp {
             || self.show_custom_editor
             || self.show_specs_modal;
 
-        // Global desktop shortcuts when no modal or text field owns focus (Ctrl+1..4, F5)
+        // Global desktop shortcuts when no modal or text field owns focus (Ctrl+1..5, F5)
         if !any_modal_open && !ctx.wants_keyboard_input() {
             let (switch_tab, trigger_refresh) = ctx.input(|i| {
                 let tab = if i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift {
@@ -3175,8 +3387,10 @@ impl eframe::App for LoqApp {
                     } else if i.key_pressed(egui::Key::Num2) {
                         Some(Tab::Fans)
                     } else if i.key_pressed(egui::Key::Num3) {
-                        Some(Tab::Hardware)
+                        Some(Tab::Battery)
                     } else if i.key_pressed(egui::Key::Num4) {
+                        Some(Tab::Hardware)
+                    } else if i.key_pressed(egui::Key::Num5) {
                         Some(Tab::Automation)
                     } else {
                         None

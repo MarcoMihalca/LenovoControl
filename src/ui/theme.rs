@@ -900,27 +900,35 @@ pub fn labeled_toggle(
             let (irec, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
             paint_icon(ui.painter(), irec, icon, icon_color);
             ui.add_space(2.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(label)
-                            .size(12.5)
-                            .color(if enabled { TEXT_PRIMARY } else { TEXT_DISABLED }),
-                    )
-                    .selectable(false),
-                );
-                if let Some(sub) = sublabel {
+            let text_w = (ui.available_width() - 44.0).max(80.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(text_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(text_w);
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     ui.add(
                         egui::Label::new(
-                            RichText::new(sub)
-                                .size(10.5)
-                                .color(if enabled { TEXT_MUTED } else { TEXT_DISABLED }),
+                            RichText::new(label)
+                                .size(12.5)
+                                .color(if enabled { TEXT_PRIMARY } else { TEXT_DISABLED }),
                         )
+                        .wrap()
                         .selectable(false),
                     );
-                }
-            });
+                    if let Some(sub) = sublabel {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(sub)
+                                    .size(10.5)
+                                    .color(if enabled { TEXT_MUTED } else { TEXT_DISABLED }),
+                            )
+                            .wrap()
+                            .selectable(false),
+                        );
+                    }
+                },
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (sw_rect, sw_resp) =
                     ui.allocate_exact_size(Vec2::new(34.0, 18.0), Sense::hover());
