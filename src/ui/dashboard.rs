@@ -2719,30 +2719,34 @@ fn power_mode_tile(
 
     let id = ui.id().with(("pm_tile", mode.label()));
     let hovered = clickable && ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let active_t = crate::ui::motion::animate_t(
+        ui.ctx(),
+        id.with("active_anim"),
+        if active { 1.0 } else { 0.0 },
+        crate::ui::motion::DUR_EXPRESSIVE,
+    );
+    let active_ease = crate::ui::motion::ease_out_cubic(active_t);
+    let hover_t = crate::ui::motion::ease_out_cubic(crate::ui::motion::animate_t(
+        ui.ctx(),
+        id.with("hover_anim"),
+        if hovered { 1.0 } else { 0.0 },
+        crate::ui::motion::DUR_FAST,
+    ));
 
-    let fill = if active {
-        let tint_strength = if mode == PowerMode::Balanced {
-            0.06
-        } else {
-            0.11
-        };
-        crate::ui::theme::tint_surface(BG_CARD, accent, tint_strength)
-    } else if hovered {
-        BG_HOVER
+    let tint_strength = if mode == PowerMode::Balanced {
+        0.06
     } else {
-        BG_CARD
+        0.11
     };
+    let active_fill = crate::ui::theme::tint_surface(BG_CARD, accent, tint_strength);
+    let base_fill = crate::ui::motion::lerp_color(BG_CARD, BG_HOVER, hover_t);
+    let fill = crate::ui::motion::lerp_color(base_fill, active_fill, active_ease);
 
-    let border = if active {
-        Stroke::new(
-            1.5_f32,
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 190),
-        )
-    } else if hovered {
-        Stroke::new(1.0_f32, BORDER_STRONG)
-    } else {
-        Stroke::new(1.0_f32, BORDER_SUBTLE)
-    };
+    let active_border_col =
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 190);
+    let base_border_col = crate::ui::motion::lerp_color(BORDER_SUBTLE, BORDER_STRONG, hover_t);
+    let border_col = crate::ui::motion::lerp_color(base_border_col, active_border_col, active_ease);
+    let border = Stroke::new(1.0_f32 + 0.5_f32 * active_ease, border_col);
 
     let mut inner_outcome = TileOutcome::None;
 
@@ -2757,17 +2761,20 @@ fn power_mode_tile(
                 let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
                 let dot_color = if blocked { TEXT_DISABLED } else { accent };
                 ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
-                if active {
+                if active_t > 0.01 {
+                    let halo_eased = crate::ui::motion::ease_out_back(active_t);
+                    let halo_r = 4.0 + 2.4 * halo_eased;
+                    let halo_a = (110.0 * active_ease).round() as u8;
                     ui.painter().circle_stroke(
                         dot_rect.center(),
-                        6.0,
+                        halo_r,
                         Stroke::new(
                             1.0_f32,
                             Color32::from_rgba_unmultiplied(
                                 accent.r(),
                                 accent.g(),
                                 accent.b(),
-                                100,
+                                halo_a,
                             ),
                         ),
                     );

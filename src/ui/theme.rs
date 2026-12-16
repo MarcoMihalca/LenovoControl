@@ -8,6 +8,7 @@ use egui::{
 
 use crate::hardware::gamezone::PowerMode;
 use crate::ui::icons::{paint_icon, IconKind};
+use crate::ui::motion::{animate_t, ease_out_cubic, lerp_color, DUR_FAST, DUR_METER, DUR_NORMAL};
 
 // Restrained Slate Surface System (DESIGN.md)
 pub const BG_CANVAS: Color32 = Color32::from_rgb(12, 15, 20);
@@ -457,25 +458,28 @@ pub(crate) fn paint_toggle_switch(
 /// Uniform segmented option button intended to sit inside `well_frame()`.
 pub fn segmented_button(ui: &mut Ui, label: &str, selected: bool, accent: Color32) -> Response {
     let enabled = ui.is_enabled();
-    let fill = if selected {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 30)
-    } else {
-        Color32::TRANSPARENT
-    };
-    let stroke = if selected {
+    let sel_id = ui.id().with(("seg_sel_anim", label));
+    let sel_t = ease_out_cubic(animate_t(
+        ui.ctx(),
+        sel_id,
+        if selected { 1.0 } else { 0.0 },
+        DUR_NORMAL,
+    ));
+    let target_fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 32);
+    let fill = lerp_color(Color32::TRANSPARENT, target_fill, sel_t);
+    let border_alpha = (155.0 * sel_t).round() as u8;
+    let stroke = if border_alpha > 2 {
         Stroke::new(
             1.0_f32,
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150),
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), border_alpha),
         )
     } else {
         Stroke::NONE
     };
     let text_color = if !enabled {
         TEXT_DISABLED
-    } else if selected {
-        TEXT_PRIMARY
     } else {
-        TEXT_MUTED
+        lerp_color(TEXT_MUTED, TEXT_PRIMARY, sel_t)
     };
 
     let resp = ui.add(
@@ -492,11 +496,17 @@ pub fn segmented_button(ui: &mut Ui, label: &str, selected: bool, accent: Color3
     }
 }
 
-/// Subtle horizontal telemetry bar (5px tall) with framed track and tabular proportion.
+/// Subtle horizontal telemetry bar (5px tall) with framed track and smooth value glide.
 pub fn meter_bar(ui: &mut Ui, fraction: f32, color: Color32) {
     let desired = Vec2::new(ui.available_width().max(40.0), 5.0);
-    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
-    paint_bar_track_and_fill(ui.painter(), rect, fraction, color);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
+    let target = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let anim_frac = animate_t(ui.ctx(), resp.id.with("meter_bar"), target, DUR_METER);
+    paint_bar_track_and_fill(ui.painter(), rect, anim_frac, color);
 }
 
 /// One telemetry series rendered inside `multi_meter_bar`.
@@ -579,14 +589,36 @@ fn paint_meter_bar_slot(ui: &mut Ui, width: f32, bar: &BarSeries<'_>, show_label
                 Pos2::new(rect.left(), rect.bottom() - bar_h),
                 Vec2::new(rect.width(), bar_h),
             );
-            paint_bar_track_and_fill(&painter, bar_rect, bar.fraction, bar.color);
+            let target = if bar.fraction.is_finite() {
+                bar.fraction.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let anim_frac = animate_t(
+                ui.ctx(),
+                resp.id.with(("meter_slot", bar.label)),
+                target,
+                DUR_METER,
+            );
+            paint_bar_track_and_fill(&painter, bar_rect, anim_frac, bar.color);
         }
 
         resp.on_hover_text(format!("{}: {}", bar.label, bar.value_text));
     } else {
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, bar_h), Sense::hover());
         if ui.is_rect_visible(rect) {
-            paint_bar_track_and_fill(ui.painter(), rect, bar.fraction, bar.color);
+            let target = if bar.fraction.is_finite() {
+                bar.fraction.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let anim_frac = animate_t(
+                ui.ctx(),
+                resp.id.with(("meter_slot_compact", bar.label)),
+                target,
+                DUR_METER,
+            );
+            paint_bar_track_and_fill(ui.painter(), rect, anim_frac, bar.color);
         }
         resp.on_hover_text(format!("{}: {}", bar.label, bar.value_text));
     }
@@ -804,28 +836,33 @@ pub fn icon_button(
     if ui.is_rect_visible(rect) {
         let hovered = enabled && response.hovered();
         let active = enabled && response.is_pointer_button_down_on();
+        let hover_t = ease_out_cubic(animate_t(
+            ui.ctx(),
+            response.id.with("icon_btn_hover"),
+            if hovered { 1.0 } else { 0.0 },
+            DUR_FAST,
+        ));
+        let press_t = animate_t(
+            ui.ctx(),
+            response.id.with("icon_btn_press"),
+            if active { 1.0 } else { 0.0 },
+            0.07,
+        );
 
         let (fill, border_color) = if !enabled {
             (BG_WELL, BORDER_SUBTLE)
         } else if let Some(c) = accent {
-            let alpha = if active {
-                52
-            } else if hovered {
-                40
-            } else {
-                26
-            };
-            let b_alpha = if hovered { 210 } else { 140 };
+            let alpha = (26.0 + 14.0 * hover_t + 14.0 * press_t).round() as u8;
+            let b_alpha = (140.0 + 70.0 * hover_t).round() as u8;
             (
                 Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha),
                 Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), b_alpha),
             )
-        } else if active {
-            (BG_ACTIVE, BORDER_STRONG)
-        } else if hovered {
-            (BG_HOVER, BORDER_STRONG)
         } else {
-            (BG_WELL, BORDER_SUBTLE)
+            let base_fill = lerp_color(BG_WELL, BG_HOVER, hover_t);
+            let final_fill = lerp_color(base_fill, BG_ACTIVE, press_t);
+            let final_border = lerp_color(BORDER_SUBTLE, BORDER_STRONG, hover_t.max(press_t));
+            (final_fill, final_border)
         };
 
         let painter = ui.painter();
