@@ -5,6 +5,7 @@ pub mod dashboard;
 pub mod fans;
 pub mod hardware_tab;
 pub mod icons;
+pub mod motion;
 pub mod theme;
 
 use std::collections::BTreeMap;
@@ -91,6 +92,7 @@ struct StatusToast {
     message: String,
     is_err: bool,
     remaining: Duration,
+    created_at: Instant,
     last_tick: Instant,
 }
 
@@ -114,6 +116,8 @@ enum UiHardwareNotification {
 
 pub struct LoqApp {
     tab: Tab,
+    last_rendered_tab: Tab,
+    tab_changed_at: Instant,
     hw: Arc<HardwareController>,
     snap: FullHardwareSnapshot,
     telemetry: Arc<RwLock<TelemetryStore>>,
@@ -478,6 +482,8 @@ impl LoqApp {
 
         let mut app = Self {
             tab: Tab::Dashboard,
+            last_rendered_tab: Tab::Dashboard,
+            tab_changed_at: Instant::now() - Duration::from_secs(1),
             hw,
             snap,
             telemetry,
@@ -830,11 +836,13 @@ impl LoqApp {
         } else {
             Duration::from_millis(4500)
         };
+        let now = Instant::now();
         self.status_toast = Some(StatusToast {
             message: m,
             is_err,
             remaining: duration,
-            last_tick: Instant::now(),
+            created_at: now,
+            last_tick: now,
         });
     }
 
@@ -1605,32 +1613,40 @@ fn sidebar_nav_item(ui: &mut Ui, icon: IconKind, label: &str, selected: bool) ->
 
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
-        let fill = if selected {
-            BG_ACTIVE
-        } else if hovered {
-            BG_HOVER
-        } else {
-            Color32::TRANSPARENT
-        };
-        let border = if selected {
-            Stroke::new(1.0_f32, BORDER_STRONG)
-        } else {
-            Stroke::NONE
-        };
+        let sel_t = motion::ease_out_cubic(motion::animate_t(
+            ui.ctx(),
+            response.id.with("nav_sel"),
+            if selected { 1.0 } else { 0.0 },
+            motion::DUR_NORMAL,
+        ));
+        let hov_t = motion::ease_out_cubic(motion::animate_t(
+            ui.ctx(),
+            response.id.with("nav_hov"),
+            if hovered && !selected { 1.0 } else { 0.0 },
+            motion::DUR_FAST,
+        ));
+
+        let hover_fill = motion::lerp_color(Color32::TRANSPARENT, BG_HOVER, hov_t);
+        let fill = motion::lerp_color(hover_fill, BG_ACTIVE, sel_t);
+        let border_alpha = (BORDER_STRONG.a() as f32 * sel_t).round() as u8;
 
         let painter = ui.painter();
         painter.rect_filled(rect, CornerRadius::same(7), fill);
-        if border != Stroke::NONE {
-            painter.rect_stroke(rect, CornerRadius::same(7), border, egui::StrokeKind::Inside);
-        }
-
-        // 3x16px left active rail indicator
-        if selected {
-            let rail = Rect::from_center_size(
-                Pos2::new(rect.left() + 2.5, rect.center().y),
-                Vec2::new(3.0, 16.0),
+        if border_alpha > 2 {
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(7),
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(
+                        BORDER_STRONG.r(),
+                        BORDER_STRONG.g(),
+                        BORDER_STRONG.b(),
+                        border_alpha,
+                    ),
+                ),
+                egui::StrokeKind::Inside,
             );
-            painter.rect_filled(rail, CornerRadius::same(2), ACCENT_QUIET);
         }
 
         if response.has_focus() {
@@ -1642,24 +1658,15 @@ fn sidebar_nav_item(ui: &mut Ui, icon: IconKind, label: &str, selected: bool) ->
             );
         }
 
-        let icon_color = if selected {
-            ACCENT_QUIET
-        } else if hovered {
-            TEXT_PRIMARY
-        } else {
-            TEXT_MUTED
-        };
+        let icon_base = motion::lerp_color(TEXT_MUTED, TEXT_PRIMARY, hov_t);
+        let icon_color = motion::lerp_color(icon_base, ACCENT_QUIET, sel_t);
         let icon_rect = Rect::from_center_size(
             Pos2::new(rect.left() + 18.0, rect.center().y),
             Vec2::splat(15.0),
         );
         paint_icon(painter, icon_rect, icon, icon_color);
 
-        let text_color = if selected || hovered {
-            TEXT_PRIMARY
-        } else {
-            TEXT_MUTED
-        };
+        let text_color = motion::lerp_color(TEXT_MUTED, TEXT_PRIMARY, sel_t.max(hov_t));
         let galley = painter.layout_no_wrap(
             label.to_owned(),
             FontId::new(13.0, FontFamily::Proportional),
@@ -2079,17 +2086,35 @@ impl eframe::App for LoqApp {
                         "Ctrl+5",
                     ),
                 ];
+                let mut active_nav_rect: Option<Rect> = None;
                 for (tab, icon, label, shortcut) in nav_items {
-                    if sidebar_nav_item(ui, icon, label, self.tab == tab)
-                        .on_hover_text(format!("{label} ({shortcut})"))
-                        .clicked()
-                    {
+                    let resp = sidebar_nav_item(ui, icon, label, self.tab == tab)
+                        .on_hover_text(format!("{label} ({shortcut})"));
+                    if self.tab == tab {
+                        active_nav_rect = Some(resp.rect);
+                    }
+                    if resp.clicked() {
                         self.tab = tab;
                         if tab == Tab::Automation && self.diagnostic_text.is_empty() {
                             self.request_async_diagnostic(ctx);
                         }
                     }
                     ui.add_space(2.0);
+                }
+                // Gliding 3x18px active rail indicator across the 5 sidebar tabs
+                if let Some(target_rect) = active_nav_rect {
+                    let rail_y = motion::animate_t(
+                        ctx,
+                        egui::Id::new("loq_sidebar_active_rail_y"),
+                        target_rect.center().y,
+                        motion::DUR_NORMAL,
+                    );
+                    let rail = Rect::from_center_size(
+                        Pos2::new(target_rect.left() + 2.5, rail_y),
+                        Vec2::new(3.0, 18.0),
+                    );
+                    ui.painter()
+                        .rect_filled(rail, CornerRadius::same(2), ACCENT_QUIET);
                 }
 
                 let cool_remaining = self
@@ -2513,9 +2538,30 @@ impl eframe::App for LoqApp {
                     ui.add_space(10.0);
                 }
 
+                if self.tab != self.last_rendered_tab {
+                    self.last_rendered_tab = self.tab;
+                    self.tab_changed_at = Instant::now();
+                }
+                let tab_anim_t = if motion::animations_enabled() {
+                    let elapsed = self.tab_changed_at.elapsed().as_secs_f32();
+                    if elapsed < 0.16 {
+                        ctx.request_repaint();
+                        motion::ease_out_cubic(elapsed / 0.16)
+                    } else {
+                        1.0
+                    }
+                } else {
+                    1.0
+                };
+
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| match self.tab {
+                    .show(ui, |ui| {
+                        if tab_anim_t < 0.999 {
+                            ui.add_space((1.0 - tab_anim_t) * 7.0);
+                            ui.multiply_opacity(0.35 + 0.65 * tab_anim_t);
+                        }
+                        match self.tab {
                         Tab::Dashboard => {
                             let mut actions = Vec::new();
                             let ai_status = self.ai_engine.status();
@@ -3349,6 +3395,7 @@ impl eframe::App for LoqApp {
                                 }
                             }
                         }
+                    }
                     });
             });
 
@@ -3422,17 +3469,33 @@ impl eframe::App for LoqApp {
         let screen_size = screen_rect.size();
 
         // Blocking backdrop scrim behind any open modal (swallows clicks to background panels;
-        // clicking scrim closes non-destructive Specificații modal)
-        if any_modal_open {
+        // smoothly fades in/out without blocking background clicks once closed)
+        let scrim_t = motion::ease_out_cubic(motion::animate_t(
+            ctx,
+            egui::Id::new("loq_modal_scrim_anim"),
+            if any_modal_open { 1.0 } else { 0.0 },
+            motion::DUR_FAST,
+        ));
+        if any_modal_open || scrim_t > 0.01 {
+            let scrim_alpha = (135.0 * scrim_t).round() as u8;
             egui::Area::new(egui::Id::new("loq_modal_backdrop_scrim"))
                 .order(egui::Order::Middle)
                 .fixed_pos(screen_rect.min)
-                .interactable(true)
+                .interactable(any_modal_open)
                 .show(ctx, |ui| {
-                    let (rect, scrim_resp) = ui.allocate_exact_size(screen_size, Sense::click());
-                    ui.painter()
-                        .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(135));
-                    if scrim_resp.clicked()
+                    let sense = if any_modal_open {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    };
+                    let (rect, scrim_resp) = ui.allocate_exact_size(screen_size, sense);
+                    ui.painter().rect_filled(
+                        rect,
+                        CornerRadius::ZERO,
+                        Color32::from_black_alpha(scrim_alpha),
+                    );
+                    if any_modal_open
+                        && scrim_resp.clicked()
                         && self.show_specs_modal
                         && self.pending_gpu_reboot_mode.is_none()
                         && !self.show_custom_editor
@@ -4137,11 +4200,28 @@ impl eframe::App for LoqApp {
             let mut dismiss = false;
             let mut hovered = false;
 
+            let (toast_alpha, toast_y_off, toast_animating) = if motion::animations_enabled() {
+                let age = now.saturating_duration_since(toast.created_at).as_secs_f32();
+                let in_raw = (age / motion::DUR_NORMAL).clamp(0.0, 1.0);
+                let in_t = motion::ease_out_cubic(in_raw);
+                let rem_s = toast.remaining.as_secs_f32();
+                let out_t = if rem_s < 0.28 {
+                    (rem_s / 0.28).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let animating = in_raw < 1.0 || rem_s < 0.28;
+                (in_t * out_t, -18.0 + (1.0 - in_t) * 14.0, animating)
+            } else {
+                (1.0, -18.0, false)
+            };
+
             let area_resp = egui::Area::new(egui::Id::new("loq_bottom_right_toast"))
-                .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
+                .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, toast_y_off))
                 .order(egui::Order::Foreground)
                 .interactable(true)
                 .show(ctx, |ui| {
+                    ui.multiply_opacity(toast_alpha);
                     let frame_resp = Frame::new()
                         .fill(BG_CARD)
                         .stroke(Stroke::new(
@@ -4217,7 +4297,11 @@ impl eframe::App for LoqApp {
                 toast.remaining = toast.remaining.saturating_sub(dt);
             }
             if !dismiss && !toast.remaining.is_zero() {
-                ctx.request_repaint_after(toast.remaining.min(Duration::from_millis(200)));
+                if toast_animating {
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(toast.remaining.min(Duration::from_millis(200)));
+                }
                 self.status_toast = Some(toast);
             }
         }
