@@ -17,11 +17,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_RESTORE, SW_SHOW,
 };
 
-use loq_control::config::{reject_reparse_point, AppConfig};
-use loq_control::hardware::telemetry::{spawn_telemetry_thread, TelemetryStore};
-use loq_control::hardware::{build_probe_report, HardwareController};
-use loq_control::tray::{generate_icon_rgba, uncloak_window_for_show, MAIN_WINDOW_TITLE};
-use loq_control::ui::LoqApp;
+use lenovo_control::config::{reject_reparse_point, AppConfig};
+use lenovo_control::hardware::telemetry::{spawn_telemetry_thread, TelemetryStore};
+use lenovo_control::hardware::{build_probe_report, HardwareController};
+use lenovo_control::tray::{generate_icon_rgba, uncloak_window_for_show, MAIN_WINDOW_TITLE};
+use lenovo_control::ui::LoqApp;
 
 struct SingleInstanceGuard(HANDLE);
 
@@ -154,7 +154,7 @@ fn main() -> eframe::Result<()> {
     if !is_probe {
         std::panic::set_hook(Box::new(|info| {
             show_error_dialog(
-                loq_control::i18n::tr(
+                lenovo_control::i18n::tr(
                     "LOQControl — Unexpected Error",
                     "LOQControl — Eroare neașteptată",
                 ),
@@ -197,7 +197,7 @@ fn main() -> eframe::Result<()> {
     };
 
     let cfg = AppConfig::load_or_default();
-    loq_control::i18n::set_language(cfg.ui.language);
+    lenovo_control::i18n::set_language(cfg.ui.language);
     // Only start minimized when launched with `--minimized` (e.g. from Task Scheduler Startup Mode)
     let start_min = start_minimized;
 
@@ -267,7 +267,7 @@ fn main() -> eframe::Result<()> {
             ),
             &format!(
                 "{}:\n\n{err}",
-                loq_control::i18n::tr(
+                lenovo_control::i18n::tr(
                     "Could not start the eframe/OpenGL interface",
                     "Nu s-a putut porni interfața grafică eframe/OpenGL",
                 )

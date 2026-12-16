@@ -8,6 +8,7 @@ pub mod gamezone;
 pub mod igpu;
 pub mod lighting;
 pub mod power_limits;
+pub mod services;
 pub mod specs;
 pub mod telemetry;
 pub mod wmi_client;
@@ -811,7 +812,7 @@ impl HardwareController {
     /// Generates a comprehensive, strictly read-only hardware diagnostic report via the WMI worker thread.
     pub fn build_probe_report(&self) -> String {
         let mut out = String::new();
-        out.push_str("=== LOQControl Hardware Probe (Read-Only) ===\n");
+        out.push_str("=== LenovoControl Hardware Probe (Read-Only) ===\n");
         out.push_str(&format!("Elevated (Admin): {}\n", is_elevated()));
 
         let diag_lines = self.with_wmi(|wmi| {
@@ -1102,7 +1103,7 @@ pub fn trigger_windows_shutdown() {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let shutdown_exe = crate::automation::autostart::system32_exe("shutdown.exe");
     let _ = std::process::Command::new(shutdown_exe)
-        .args(["/s", "/t", "0", "/c", "LOQControl Cool Shutdown"])
+        .args(["/s", "/t", "0", "/c", "LenovoControl Cool Shutdown"])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 }

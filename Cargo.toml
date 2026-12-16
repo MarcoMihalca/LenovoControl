@@ -1,6 +1,6 @@
 [package]
-name = "loq-control"
-version = "0.1.10"
+name = "lenovo-control"
+version = "0.1.11"
 edition = "2021"
 description = "Lightweight native Rust hardware controller for Lenovo LOQ, Legion, and IdeaPad Gaming laptops"
 authors = ["MarcoMihalca"]
@@ -10,11 +10,11 @@ keywords = ["lenovo", "loq", "legion", "fan-control", "hardware"]
 categories = ["hardware-support", "gui"]
 
 [lib]
-name = "loq_control"
+name = "lenovo_control"
 path = "src/lib.rs"
 
 [[bin]]
-name = "loq-control"
+name = "lenovo-control"
 path = "src/main.rs"
 
 [dependencies]
@@ -36,6 +36,7 @@ crossbeam-channel = "0.5"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
@@ -45,6 +46,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Performance",
     "Win32_System_Power",
     "Win32_System_Registry",
+    "Win32_System_Services",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_System_Wmi",
@@ -55,6 +57,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Gdi",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

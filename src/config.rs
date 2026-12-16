@@ -362,8 +362,61 @@ impl Default for AppConfig {
     }
 }
 
-/// Rejects symlinks, junctions, and NTFS reparse points along the target path and all of its
-/// existing ancestors before privileged directory creation or file writes.
+const REPARSE_POINT_ERR_MSG: &str =
+    "Refusing access through a symbolic link, junction, or unsupported reparse point";
+
+/// Returns `true` when `tag` is one of Microsoft's non-name-surrogate Cloud Files filter tags
+/// (`IO_REPARSE_TAG_CLOUD` `0x9000001A` through `IO_REPARSE_TAG_CLOUD_F` `0x9000F01A`), such as
+/// Windows 11 OneDrive-synced `Desktop` and `Documents` folders.
+///
+/// Symlinks (`0xA000000C`), mount points / junctions (`0xA0000003`), app-exec links, any
+/// name-surrogate tag (bit 29 set), and all non-Microsoft tags return `false`.
+pub fn is_cloud_sync_reparse_tag(tag: u32) -> bool {
+    const IS_MICROSOFT: u32 = 0x8000_0000;
+    const IS_NAME_SURROGATE: u32 = 0x2000_0000;
+    const CLOUD_TAG_MASK: u32 = 0xFFFF_0FFF;
+    const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+
+    (tag & IS_MICROSOFT) != 0
+        && (tag & IS_NAME_SURROGATE) == 0
+        && (tag & CLOUD_TAG_MASK) == IO_REPARSE_TAG_CLOUD
+}
+
+/// Returns `true` when `err` was produced by [`reject_reparse_point`].
+pub fn is_reparse_point_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied && err.to_string() == REPARSE_POINT_ERR_MSG
+}
+
+#[cfg(windows)]
+fn read_reparse_tag(path: &std::path::Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    while matches!(wide.last().copied(), Some(0x005C | 0x002F)) {
+        wide.pop();
+    }
+    if wide.is_empty() || wide.last().copied() == Some(0x003A) {
+        // Bare drive specifier (e.g. "C:") — cannot be queried as a reparse point via FindFirstFileW
+        return None;
+    }
+    wide.push(0);
+
+    unsafe {
+        let mut data = WIN32_FIND_DATAW::default();
+        let handle = FindFirstFileW(PCWSTR(wide.as_ptr()), &mut data).ok()?;
+        let _ = FindClose(handle);
+        Some(data.dwReserved0)
+    }
+}
+
+/// Rejects symlinks, junctions, and unsupported NTFS reparse points along the target path and all
+/// of its existing ancestors before privileged directory creation or file access.
+///
+/// Microsoft Cloud Files filter tags (`IO_REPARSE_TAG_CLOUD*`, used by OneDrive Folder Backup on
+/// `Desktop` and `Documents`) are explicitly permitted because they are non-name-surrogate tags
+/// and cannot redirect writes to another target path.
 pub fn reject_reparse_point(path: &std::path::Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
@@ -371,19 +424,20 @@ pub fn reject_reparse_point(path: &std::path::Path) -> std::io::Result<()> {
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
         for candidate in path.ancestors() {
-            if candidate.as_os_str().is_empty() {
+            if candidate.as_os_str().is_empty() || candidate.parent().is_none() {
                 continue;
             }
             match fs::symlink_metadata(candidate) {
                 Ok(meta) => {
                     if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            format!(
-                                "Refusing elevated write through reparse point: {}",
-                                candidate.display()
-                            ),
-                        ));
+                        let allowed_cloud =
+                            read_reparse_tag(candidate).is_some_and(is_cloud_sync_reparse_tag);
+                        if !allowed_cloud {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                REPARSE_POINT_ERR_MSG,
+                            ));
+                        }
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -398,7 +452,7 @@ pub fn reject_reparse_point(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -432,14 +486,47 @@ fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> std::io:
     }
 }
 
+/// One-time migration from the legacy `LOQControl` config path to `target`.
+///
+/// Copies via atomic replace only when `target` does not yet exist and `legacy` exists, passes
+/// [`reject_reparse_point`], and deserializes cleanly as [`AppConfig`]. Never deletes or overwrites
+/// an existing file.
+pub fn migrate_legacy_config_at(legacy: &std::path::Path, target: &std::path::Path) -> bool {
+    if target.exists() || !legacy.exists() {
+        return false;
+    }
+    if reject_reparse_point(legacy).is_err() || reject_reparse_point(target).is_err() {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(legacy) else {
+        return false;
+    };
+    let Ok(mut parsed) = toml::from_str::<AppConfig>(&raw) else {
+        return false;
+    };
+    parsed.ui.ensure_all_cards();
+    parsed.save_to_path(target).is_ok()
+}
+
 impl AppConfig {
-    pub fn config_path() -> Result<PathBuf, ConfigError> {
+    pub fn legacy_config_path() -> Result<PathBuf, ConfigError> {
         let dirs = ProjectDirs::from("io", "loqcontrol", "LOQControl")
             .ok_or(ConfigError::NoConfigDir)?;
         Ok(dirs.config_dir().join("config.toml"))
     }
 
+    pub fn config_path() -> Result<PathBuf, ConfigError> {
+        let dirs = ProjectDirs::from("io", "lenovocontrol", "LenovoControl")
+            .ok_or(ConfigError::NoConfigDir)?;
+        Ok(dirs.config_dir().join("config.toml"))
+    }
+
     pub fn load_or_default() -> Self {
+        if let (Ok(legacy), Ok(target)) = (Self::legacy_config_path(), Self::config_path()) {
+            if migrate_legacy_config_at(&legacy, &target) {
+                tracing::info!("Migrated legacy LOQControl config.toml to LenovoControl");
+            }
+        }
         match Self::load() {
             Ok(mut cfg) => {
                 cfg.ui.ensure_all_cards();
@@ -497,12 +584,17 @@ impl AppConfig {
 
     pub fn save(&self) -> Result<PathBuf, ConfigError> {
         let path = Self::config_path()?;
+        self.save_to_path(&path)?;
+        Ok(path)
+    }
+
+    fn save_to_path(&self, path: &std::path::Path) -> Result<(), ConfigError> {
         // Validate all existing ancestor directories BEFORE creating any missing directories
-        reject_reparse_point(&path)?;
+        reject_reparse_point(path)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        reject_reparse_point(&path)?;
+        reject_reparse_point(path)?;
         let serialized = toml::to_string_pretty(self)?;
         let pid = std::process::id();
         let nanos = std::time::SystemTime::now()
@@ -520,11 +612,11 @@ impl AppConfig {
             f.write_all(serialized.as_bytes())?;
             f.sync_all()?;
         }
-        if let Err(err) = atomic_replace_file(&tmp_path, &path) {
+        if let Err(err) = atomic_replace_file(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(ConfigError::Io(err));
         }
-        Ok(path)
+        Ok(())
     }
 }
 
@@ -551,14 +643,86 @@ mod tests {
     }
 
     #[test]
-    fn config_path_uses_loqcontrol_org() {
+    fn config_path_uses_lenovocontrol_org() {
         let path = AppConfig::config_path().expect("config path");
         let normalized = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
         assert!(
-            normalized.ends_with("\\loqcontrol\\loqcontrol\\config\\config.toml")
-                || normalized.ends_with("\\loqcontrol\\config.toml"),
+            normalized.ends_with("\\lenovocontrol\\lenovocontrol\\config\\config.toml")
+                || normalized.ends_with("\\lenovocontrol\\config.toml"),
             "unexpected config path layout: {normalized}"
         );
+        let legacy = AppConfig::legacy_config_path().expect("legacy config path");
+        let leg_norm = legacy.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        assert!(leg_norm.contains("\\loqcontrol\\"), "unexpected legacy layout: {leg_norm}");
+    }
+
+    #[test]
+    fn cloud_sync_reparse_tag_allowlist() {
+        assert!(is_cloud_sync_reparse_tag(0x9000_001A)); // IO_REPARSE_TAG_CLOUD
+        assert!(is_cloud_sync_reparse_tag(0x9000_101A)); // IO_REPARSE_TAG_CLOUD_1
+        assert!(is_cloud_sync_reparse_tag(0x9000_F01A)); // IO_REPARSE_TAG_CLOUD_F
+
+        assert!(!is_cloud_sync_reparse_tag(0xA000_000C)); // IO_REPARSE_TAG_SYMLINK
+        assert!(!is_cloud_sync_reparse_tag(0xA000_0003)); // IO_REPARSE_TAG_MOUNT_POINT
+        assert!(!is_cloud_sync_reparse_tag(0x8000_001B)); // IO_REPARSE_TAG_APPEXECLINK
+        assert!(!is_cloud_sync_reparse_tag(0xB000_001A)); // name-surrogate bit set
+        assert!(!is_cloud_sync_reparse_tag(0x1000_001A)); // non-Microsoft bit
+        assert!(!is_cloud_sync_reparse_tag(0x0000_0000));
+    }
+
+    #[test]
+    fn reject_reparse_point_handles_normal_trailing_slash_and_root() {
+        let dir = std::env::temp_dir().join(format!("lenovocontrol_rp_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("sample.toml");
+        fs::write(&file, "smart_fn_lock = true\n").expect("write sample");
+
+        assert!(reject_reparse_point(std::path::Path::new(r"C:\")).is_ok());
+        assert!(reject_reparse_point(&dir).is_ok());
+        let with_slash = PathBuf::from(format!("{}\\", dir.display()));
+        assert!(reject_reparse_point(&with_slash).is_ok());
+        assert!(reject_reparse_point(&file).is_ok());
+        assert!(reject_reparse_point(&dir.join("missing\\nested.toml")).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_legacy_config_copies_only_when_target_missing() {
+        let base = std::env::temp_dir().join(format!("lenovocontrol_mig_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let legacy = base.join("old").join("config.toml");
+        let target = base.join("new").join("config.toml");
+
+        // Missing legacy -> false
+        assert!(!migrate_legacy_config_at(&legacy, &target));
+
+        // Valid legacy, missing target -> migrates and preserves legacy
+        let mut old_cfg = AppConfig::default();
+        old_cfg.smart_fn_lock = false;
+        old_cfg.ui.cool_shutdown_minutes = 7;
+        old_cfg.save_to_path(&legacy).expect("save legacy");
+
+        assert!(migrate_legacy_config_at(&legacy, &target));
+        assert!(legacy.exists());
+        let migrated: AppConfig =
+            toml::from_str(&fs::read_to_string(&target).expect("read target")).expect("parse");
+        assert!(!migrated.smart_fn_lock);
+        assert_eq!(migrated.ui.cool_shutdown_minutes, 7);
+
+        // Existing target must NEVER be overwritten
+        let mut newer = AppConfig::default();
+        newer.smart_fn_lock = true;
+        newer.ui.cool_shutdown_minutes = 12;
+        newer.save_to_path(&target).expect("save newer");
+
+        assert!(!migrate_legacy_config_at(&legacy, &target));
+        let kept: AppConfig =
+            toml::from_str(&fs::read_to_string(&target).expect("read kept")).expect("parse");
+        assert!(kept.smart_fn_lock);
+        assert_eq!(kept.ui.cool_shutdown_minutes, 12);
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
