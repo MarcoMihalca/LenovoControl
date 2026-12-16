@@ -315,11 +315,11 @@ pub fn render_automation_tab(
 
     ui.add_space(10.0);
 
-    // 2. AC vs Battery Rule Editors (2 columns, or stacked when very narrow)
+    // 2. AC vs Battery Rule Editors (2 columns, or stacked below 680px to prevent combo overflow)
     let global_enabled = config.automation.enabled;
     let dc_title = tr("On Battery (DC)", "Pe Baterie (DC)");
     let ac_title = tr("On Charger (AC)", "Pe Încărcător (AC)");
-    if ui.available_width() < 540.0 {
+    if ui.available_width() < 680.0 {
         if render_rule_card(
             ui,
             "dc",
@@ -499,25 +499,18 @@ fn setting_toggle_row(
             },
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Paint the pill non-interactively so the entire row is one single keyboard focus stop
+            // Paint using the shared theme toggle (9.07:1 WCAG 1.4.11 knob contrast) so the entire row is one focus stop
             let (rect, _) = ui.allocate_exact_size(Vec2::new(34.0, 18.0), egui::Sense::hover());
             if ui.is_rect_visible(rect) {
-                let anim = ui.ctx().animate_bool(
+                crate::ui::theme::paint_toggle_switch(
+                    ui,
+                    rect,
                     ui.id().with(("setting_pill_anim", title)),
                     value,
+                    enabled,
+                    false,
+                    false,
                 );
-                let track = if !enabled {
-                    Color32::from_rgb(26, 32, 42)
-                } else if value {
-                    ACCENT_QUIET
-                } else {
-                    Color32::from_rgb(44, 54, 70)
-                };
-                let painter = ui.painter();
-                painter.rect_filled(rect, CornerRadius::same(9), track);
-                let cx = egui::lerp((rect.left() + 9.0)..=(rect.right() - 9.0), anim);
-                let knob = if enabled { TEXT_PRIMARY } else { TEXT_DISABLED };
-                painter.circle_filled(egui::Pos2::new(cx, rect.center().y), 6.5, knob);
             }
         });
     });
@@ -591,6 +584,10 @@ fn render_rule_card(
                     status_badge(ui, tr("Disabled globally", "Oprit global"), ACCENT_WARN);
                 } else if !rule.enabled {
                     status_badge(ui, tr("Disabled", "Oprit"), TEXT_MUTED);
+                } else if on_ac == hw.on_ac {
+                    status_badge(ui, tr("Active · Current", "Activ · Curent"), ACCENT_OK);
+                } else {
+                    status_badge(ui, tr("Armed", "Armat"), ACCENT_QUIET);
                 }
             });
         });
@@ -598,7 +595,7 @@ fn render_rule_card(
         ui.add_space(8.0);
 
         ui.add_enabled_ui(global_enabled, |ui| {
-            if edit_power_rule(ui, id_salt, rule, hw, global_enabled) {
+            if edit_power_rule(ui, id_salt, rule, hw, global_enabled, on_ac) {
                 changed = true;
             }
 
@@ -648,6 +645,7 @@ fn edit_power_rule(
     rule: &mut PowerAutomationRule,
     hw: &FullHardwareSnapshot,
     global_enabled: bool,
+    is_ac: bool,
 ) -> bool {
     let mut changed = false;
     let supported_rates = &hw.display.supported_rates;
@@ -656,7 +654,7 @@ fn edit_power_rule(
     let kb_ok = hw.keyboard_backlight.supported;
     let fs_ok = hw.capabilities.has_other_method || hw.gamezone_caps.fan_cooling_supported;
     let card_w = ui.available_width();
-    let combo_w = (card_w - 126.0).clamp(110.0, 185.0);
+    let combo_w = (card_w * 0.45).clamp(100.0, 175.0);
     let unchanged_lbl = tr("Unchanged", "Neschimbat");
     let unavail_lbl = tr("Unavailable", "Indisponibil");
 
@@ -680,7 +678,17 @@ fn edit_power_rule(
     ui.add_enabled_ui(rule.enabled, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
 
-        // Power Mode
+        // Power Mode (omit AC-only Performance/Custom on DC battery rules)
+        let allowed_modes: &[PowerMode] = if is_ac {
+            &[
+                PowerMode::Quiet,
+                PowerMode::Balanced,
+                PowerMode::Performance,
+                PowerMode::Custom,
+            ]
+        } else {
+            &[PowerMode::Quiet, PowerMode::Balanced]
+        };
         ui.horizontal(|ui| {
             ui.label(RichText::new("Power Mode").size(12.0).color(TEXT_MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -700,12 +708,7 @@ fn edit_power_rule(
                             {
                                 changed = true;
                             }
-                            for mode in [
-                                PowerMode::Quiet,
-                                PowerMode::Balanced,
-                                PowerMode::Performance,
-                                PowerMode::Custom,
-                            ] {
+                            for &mode in allowed_modes {
                                 if ui
                                     .selectable_value(&mut rule.power_mode, Some(mode), mode.label())
                                     .changed()

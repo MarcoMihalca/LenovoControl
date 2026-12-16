@@ -356,13 +356,14 @@ pub fn render_fans_tab(
                 .to_string()
             } else if is_ro() {
                 format!(
-                    "Pornește ventilatoarele la turație maximă și oprește Windows automat după {cool_mins} min.\nClick-dreapta pentru a selecta alt interval."
+                    "Pornește ventilatoarele la turație maximă și oprește Windows automat după {cool_mins} min.\nClick pentru a alege durata și a confirma."
                 )
             } else {
                 format!(
-                    "Runs fans at maximum speed and automatically shuts down Windows after {cool_mins} min.\nRight-click to select another interval."
+                    "Runs fans at maximum speed and automatically shuts down Windows after {cool_mins} min.\nClick to pick duration and confirm."
                 )
             };
+            let cool_popup_id = ui.id().with("fans_cool_shutdown_popup");
             let cool_btn = icon_button(
                 ui,
                 IconKind::Snowflake,
@@ -379,8 +380,38 @@ pub fn render_fans_tab(
             .on_hover_text(&cool_tip)
             .on_disabled_hover_text(&cool_tip);
             if cool_can_start && cool_btn.clicked() {
-                actions.push(FanUiAction::ToggleCoolShutdown);
+                if cool_shutdown_active {
+                    actions.push(FanUiAction::ToggleCoolShutdown);
+                } else {
+                    ui.memory_mut(|m| m.toggle_popup(cool_popup_id));
+                }
             }
+            egui::popup_below_widget(
+                ui,
+                cool_popup_id,
+                &cool_btn,
+                egui::PopupCloseBehavior::CloseOnClickOutside,
+                |ui| {
+                    ui.set_min_width(210.0);
+                    if let Some(choice) =
+                        cool_shutdown_context_menu(ui, cool_mins, cool_shutdown_active)
+                    {
+                        match choice {
+                            CoolShutdownMenuChoice::SelectMinutes(m) => {
+                                actions.push(FanUiAction::SetCoolShutdownMinutes(m));
+                            }
+                            CoolShutdownMenuChoice::StartNow(m) => {
+                                actions.push(FanUiAction::StartCoolShutdownMinutes(m));
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            CoolShutdownMenuChoice::Cancel => {
+                                actions.push(FanUiAction::ToggleCoolShutdown);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                        }
+                    }
+                },
+            );
             cool_btn.context_menu(|ui| {
                 if let Some(choice) =
                     cool_shutdown_context_menu(ui, cool_mins, cool_shutdown_active)
@@ -636,7 +667,7 @@ pub fn render_fans_tab(
         };
 
         let col_gap = if ui.available_width() < 640.0 { 4.0 } else { 8.0 };
-        let cell_w = ((ui.available_width() - 96.0 - 10.0 * col_gap) / 10.0).clamp(40.0, 56.0);
+        let cell_w = ((ui.available_width() - 96.0 - 10.0 * col_gap) / 10.0).max(40.0);
 
         // Numeric table readout of all 10 points (Consolas tabular alignment; editable RPM in Custom Mode)
         egui::Grid::new("fan_table_grid")
@@ -827,6 +858,13 @@ fn render_custom_mode_footer(
     new_preset_name: &mut String,
     actions: &mut Vec<FanUiAction>,
 ) {
+    let reset_confirm_id = ui.id().with("fans_reset_bios_confirm");
+    let mut reset_pending: Option<Instant> = ui.data(|d| d.get_temp(reset_confirm_id));
+    if let Some(ts) = reset_pending {
+        if ts.elapsed() > Duration::from_secs(4) {
+            reset_pending = None;
+        }
+    }
     // 1. Primary actions + single compact BIOS base loader strip
     ui.horizontal_wrapped(|ui| {
         if icon_button(
@@ -838,38 +876,66 @@ fn render_custom_mode_footer(
         )
         .clicked()
         {
+            reset_pending = None;
             actions.push(FanUiAction::ApplyCurve(custom_curve.clone()));
         }
 
-        if icon_button(
+        if reset_pending.is_some() {
+            if icon_button(
+                ui,
+                IconKind::Warning,
+                tr("Confirm Reset BIOS?", "Confirmi Reset BIOS?"),
+                Some(ACCENT_PERFORMANCE),
+                on_ac,
+            )
+            .on_hover_text(tr(
+                "Click again to reset the Custom fan curve to BIOS defaults.",
+                "Apasă din nou pentru a reseta curba Custom la valorile din fabrică.",
+            ))
+            .clicked()
+            {
+                reset_pending = None;
+                actions.push(FanUiAction::ResetToBiosDefault);
+            }
+        } else if icon_button(
             ui,
             IconKind::Reset,
             tr("Reset BIOS", "Reset Default BIOS"),
             None,
             on_ac,
         )
+        .on_hover_text(tr(
+            "Click twice to reset the Custom fan curve to BIOS defaults.",
+            "Apasă de două ori pentru a reseta curba Custom la valorile din fabrică.",
+        ))
         .clicked()
         {
-            actions.push(FanUiAction::ResetToBiosDefault);
+            reset_pending = Some(Instant::now());
         }
 
-        if active_mode == Some(PowerMode::Custom)
-            && icon_button(
-                ui,
-                IconKind::Sliders,
-                tr("Power Limits & Profiles", "Limite Putere & Profiluri"),
-                Some(ACCENT_CUSTOM),
-                true,
-            )
-            .on_hover_text(tr(
-                "Open the power limits, BIOS presets, and saved profiles editor for Custom Mode.",
-                "Deschide editorul de limite putere, preseturi BIOS și profiluri salvate pentru Custom Mode.",
-            ))
-            .clicked()
+        let _ = active_mode;
+        if icon_button(
+            ui,
+            IconKind::Sliders,
+            tr("Power Limits & Profiles", "Limite Putere & Profiluri"),
+            Some(ACCENT_CUSTOM),
+            true,
+        )
+        .on_hover_text(tr(
+            "Open the power limits, BIOS presets, and saved profiles editor for Custom Mode.",
+            "Deschide editorul de limite putere, preseturi BIOS și profiluri salvate pentru Custom Mode.",
+        ))
+        .clicked()
         {
             actions.push(FanUiAction::OpenCustomLimitsEditor);
         }
     });
+    if let Some(ts) = reset_pending {
+        ui.data_mut(|d| d.insert_temp(reset_confirm_id, ts));
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+    } else {
+        ui.data_mut(|d| d.remove::<Instant>(reset_confirm_id));
+    }
 
     ui.add_space(8.0);
 
@@ -1279,7 +1345,8 @@ fn draw_fan_curve_plot(
     accent: Color32,
     editable: bool,
 ) {
-    let desired = Vec2::new(ui.available_width().max(420.0), 264.0);
+    let plot_h = (ui.available_height() * 0.36).clamp(185.0, 220.0);
+    let desired = Vec2::new(ui.available_width().max(420.0), plot_h);
     let sense = if editable {
         Sense::click_and_drag()
     } else {
@@ -1386,24 +1453,27 @@ fn draw_fan_curve_plot(
                 125,
             ),
         );
-        let floor_lbl_col = Color32::from_rgba_unmultiplied(
-            ACCENT_PERFORMANCE.r(),
-            ACCENT_PERFORMANCE.g(),
-            ACCENT_PERFORMANCE.b(),
-            190,
-        );
         for (zone, cap_lbl) in [(zone8, "≥65%"), (zone9, "≥80%")] {
             painter.rect_filled(zone, CornerRadius::ZERO, floor_fill);
             painter.line_segment(
                 [Pos2::new(zone.left(), zone.top()), Pos2::new(zone.right(), zone.top())],
                 floor_cap,
             );
+            let pill_rect = Rect::from_center_size(
+                Pos2::new(zone.center().x, zone.bottom() - 10.0),
+                Vec2::new(34.0, 14.0),
+            );
+            painter.rect_filled(
+                pill_rect,
+                CornerRadius::same(3),
+                Color32::from_rgba_unmultiplied(BG_WELL.r(), BG_WELL.g(), BG_WELL.b(), 220),
+            );
             painter.text(
-                Pos2::new(zone.center().x, zone.bottom() - 8.0),
+                pill_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 cap_lbl,
                 FontId::monospace(9.5),
-                floor_lbl_col,
+                TEXT_PRIMARY,
             );
         }
     }
@@ -1423,10 +1493,14 @@ fn draw_fan_curve_plot(
                 ),
             ),
         );
-        let badge_x = live_x.clamp(plot.left() + 36.0, plot.right() - 36.0);
+        let (badge_pos, badge_align) = if live_x > plot.right() - 78.0 {
+            (Pos2::new(live_x - 4.0, plot.top() - 12.0), egui::Align2::RIGHT_CENTER)
+        } else {
+            (Pos2::new(live_x + 4.0, plot.top() - 12.0), egui::Align2::LEFT_CENTER)
+        };
         painter.text(
-            Pos2::new(badge_x, plot.top() - 12.0),
-            egui::Align2::CENTER_CENTER,
+            badge_pos,
+            badge_align,
             format!("Live {live_cpu_temp}°C"),
             FontId::monospace(10.5),
             ACCENT_WARN,

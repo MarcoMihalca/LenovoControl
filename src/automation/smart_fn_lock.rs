@@ -1,0 +1,263 @@
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use crossbeam_channel::{bounded, RecvTimeoutError, Sender};
+use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN,
+    WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+};
+
+use crate::hardware::energy_drv;
+
+const VK_LSHIFT: u32 = 0xA0;
+const VK_RSHIFT: u32 = 0xA1;
+const VK_LCONTROL: u32 = 0xA2;
+const VK_RCONTROL: u32 = 0xA3;
+const VK_LMENU: u32 = 0xA4;
+const VK_RMENU: u32 = 0xA5;
+
+const ALL_MODIFIER_VKS: [i32; 6] = [
+    VK_LSHIFT as i32,
+    VK_RSHIFT as i32,
+    VK_LCONTROL as i32,
+    VK_RCONTROL as i32,
+    VK_LMENU as i32,
+    VK_RMENU as i32,
+];
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetAsyncKeyState(v_key: i32) -> i16;
+}
+
+static MODIFIER_MASK: AtomicU8 = AtomicU8::new(0);
+static HOOK_TX: OnceLock<Sender<bool>> = OnceLock::new();
+
+/// Maps Ctrl / Shift / Alt virtual-key codes to their bitmask position.
+pub fn modifier_bit(vk_code: u32) -> Option<u8> {
+    match vk_code {
+        VK_LSHIFT => Some(1 << 0),
+        VK_RSHIFT => Some(1 << 1),
+        VK_LCONTROL => Some(1 << 2),
+        VK_RCONTROL => Some(1 << 3),
+        VK_LMENU => Some(1 << 4),
+        VK_RMENU => Some(1 << 5),
+        _ => None,
+    }
+}
+
+/// Pure state transition helper for modifier key bitmask updates.
+pub fn update_modifier_mask(current: u8, vk_code: u32, is_down: bool) -> (u8, bool) {
+    let Some(bit) = modifier_bit(vk_code) else {
+        return (current, current != 0);
+    };
+    let next = if is_down {
+        current | bit
+    } else {
+        current & !bit
+    };
+    (next, next != 0)
+}
+
+fn any_modifier_physically_down() -> bool {
+    unsafe {
+        ALL_MODIFIER_VKS
+            .iter()
+            .any(|&vk| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0)
+    }
+}
+
+unsafe extern "system" fn keyboard_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && lparam.0 != 0 {
+        let msg = wparam.0 as u32;
+        let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+        if is_down || is_up {
+            let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            if modifier_bit(kb.vkCode).is_some() {
+                let prev = MODIFIER_MASK.load(Ordering::Relaxed);
+                let (next, any_down) = update_modifier_mask(prev, kb.vkCode, is_down);
+                if next != prev {
+                    MODIFIER_MASK.store(next, Ordering::Relaxed);
+                    let prev_any = prev != 0;
+                    if any_down != prev_any {
+                        if let Some(tx) = HOOK_TX.get() {
+                            let _ = tx.try_send(any_down);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+/// Thread-safe handle for the Smart Fn Lock controller.
+#[derive(Clone)]
+pub struct SmartFnLockHandle {
+    enabled: Arc<AtomicBool>,
+    hook_thread_id: Arc<AtomicU32>,
+}
+
+impl SmartFnLockHandle {
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Signals the Win32 keyboard hook message loop to exit cleanly.
+    pub fn request_stop(&self) {
+        let tid = self.hook_thread_id.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+/// Spawns the low-overhead Smart Fn Lock hook + worker threads.
+/// While enabled, holding Ctrl, Shift, or Alt temporarily disables Lenovo Fn Lock
+/// (if it was currently enabled) and restores it as soon as all modifiers are released.
+pub fn spawn_smart_fn_lock(
+    initial_enabled: bool,
+    stop_flag: Arc<AtomicBool>,
+) -> SmartFnLockHandle {
+    let enabled = Arc::new(AtomicBool::new(initial_enabled));
+    let hook_thread_id = Arc::new(AtomicU32::new(0));
+    let (tx, rx) = bounded::<bool>(8);
+    let _ = HOOK_TX.set(tx);
+
+    // 1. Dedicated Win32 message-pump thread for WH_KEYBOARD_LL (zero IOCTL work on hook thread)
+    {
+        let tid_store = Arc::clone(&hook_thread_id);
+        let stop_hook = Arc::clone(&stop_flag);
+        let _ = std::thread::Builder::new()
+            .name("loq-smart-fnlock-hook".into())
+            .spawn(move || unsafe {
+                let tid = GetCurrentThreadId();
+                tid_store.store(tid, Ordering::Release);
+                let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_ll_proc), None, 0)
+                else {
+                    tracing::warn!("Smart Fn Lock: SetWindowsHookExW failed");
+                    return;
+                };
+                let mut msg = MSG::default();
+                while !stop_hook.load(Ordering::Relaxed) && GetMessageW(&mut msg, None, 0, 0).as_bool()
+                {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let _ = UnhookWindowsHookEx(hook);
+                MODIFIER_MASK.store(0, Ordering::Relaxed);
+            });
+    }
+
+    // 2. Worker thread performing EnergyDrv IOCTLs off the keyboard hook thread
+    {
+        let enabled_w = Arc::clone(&enabled);
+        let stop_w = Arc::clone(&stop_flag);
+        let tid_w = Arc::clone(&hook_thread_id);
+        let _ = std::thread::Builder::new()
+            .name("loq-smart-fnlock-worker".into())
+            .spawn(move || {
+                let mut temporarily_disabled = false;
+                while !stop_w.load(Ordering::Relaxed) {
+                    let timeout = if temporarily_disabled {
+                        Duration::from_millis(200)
+                    } else {
+                        Duration::from_millis(500)
+                    };
+                    match rx.recv_timeout(timeout) {
+                        Ok(mut any_down) => {
+                            // Coalesce any queued transitions to the latest state
+                            while let Ok(newer) = rx.try_recv() {
+                                any_down = newer;
+                            }
+                            if !enabled_w.load(Ordering::Relaxed) {
+                                if temporarily_disabled {
+                                    let _ = energy_drv::set_fn_lock(true);
+                                    temporarily_disabled = false;
+                                }
+                                continue;
+                            }
+                            if any_down && !temporarily_disabled {
+                                if let Ok(st) = energy_drv::read_energy_state() {
+                                    if st.fn_lock == Some(true)
+                                        && energy_drv::set_fn_lock(false).is_ok()
+                                    {
+                                        temporarily_disabled = true;
+                                    }
+                                }
+                            } else if !any_down && temporarily_disabled {
+                                let _ = energy_drv::set_fn_lock(true);
+                                temporarily_disabled = false;
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            if temporarily_disabled
+                                && (!enabled_w.load(Ordering::Relaxed)
+                                    || !any_modifier_physically_down())
+                            {
+                                MODIFIER_MASK.store(0, Ordering::Relaxed);
+                                let _ = energy_drv::set_fn_lock(true);
+                                temporarily_disabled = false;
+                            }
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                if temporarily_disabled {
+                    let _ = energy_drv::set_fn_lock(true);
+                }
+                let tid = tid_w.load(Ordering::Acquire);
+                if tid != 0 {
+                    unsafe {
+                        let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                    }
+                }
+            });
+    }
+
+    SmartFnLockHandle {
+        enabled,
+        hook_thread_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifier_mask_tracks_ctrl_shift_alt_independently() {
+        let (m, down) = update_modifier_mask(0, VK_LCONTROL, true);
+        assert!(down);
+        let (m, down) = update_modifier_mask(m, VK_LSHIFT, true);
+        assert!(down);
+        // Releasing Ctrl while Shift is still held must keep modifier state active
+        let (m, down) = update_modifier_mask(m, VK_LCONTROL, false);
+        assert!(down);
+        // Releasing Shift clears all modifiers
+        let (m, down) = update_modifier_mask(m, VK_LSHIFT, false);
+        assert!(!down);
+        assert_eq!(m, 0);
+        // Non-modifier keys are ignored
+        let (m, down) = update_modifier_mask(0, 0x41, true);
+        assert!(!down);
+        assert_eq!(m, 0);
+        // Alt works too
+        let (m, down) = update_modifier_mask(0, VK_LMENU, true);
+        assert!(down);
+        let (m, down) = update_modifier_mask(m, VK_LMENU, false);
+        assert!(!down);
+        assert_eq!(m, 0);
+    }
+}

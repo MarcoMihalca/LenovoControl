@@ -138,17 +138,29 @@ pub fn render_custom_mode_editor(
         .max_height(scroll_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            render_bios_and_profiles_section(ui, hw, config, on_ac, new_preset_name, actions);
+            // Task order (design-spatial §5): Orient (Presets) -> Work (Sliders) -> Save / Confirm
+            render_bios_and_profiles_section(ui, hw, config, on_ac, actions);
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            render_power_limit_sliders_section(ui, hw, on_ac, draft_limits, actions);
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(8.0);
-            render_power_limit_sliders_section(ui, hw, on_ac, draft_limits, actions);
+            render_save_profile_bar(ui, config, new_preset_name, actions);
         });
 
     if !hw.power_limits.is_empty() {
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(8.0);
+        let reset_confirm_id = ui.id().with("custom_limits_reset_bios_confirm");
+        let mut reset_pending: Option<Instant> = ui.data(|d| d.get_temp(reset_confirm_id));
+        if let Some(ts) = reset_pending {
+            if ts.elapsed() > Duration::from_secs(4) {
+                reset_pending = None;
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             let build_batch = || -> Vec<(PowerLimitSpec, u32)> {
                 hw.power_limits
@@ -176,6 +188,7 @@ pub fn render_custom_mode_editor(
             ))
             .clicked()
             {
+                reset_pending = None;
                 actions.push(PowerLimitUiAction::ApplyFullProfile(build_batch()));
             }
 
@@ -188,24 +201,52 @@ pub fn render_custom_mode_editor(
             )
             .clicked()
             {
+                reset_pending = None;
                 actions.push(PowerLimitUiAction::ApplyAll(build_batch()));
             }
 
-            if icon_button(
+            if reset_pending.is_some() {
+                if icon_button(
+                    ui,
+                    IconKind::Warning,
+                    tr("Confirm Reset BIOS?", "Confirmi Reset BIOS?"),
+                    Some(ACCENT_PERFORMANCE),
+                    on_ac,
+                )
+                .on_hover_text(tr(
+                    "Click again to reset all BIOS power limits to factory defaults.",
+                    "Apasă din nou pentru a reseta toate limitele BIOS la valorile din fabrică.",
+                ))
+                .clicked()
+                {
+                    reset_pending = None;
+                    for s in &hw.power_limits {
+                        draft_limits.insert(s.id, s.default_value);
+                    }
+                    actions.push(PowerLimitUiAction::ResetDefaults);
+                }
+            } else if icon_button(
                 ui,
                 IconKind::Reset,
                 tr("Reset BIOS Defaults", "Reset Default BIOS"),
                 None,
                 on_ac,
             )
+            .on_hover_text(tr(
+                "Click twice to reset all BIOS power limits to factory defaults.",
+                "Apasă de două ori pentru a reseta toate limitele BIOS la valorile din fabrică.",
+            ))
             .clicked()
             {
-                for s in &hw.power_limits {
-                    draft_limits.insert(s.id, s.default_value);
-                }
-                actions.push(PowerLimitUiAction::ResetDefaults);
+                reset_pending = Some(Instant::now());
             }
         });
+        if let Some(ts) = reset_pending {
+            ui.data_mut(|d| d.insert_temp(reset_confirm_id, ts));
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        } else {
+            ui.data_mut(|d| d.remove::<Instant>(reset_confirm_id));
+        }
     }
 }
 
@@ -214,7 +255,6 @@ fn render_bios_and_profiles_section(
     hw: &FullHardwareSnapshot,
     config: &AppConfig,
     on_ac: bool,
-    new_preset_name: &mut String,
     actions: &mut Vec<PowerLimitUiAction>,
 ) {
     // 1. BIOS Presets (Quiet / Balanced / Performance / Default Custom)
@@ -503,8 +543,14 @@ fn render_bios_and_profiles_section(
     } else {
         ui.data_mut(|d| d.remove::<(String, Instant)>(confirm_id));
     }
+}
 
-    ui.add_space(8.0);
+fn render_save_profile_bar(
+    ui: &mut Ui,
+    config: &AppConfig,
+    new_preset_name: &mut String,
+    actions: &mut Vec<PowerLimitUiAction>,
+) {
     well_frame().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(

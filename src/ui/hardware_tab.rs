@@ -34,6 +34,7 @@ pub enum HardwareUiAction {
     SetBatteryMode(BatteryChargeMode),
     SetNightCharge(bool),
     SetFnLock(bool),
+    SetSmartFnLock(bool),
     SetAlwaysOnUsb(AlwaysOnUsbMode),
     SetWinKeyLock(bool),
     SetTouchpadLock(bool),
@@ -50,6 +51,7 @@ pub fn render_hardware_tab(
     ui: &mut Ui,
     hw: &FullHardwareSnapshot,
     telemetry: &TelemetryStore,
+    smart_fn_lock: bool,
     dgpu_restarting: bool,
     gpu_mode_switching: bool,
     actions: &mut Vec<HardwareUiAction>,
@@ -58,8 +60,8 @@ pub fn render_hardware_tab(
         ui,
         "Hardware & Display",
         tr(
-            "Native control via ACPIVPC (EnergyDrv), GameZone, Lenovo Lighting, and Win32 Display",
-            "Control nativ prin ACPIVPC (EnergyDrv), GameZone, Lenovo Lighting și Win32 Display",
+            "Battery charging, input locks, display refresh rate, GPU mode, and keyboard lighting",
+            "Încărcare baterie, blocări taste/touchpad, rată de refresh, mod GPU și iluminare tastatură",
         ),
     );
 
@@ -67,13 +69,13 @@ pub fn render_hardware_tab(
     let energy_tip = energy_unavailable_tip(hw.is_elevated);
     let energy_sub_unavail = if hw.is_elevated {
         tr(
-            "ACPIVPC driver not detected on this system",
-            "Driver ACPIVPC nedetectat pe acest sistem",
+            "Lenovo power driver not detected on this system",
+            "Driverul Lenovo Power nu a fost detectat pe acest sistem",
         )
     } else {
         tr(
-            "Requires ACPIVPC driver and Administrator privileges",
-            "Necesită driver ACPIVPC și drepturi de Administrator",
+            "Requires Lenovo power driver and Administrator privileges",
+            "Necesită driverul Lenovo Power și drepturi de Administrator",
         )
     };
 
@@ -86,14 +88,19 @@ pub fn render_hardware_tab(
                 13.5,
                 TEXT_PRIMARY,
             ));
-            ui.label(RichText::new("ACPIVPC / EnergyDrv").size(11.5).color(TEXT_MUTED));
+            ui.label(
+                RichText::new(tr("Lenovo Power Driver", "Driver Lenovo Power"))
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+            )
+            .on_hover_text("ACPIVPC / EnergyDrv");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if energy_avail {
-                    status_badge(ui, tr("ACPIVPC Connected", "ACPIVPC Conectat"), ACCENT_OK);
+                    status_badge(ui, tr("Connected", "Conectat"), ACCENT_OK);
                 } else if hw.is_elevated {
                     status_badge(
                         ui,
-                        tr("ACPIVPC Driver Not Detected", "Driver ACPIVPC nedetectat"),
+                        tr("Driver Not Detected", "Driver nedetectat"),
                         ACCENT_WARN,
                     );
                 } else {
@@ -250,6 +257,28 @@ pub fn render_hardware_tab(
                 fn_lock,
                 energy_avail && fn_supported,
                 HardwareUiAction::SetFnLock(!fn_lock),
+            ),
+            (
+                IconKind::Keyboard,
+                "Smart Fn Lock",
+                if !energy_avail {
+                    energy_sub_unavail
+                } else if !fn_supported {
+                    tr(
+                        "Reported unsupported by firmware",
+                        "Raportat nesuportat de firmware",
+                    )
+                } else if smart_fn_lock {
+                    tr(
+                        "Hold Ctrl / Shift / Alt to temporarily disable Fn Lock",
+                        "Ține Ctrl / Shift / Alt pentru a dezactiva temporar Fn Lock",
+                    )
+                } else {
+                    tr("Off", "Oprit")
+                },
+                smart_fn_lock,
+                energy_avail && fn_supported,
+                HardwareUiAction::SetSmartFnLock(!smart_fn_lock),
             ),
             (
                 IconKind::Lock,
@@ -625,7 +654,37 @@ pub fn render_hardware_tab(
                 } else {
                     tr("Stop dGPU Apps", "Oprește aplicații dGPU").to_string()
                 };
-                if icon_button(
+                let kill_confirm_id = ui.id().with("hw_kill_all_dgpu_confirm");
+                let mut kill_pending: Option<std::time::Instant> =
+                    ui.data(|d| d.get_temp(kill_confirm_id));
+                if let Some(ts) = kill_pending {
+                    if ts.elapsed() > std::time::Duration::from_secs(4) || killable_count == 0 {
+                        kill_pending = None;
+                    }
+                }
+                if kill_pending.is_some() {
+                    let confirm_lbl = if is_ro() {
+                        format!("Confirmi oprirea ({killable_count})?")
+                    } else {
+                        format!("Confirm Stop ({killable_count} apps)?")
+                    };
+                    if icon_button(
+                        ui,
+                        IconKind::Warning,
+                        &confirm_lbl,
+                        Some(ACCENT_PERFORMANCE),
+                        killable_count > 0 && !dgpu_restarting,
+                    )
+                    .on_hover_text(tr(
+                        "Click again to close all user apps running on the dGPU.",
+                        "Apasă din nou pentru a închide toate aplicațiile utilizator de pe dGPU.",
+                    ))
+                    .clicked()
+                    {
+                        kill_pending = None;
+                        actions.push(HardwareUiAction::KillAllDgpuApps);
+                    }
+                } else if icon_button(
                     ui,
                     IconKind::Power,
                     &kill_lbl,
@@ -637,12 +696,18 @@ pub fn render_hardware_tab(
                     killable_count > 0 && !dgpu_restarting,
                 )
                 .on_hover_text(tr(
-                    "Closes all user applications using the dGPU (critical Windows system processes are protected).",
-                    "Închide toate aplicațiile utilizator care folosesc dGPU (procesele critice de sistem Windows sunt protejate).",
+                    "Click twice to close all user applications using the dGPU (critical Windows system processes are protected).",
+                    "Apasă de două ori pentru a închide toate aplicațiile utilizator care folosesc dGPU (procesele critice de sistem Windows sunt protejate).",
                 ))
                 .clicked()
                 {
-                    actions.push(HardwareUiAction::KillAllDgpuApps);
+                    kill_pending = Some(std::time::Instant::now());
+                }
+                if let Some(ts) = kill_pending {
+                    ui.data_mut(|d| d.insert_temp(kill_confirm_id, ts));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                } else {
+                    ui.data_mut(|d| d.remove::<std::time::Instant>(kill_confirm_id));
                 }
 
                 let can_restart = dgpu.pnp_present && !is_mux_only && !dgpu_restarting;

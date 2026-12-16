@@ -33,6 +33,8 @@ pub struct AppConfig {
     pub active_preset: Option<String>,
     #[serde(default)]
     pub ai_engine_balanced: bool,
+    #[serde(default = "default_true")]
+    pub smart_fn_lock: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -355,6 +357,7 @@ impl Default for AppConfig {
             ],
             active_preset: Some("Balanced Cool".to_string()),
             ai_engine_balanced: false,
+            smart_fn_lock: true,
         }
     }
 }

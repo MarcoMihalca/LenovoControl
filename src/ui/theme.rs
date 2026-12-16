@@ -85,9 +85,9 @@ pub fn optical_galley_y(galley: &egui::Galley, target_cy: f32) -> f32 {
     }
 }
 
-/// Compact 20x20 close/delete icon button with hover highlight, focus ring, and pointing hand cursor.
+/// Compact 24x24 close/delete icon button with hover highlight, focus ring, and pointing hand cursor.
 pub fn close_icon_button(ui: &mut Ui, tooltip: &str) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
         let p = ui.painter();
@@ -387,7 +387,7 @@ pub fn toggle_switch(ui: &mut Ui, on: bool, enabled: bool) -> Response {
     response
 }
 
-fn paint_toggle_switch(
+pub(crate) fn paint_toggle_switch(
     ui: &mut Ui,
     rect: Rect,
     anim_id: Id,
@@ -710,7 +710,7 @@ pub fn multi_sparkline(
     let has_drawable_series = series.iter().any(|s| s.values.len() >= 2);
     if !has_drawable_series {
         let galley = painter.layout_no_wrap(
-            "Colectare...".to_owned(),
+            crate::i18n::tr("Collecting...", "Colectare...").to_owned(),
             FontId::new(10.5, FontFamily::Proportional),
             TEXT_MUTED,
         );

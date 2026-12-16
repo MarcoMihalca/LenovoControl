@@ -26,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::automation::ai_engine::{self, AiEngineHandle};
 use crate::automation::autostart::{self, AutostartMode};
+use crate::automation::smart_fn_lock::{self, SmartFnLockHandle};
 use crate::automation::{AutomationCapabilities, AutomationSummary};
 use crate::config::{AppConfig, AutomationConfig, CustomPreset};
 use crate::hardware::compatibility::SupportTier;
@@ -141,6 +142,7 @@ pub struct LoqApp {
     cool_shutdown_state: Arc<RwLock<Option<CoolShutdownState>>>,
     cool_shutdown_default_mins: Arc<AtomicU64>,
     ai_engine: AiEngineHandle,
+    smart_fn_lock: SmartFnLockHandle,
     stop_flag: Arc<AtomicBool>,
     config: AppConfig,
     autostart_mode: AutostartMode,
@@ -264,6 +266,8 @@ impl LoqApp {
             config.ai_engine_balanced,
             snap.gamezone_state.intelligent_submode,
         );
+        let smart_fn_lock =
+            smart_fn_lock::spawn_smart_fn_lock(config.smart_fn_lock, Arc::clone(&stop_flag));
         window_visible.store(!start_minimized, Ordering::SeqCst);
         let (tray_tx, tray_rx) = unbounded();
         let (refresh_tx, refresh_rx) = unbounded();
@@ -476,6 +480,7 @@ impl LoqApp {
             cool_shutdown_state,
             cool_shutdown_default_mins,
             ai_engine,
+            smart_fn_lock,
             stop_flag,
             config,
             autostart_mode,
@@ -1251,16 +1256,11 @@ impl LoqApp {
             }
         }
         for spec in &self.snap.power_limits {
-            if self.show_custom_editor {
-                self.draft_limits
-                    .entry(spec.id)
-                    .or_insert(spec.current_value);
-            } else {
-                self.draft_limits
-                    .entry(spec.id)
-                    .and_modify(|v| *v = spec.current_value)
-                    .or_insert(spec.current_value);
-            }
+            // Preserve user draft_limits across background refreshes so switching between
+            // Custom Mode Editor and Fans never silently wipes unsaved slider changes.
+            self.draft_limits
+                .entry(spec.id)
+                .or_insert(spec.current_value);
         }
     }
 
@@ -2065,13 +2065,14 @@ impl eframe::App for LoqApp {
                     let cool_accent = cool_remaining.map(|_| ACCENT_PERFORMANCE);
                     let cool_hover = if is_ro() {
                         format!(
-                            "Pornește Full Speed și oprește Windows automat după {cool_mins} min.\nClick-dreapta pentru a alege alt interval."
+                            "Pornește Full Speed și oprește Windows automat după {cool_mins} min.\nClick pentru a alege durata și a confirma."
                         )
                     } else {
                         format!(
-                            "Runs fans at Full Speed and shuts down Windows automatically after {cool_mins} min.\nRight-click to choose a different duration."
+                            "Runs fans at Full Speed and shuts down Windows automatically after {cool_mins} min.\nClick to pick duration and confirm."
                         )
                     };
+                    let sidebar_cool_popup_id = ui.id().with("sidebar_cool_shutdown_popup");
                     let cool_resp =
                         sidebar_action_row(ui, IconKind::Snowflake, &cool_label, cool_accent)
                             .on_hover_text(cool_hover);
@@ -2079,10 +2080,22 @@ impl eframe::App for LoqApp {
                         if cool_remaining.is_some() {
                             self.stop_cool_shutdown();
                         } else {
-                            self.trigger_cool_shutdown_for(cool_mins);
+                            ui.memory_mut(|m| m.toggle_popup(sidebar_cool_popup_id));
                         }
                     }
                     let mut sidebar_menu_choice = None;
+                    egui::popup_above_or_below_widget(
+                        ui,
+                        sidebar_cool_popup_id,
+                        &cool_resp,
+                        egui::AboveOrBelow::Above,
+                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                        |ui| {
+                            ui.set_min_width(210.0);
+                            sidebar_menu_choice =
+                                cool_shutdown_context_menu(ui, cool_mins, cool_remaining.is_some());
+                        },
+                    );
                     cool_resp.context_menu(|ui| {
                         sidebar_menu_choice =
                             cool_shutdown_context_menu(ui, cool_mins, cool_remaining.is_some());
@@ -2094,9 +2107,11 @@ impl eframe::App for LoqApp {
                             }
                             CoolShutdownMenuChoice::StartNow(m) => {
                                 self.trigger_cool_shutdown_for(m);
+                                ui.memory_mut(|m| m.close_popup());
                             }
                             CoolShutdownMenuChoice::Cancel => {
                                 self.stop_cool_shutdown();
+                                ui.memory_mut(|m| m.close_popup());
                             }
                         }
                     }
@@ -2733,6 +2748,7 @@ impl eframe::App for LoqApp {
                                 ui,
                                 &self.snap,
                                 &tel_snapshot,
+                                self.config.smart_fn_lock,
                                 dgpu_busy,
                                 gpu_switching,
                                 &mut actions,
@@ -2789,6 +2805,25 @@ impl eframe::App for LoqApp {
                                                 self.notify(msg, true);
                                             }
                                         }
+                                    }
+                                    HardwareUiAction::SetSmartFnLock(v) => {
+                                        self.config.smart_fn_lock = v;
+                                        self.smart_fn_lock.set_enabled(v);
+                                        let _ = self.config.save();
+                                        self.notify(
+                                            if v {
+                                                tr(
+                                                    "Smart Fn Lock enabled (hold Ctrl/Shift/Alt to temporarily disable Fn Lock)",
+                                                    "Smart Fn Lock pornit (ține Ctrl/Shift/Alt pentru a dezactiva temporar Fn Lock)",
+                                                )
+                                            } else {
+                                                tr(
+                                                    "Smart Fn Lock disabled",
+                                                    "Smart Fn Lock oprit",
+                                                )
+                                            },
+                                            false,
+                                        );
                                     }
                                     HardwareUiAction::SetFnLock(v) => {
                                         match self.hw.set_fn_lock(v) {

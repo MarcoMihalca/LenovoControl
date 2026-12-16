@@ -1,5 +1,6 @@
 pub mod ai_engine;
 pub mod autostart;
+pub mod smart_fn_lock;
 
 use crate::config::{AutomationConfig, PowerAutomationRule};
 use crate::hardware::gamezone::PowerMode;
