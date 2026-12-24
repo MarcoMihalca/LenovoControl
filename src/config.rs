@@ -698,8 +698,10 @@ mod tests {
         assert!(!migrate_legacy_config_at(&legacy, &target));
 
         // Valid legacy, missing target -> migrates and preserves legacy
-        let mut old_cfg = AppConfig::default();
-        old_cfg.smart_fn_lock = false;
+        let mut old_cfg = AppConfig {
+            smart_fn_lock: false,
+            ..Default::default()
+        };
         old_cfg.ui.cool_shutdown_minutes = 7;
         old_cfg.save_to_path(&legacy).expect("save legacy");
 
@@ -711,8 +713,10 @@ mod tests {
         assert_eq!(migrated.ui.cool_shutdown_minutes, 7);
 
         // Existing target must NEVER be overwritten
-        let mut newer = AppConfig::default();
-        newer.smart_fn_lock = true;
+        let mut newer = AppConfig {
+            smart_fn_lock: true,
+            ..Default::default()
+        };
         newer.ui.cool_shutdown_minutes = 12;
         newer.save_to_path(&target).expect("save newer");
 

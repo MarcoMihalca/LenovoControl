@@ -22,6 +22,7 @@ use lenovo_control::hardware::telemetry::{spawn_telemetry_thread, TelemetryStore
 use lenovo_control::hardware::{build_probe_report, HardwareController};
 use lenovo_control::tray::{generate_icon_rgba, uncloak_window_for_show, MAIN_WINDOW_TITLE};
 use lenovo_control::ui::LoqApp;
+use lenovo_control::updater;
 
 struct SingleInstanceGuard(HANDLE);
 
@@ -51,7 +52,7 @@ fn focus_existing_instance() {
 }
 
 fn acquire_single_instance() -> Option<SingleInstanceGuard> {
-    let name: Vec<u16> = "Global\\LOQControl_SingleInstance_Mutex\0"
+    let name: Vec<u16> = "Global\\LenovoControl_SingleInstance_Mutex\0"
         .encode_utf16()
         .collect();
     unsafe {
@@ -148,6 +149,32 @@ fn main() -> eframe::Result<()> {
     }
 
     let args: Vec<String> = std::env::args().collect();
+
+    // Handle staged `--apply-update <pid> --target-name <exe_name>` BEFORE taking the
+    // single-instance mutex so the exiting parent instance does not block replacement.
+    if let Some(pos) = args.iter().position(|a| a == "--apply-update") {
+        let parent_pid = args.get(pos + 1).and_then(|s| s.parse::<u32>().ok());
+        let target_name = args
+            .iter()
+            .position(|a| a == "--target-name")
+            .and_then(|i| args.get(i + 1))
+            .map(String::as_str);
+        match (parent_pid, target_name) {
+            (Some(pid), Some(name)) => {
+                if let Err(err) = updater::run_apply_update(pid, name) {
+                    show_error_dialog("LenovoControl — Update Error", &err);
+                }
+            }
+            _ => {
+                show_error_dialog(
+                    "LenovoControl — Update Error",
+                    "Missing or invalid --apply-update arguments.",
+                );
+            }
+        }
+        return Ok(());
+    }
+
     let is_probe = args.iter().any(|a| a == "--probe");
     let start_minimized = args.iter().any(|a| a == "--minimized");
 
@@ -155,8 +182,8 @@ fn main() -> eframe::Result<()> {
         std::panic::set_hook(Box::new(|info| {
             show_error_dialog(
                 lenovo_control::i18n::tr(
-                    "LOQControl — Unexpected Error",
-                    "LOQControl — Eroare neașteptată",
+                    "LenovoControl — Unexpected Error",
+                    "LenovoControl — Eroare neașteptată",
                 ),
                 &info.to_string(),
             );
@@ -191,10 +218,12 @@ fn main() -> eframe::Result<()> {
     let _instance_guard = match acquire_single_instance() {
         Some(g) => g,
         None => {
-            tracing::info!("LOQControl is already running; focusing existing instance.");
+            tracing::info!("LenovoControl is already running; focusing existing instance.");
             return Ok(());
         }
     };
+
+    updater::cleanup_stale_update_files();
 
     let cfg = AppConfig::load_or_default();
     lenovo_control::i18n::set_language(cfg.ui.language);
@@ -261,9 +290,9 @@ fn main() -> eframe::Result<()> {
     stop_after.store(true, Ordering::Relaxed);
     if let Err(ref err) = res {
         show_error_dialog(
-            loq_control::i18n::tr(
-                "LOQControl — UI Initialization Error",
-                "LOQControl — Eroare inițializare interfață",
+            lenovo_control::i18n::tr(
+                "LenovoControl — UI Initialization Error",
+                "LenovoControl — Eroare inițializare interfață",
             ),
             &format!(
                 "{}:\n\n{err}",

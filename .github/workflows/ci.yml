@@ -54,3 +54,38 @@ jobs:
 
       - name: Run Clippy (warnings as errors)
         run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Validate Inno Setup installer script
+        shell: pwsh
+        run: |
+          $issMatch = Select-String -Path "installer\lenovo-control.iss" -Pattern '^\s*AppId=\{\{([0-9A-Fa-f-]+)\}\s*$' | Select-Object -First 1
+          $rsMatch = Select-String -Path "src\updater.rs" -Pattern 'INNO_APP_ID:\s*&str\s*=\s*"([0-9A-Fa-f-]+)"' | Select-Object -First 1
+          if ((-not $issMatch) -or (-not $rsMatch) -or ($issMatch.Matches[0].Groups[1].Value -ne $rsMatch.Matches[0].Groups[1].Value)) {
+            Write-Error "AppId in installer\lenovo-control.iss does not match INNO_APP_ID in src\updater.rs."
+            exit 1
+          }
+
+          $isccCmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          $iscc = if ($isccCmd) { $isccCmd.Source } else { Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) {
+            Write-Error "Inno Setup compiler (iscc.exe) not found."
+            exit 1
+          }
+
+          $dummyExe = Join-Path $env:RUNNER_TEMP "lenovo-control.exe"
+          $outDir = Join-Path $env:RUNNER_TEMP "inno-out"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          [System.IO.File]::WriteAllBytes($dummyExe, [byte[]]@(0x4D, 0x5A))
+
+          & $iscc "/DMyAppVersion=0.0.0-ci" "/DMyAppExe=$dummyExe" "/O$outDir" "installer\lenovo-control.iss"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Inno Setup compilation failed with exit code $LASTEXITCODE."
+            exit 1
+          }
+
+          $expectedInstaller = Join-Path $outDir "LenovoControl-Setup-v0.0.0-ci.exe"
+          if (-not (Test-Path $expectedInstaller)) {
+            Write-Error "Expected installer output not found at $expectedInstaller."
+            exit 1
+          }
+          Write-Host "Inno Setup script validated: $expectedInstaller"

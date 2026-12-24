@@ -1397,6 +1397,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
+name = "lenovo-control"
+version = "0.1.11"
+dependencies = [
+ "crossbeam-channel",
+ "directories",
+ "eframe",
+ "egui",
+ "embed-manifest",
+ "muda",
+ "nvml-wrapper",
+ "parking_lot",
+ "serde",
+ "sysinfo",
+ "thiserror 2.0.21",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "windows 0.58.0",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1481,27 +1502,6 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
-
-[[package]]
-name = "lenovo-control"
-version = "0.1.11"
-dependencies = [
- "crossbeam-channel",
- "directories",
- "eframe",
- "egui",
- "embed-manifest",
- "muda",
- "nvml-wrapper",
- "parking_lot",
- "serde",
- "sysinfo",
- "thiserror 2.0.21",
- "toml",
- "tracing",
- "tracing-subscriber",
- "windows 0.58.0",
-]
 
 [[package]]
 name = "matchers"

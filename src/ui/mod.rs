@@ -6,6 +6,7 @@ pub mod fans;
 pub mod hardware_tab;
 pub mod icons;
 pub mod motion;
+pub mod settings_tab;
 pub mod theme;
 
 use std::collections::BTreeMap;
@@ -31,11 +32,13 @@ use crate::automation::autostart::{self, AutostartMode};
 use crate::automation::smart_fn_lock::{self, SmartFnLockHandle};
 use crate::automation::{AutomationCapabilities, AutomationSummary};
 use crate::config::{AppConfig, AutomationConfig, CustomPreset};
+use crate::config_io;
 use crate::hardware::compatibility::SupportTier;
 use crate::hardware::events::{spawn_event_watchers, HardwareEvent};
 use crate::hardware::fan::FanCurve;
 use crate::hardware::gamezone::{GpuWorkingMode, PowerMode};
 use crate::hardware::power_limits::{BiosModePresets, PowerLimitSpec};
+use crate::hardware::services::{self, ManagedServiceId, ServiceStatus};
 use crate::hardware::specs::SystemSpecs;
 use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::{relaunch_as_admin, FullHardwareSnapshot, HardwareController};
@@ -54,13 +57,17 @@ use crate::ui::fans::{
 };
 use crate::ui::hardware_tab::{render_hardware_tab, HardwareUiAction};
 use crate::ui::icons::{draw_icon, paint_icon, IconKind};
+use crate::ui::settings_tab::{
+    format_mb, render_settings_tab, PendingConfigImport, ServicesViewState, SettingsUiAction,
+    PENDING_CONFIG_IMPORT_TTL,
+};
 use crate::ui::theme::{
     apply_loq_theme, close_icon_button, font_semibold, icon_button, meter_bar, mode_color,
     optical_galley_y, status_badge, strong_text, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET,
     ACCENT_WARN, BG_ACTIVE, BG_CANVAS, BG_CARD, BG_HOVER, BG_SIDEBAR, BG_WELL, BORDER_STRONG,
     BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
 };
-use crate::updater::{self, UpdateState};
+use crate::updater::{self, ReleaseInfo, UpdateState};
 
 /// Reference-counted RAII guard that pauses telemetry NVML polling while any dGPU mode switch,
 /// PCIe eject retry loop, or SetupAPI dGPU restart is in flight.
@@ -103,6 +110,15 @@ enum Tab {
     Battery,
     Hardware,
     Automation,
+    Settings,
+}
+
+enum ServicesEvent {
+    Refreshed(Result<Vec<ServiceStatus>, String>),
+    Toggled {
+        id: ManagedServiceId,
+        result: Result<ServiceStatus, String>,
+    },
 }
 
 enum UiHardwareNotification {
@@ -144,10 +160,18 @@ pub struct LoqApp {
     diag_tx: Sender<String>,
     diag_rx: Receiver<String>,
     diag_loading: Arc<AtomicBool>,
-    update_tx: Sender<(UpdateState, bool)>,
-    update_rx: Receiver<(UpdateState, bool)>,
+    update_tx: Sender<(u64, UpdateState, bool)>,
+    update_rx: Receiver<(u64, UpdateState, bool)>,
+    update_gen: u64,
+    update_cancel: Arc<AtomicBool>,
     update_state: UpdateState,
     update_banner_dismissed: bool,
+    has_uninstaller: bool,
+    pending_config_import: Option<PendingConfigImport>,
+    services_state: ServicesViewState,
+    services_tx: Sender<ServicesEvent>,
+    services_rx: Receiver<ServicesEvent>,
+    diag_expanded: bool,
     dark_surface_applied: bool,
     pending_start_minimized: bool,
     shared_power_mode: Arc<RwLock<Option<PowerMode>>>,
@@ -290,6 +314,8 @@ impl LoqApp {
         let (diag_tx, diag_rx) = unbounded();
         let diag_loading = Arc::new(AtomicBool::new(false));
         let (update_tx, update_rx) = unbounded();
+        let (services_tx, services_rx) = unbounded();
+        let has_uninstaller = updater::installed_uninstaller_path().is_some();
         // Silent background update check at startup (2s delay so launch stays instant; offline errors stay quiet)
         {
             let tx_upd = update_tx.clone();
@@ -305,7 +331,7 @@ impl LoqApp {
                         std::thread::sleep(Duration::from_millis(250));
                     }
                     if let Ok(Some(info)) = updater::check_latest_release() {
-                        let _ = tx_upd.send((UpdateState::Available(info), false));
+                        let _ = tx_upd.send((0, UpdateState::Available(info), false));
                         ctx_upd.request_repaint();
                     }
                 });
@@ -512,8 +538,16 @@ impl LoqApp {
             diag_loading,
             update_tx,
             update_rx,
+            update_gen: 1,
+            update_cancel: Arc::new(AtomicBool::new(false)),
             update_state: UpdateState::Idle,
             update_banner_dismissed: false,
+            has_uninstaller,
+            pending_config_import: None,
+            services_state: ServicesViewState::default(),
+            services_tx,
+            services_rx,
+            diag_expanded: false,
             dark_surface_applied: false,
             pending_start_minimized: start_minimized,
             shared_power_mode,
@@ -703,7 +737,7 @@ impl LoqApp {
         let _ = std::thread::Builder::new()
             .name("loq-dgpu-restart".into())
             .spawn(move || {
-                // Release LOQControl's own NVML handle cleanly before SetupAPI disable/enable
+                // Release LenovoControl's own NVML handle cleanly before SetupAPI disable/enable
                 let _pause = NvmlPauseGuard::acquire(nvml_paused, Arc::clone(&force_ref));
                 std::thread::sleep(Duration::from_millis(250));
 
@@ -751,7 +785,7 @@ impl LoqApp {
             .name("loq-gpu-mode-switch".into())
             .spawn(move || {
                 // Pause telemetry NVML and drop any open handle BEFORE calling Lenovo BIOS WMI
-                // so LOQControl itself never vetoes Windows ACPI PCIe hot-eject!
+                // so LenovoControl itself never vetoes Windows ACPI PCIe hot-eject!
                 let _pause =
                     NvmlPauseGuard::acquire(Arc::clone(&nvml_paused), Arc::clone(&force_ref));
                 std::thread::sleep(Duration::from_millis(300));
@@ -1363,6 +1397,301 @@ impl LoqApp {
             });
     }
 
+    fn request_async_services(&mut self, ctx: &egui::Context) {
+        if self.services_state.loading {
+            return;
+        }
+        self.services_state.loading = true;
+        self.services_state.error = None;
+        let tx = self.services_tx.clone();
+        let ctx_c = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("lenovo-services-query".into())
+            .spawn(move || {
+                let res = services::query_all_services();
+                let _ = tx.send(ServicesEvent::Refreshed(res));
+                ctx_c.request_repaint();
+            });
+    }
+
+    fn toggle_managed_service(&mut self, id: ManagedServiceId, enable: bool, ctx: &egui::Context) {
+        if self.services_state.busy.contains(&id) {
+            return;
+        }
+        self.services_state.busy.insert(id);
+        let tx = self.services_tx.clone();
+        let ctx_c = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("lenovo-services-toggle".into())
+            .spawn(move || {
+                let result = if enable {
+                    services::enable_and_start(id)
+                } else {
+                    services::disable_and_stop(id)
+                };
+                let _ = tx.send(ServicesEvent::Toggled { id, result });
+                ctx_c.request_repaint();
+            });
+    }
+
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Verifying(_) | UpdateState::Applying
+        ) {
+            return;
+        }
+        self.update_gen = self.update_gen.wrapping_add(1).max(1);
+        let gen = self.update_gen;
+        self.update_state = UpdateState::Checking;
+        let tx = self.update_tx.clone();
+        let ctx_c = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("lenovo-update-check-manual".into())
+            .spawn(move || {
+                let state = match updater::check_latest_release() {
+                    Ok(Some(info)) => UpdateState::Available(info),
+                    Ok(None) => UpdateState::UpToDate,
+                    Err(message) => UpdateState::Error {
+                        message,
+                        fallback_url: Some(
+                            "https://github.com/MarcoMihalca/LenovoControl/releases/latest".into(),
+                        ),
+                    },
+                };
+                let _ = tx.send((gen, state, true));
+                ctx_c.request_repaint();
+            });
+    }
+
+    fn start_update_download(&mut self, info: ReleaseInfo, ctx: &egui::Context) {
+        if !self.snap.is_elevated
+            || matches!(
+                self.update_state,
+                UpdateState::Downloading { .. } | UpdateState::Verifying(_) | UpdateState::Applying
+            )
+        {
+            return;
+        }
+        self.update_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Arc::clone(&cancel);
+        self.update_gen = self.update_gen.wrapping_add(1).max(1);
+        let gen = self.update_gen;
+        self.update_banner_dismissed = false;
+        self.update_state = UpdateState::Downloading {
+            info: info.clone(),
+            downloaded: 0,
+            total: None,
+        };
+        let tx = self.update_tx.clone();
+        let ctx_c = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("lenovo-update-download".into())
+            .spawn(move || {
+                let tx_prog = tx.clone();
+                let ctx_prog = ctx_c.clone();
+                let final_state = updater::download_and_verify_release(&info, &cancel, move |st| {
+                    let _ = tx_prog.send((gen, st, false));
+                    ctx_prog.request_repaint();
+                });
+                let notify_user = matches!(
+                    final_state,
+                    UpdateState::ReadyToInstall { .. } | UpdateState::Error { .. }
+                );
+                let _ = tx.send((gen, final_state, notify_user));
+                ctx_c.request_repaint();
+            });
+    }
+
+    fn cancel_update_download(&mut self) {
+        self.update_cancel.store(true, Ordering::Relaxed);
+        self.update_gen = self.update_gen.wrapping_add(1).max(1);
+        if let UpdateState::Downloading { info, .. } = &self.update_state {
+            self.update_state = UpdateState::Available(info.clone());
+        }
+        self.notify(
+            tr("Update download cancelled.", "Descărcarea actualizării a fost anulată."),
+            false,
+        );
+    }
+
+    fn apply_staged_update(&mut self, ctx: &egui::Context) {
+        if !self.snap.is_elevated {
+            return;
+        }
+        let UpdateState::ReadyToInstall { info, staged_path } = self.update_state.clone() else {
+            return;
+        };
+        match updater::spawn_apply_update(&staged_path) {
+            Ok(()) => {
+                self.update_state = UpdateState::Applying;
+                self.update_cancel.store(true, Ordering::Relaxed);
+                self.allow_close = true;
+                self.stop_flag.store(true, Ordering::Relaxed);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            Err(message) => {
+                self.notify(message.clone(), true);
+                self.update_state = UpdateState::Error {
+                    message,
+                    fallback_url: Some(info.html_url),
+                };
+            }
+        }
+    }
+
+    fn export_full_config(&mut self) {
+        let owner = find_main_window_hwnd().unwrap_or_default();
+        let title = tr(
+            "Export LenovoControl Configuration",
+            "Exportă configurația LenovoControl",
+        );
+        let Some(path) = config_io::pick_save_toml_path(owner, title, "lenovocontrol-config.toml")
+        else {
+            return;
+        };
+        match config_io::export_config_to_path(&self.config, &path) {
+            Ok(()) => self.notify(
+                tr(
+                    "Configuration exported successfully.",
+                    "Configurația a fost exportată cu succes.",
+                ),
+                false,
+            ),
+            Err(e) => self.notify(e, true),
+        }
+    }
+
+    fn pick_import_full_config(&mut self) {
+        let owner = find_main_window_hwnd().unwrap_or_default();
+        let title = tr(
+            "Import LenovoControl Configuration",
+            "Importă configurația LenovoControl",
+        );
+        let Some(path) = config_io::pick_open_toml_path(owner, title) else {
+            return;
+        };
+        match config_io::import_config_from_path(&path) {
+            Ok(imported) => {
+                let filename = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "config.toml".into());
+                self.pending_config_import = Some(PendingConfigImport {
+                    filename,
+                    config: imported.config,
+                    from_legacy: imported.from_legacy,
+                    created_at: Instant::now(),
+                });
+            }
+            Err(e) => {
+                self.pending_config_import = None;
+                self.notify(e, true);
+            }
+        }
+    }
+
+    fn confirm_import_full_config(&mut self) {
+        let Some(pending) = self.pending_config_import.take() else {
+            return;
+        };
+        let mut cfg = pending.config;
+        cfg.ui.ensure_all_cards();
+        let lang = cfg.ui.language;
+        let ai_on = cfg.ai_engine_balanced;
+        let smart_fn = cfg.smart_fn_lock;
+        let cool_mins = cfg.ui.cool_shutdown_minutes_clamped();
+        let interval = if self.window_visible.load(Ordering::Relaxed) {
+            cfg.ui.telemetry_interval_ms
+        } else {
+            cfg.ui.tray_telemetry_interval_ms
+        };
+        self.config = cfg;
+        set_language(lang);
+        *self.shared_automation_cfg.write() = self.config.automation.clone();
+        self.ai_engine.set_enabled(ai_on);
+        self.smart_fn_lock.set_enabled(smart_fn);
+        self.cool_shutdown_default_mins
+            .store(cool_mins, Ordering::Relaxed);
+        self.telemetry_interval_ms.store(interval, Ordering::Relaxed);
+        match self.config.save() {
+            Ok(_) => self.notify(
+                tr(
+                    "Configuration imported and saved.",
+                    "Configurația a fost importată și salvată.",
+                ),
+                false,
+            ),
+            Err(e) => self.notify(
+                if is_ro() {
+                    format!("Configurația a fost aplicată, dar salvarea a eșuat: {e}")
+                } else {
+                    format!("Configuration applied, but saving failed: {e}")
+                },
+                true,
+            ),
+        }
+    }
+
+    fn export_profiles_dialog(&mut self, presets: &[CustomPreset], default_name: &str) {
+        if presets.is_empty() {
+            return;
+        }
+        let owner = find_main_window_hwnd().unwrap_or_default();
+        let title = tr(
+            "Export Custom Profiles",
+            "Exportă profiluri custom",
+        );
+        let Some(path) = config_io::pick_save_toml_path(owner, title, default_name) else {
+            return;
+        };
+        match config_io::export_profiles_to_path(presets, &path) {
+            Ok(()) => self.notify(
+                if is_ro() {
+                    format!("Exportate {} profiluri cu succes.", presets.len())
+                } else if presets.len() == 1 {
+                    "Exported 1 profile successfully.".into()
+                } else {
+                    format!("Exported {} profiles successfully.", presets.len())
+                },
+                false,
+            ),
+            Err(e) => self.notify(e, true),
+        }
+    }
+
+    fn import_profiles_dialog(&mut self) {
+        let owner = find_main_window_hwnd().unwrap_or_default();
+        let title = tr(
+            "Import Custom Profiles",
+            "Importă profiluri custom",
+        );
+        let Some(path) = config_io::pick_open_toml_path(owner, title) else {
+            return;
+        };
+        match config_io::import_profiles_from_path(&path) {
+            Ok(incoming) => {
+                let report = config_io::merge_profiles_into(&mut self.config, incoming);
+                let _ = self.config.save();
+                let total = report.added + report.updated;
+                let msg = if is_ro() {
+                    format!(
+                        "Importate {total} profiluri ({} adăugate, {} actualizate).",
+                        report.added, report.updated
+                    )
+                } else {
+                    format!(
+                        "Imported {total} profile(s) ({} added, {} updated).",
+                        report.added, report.updated
+                    )
+                };
+                self.notify(msg, false);
+            }
+            Err(e) => self.notify(e, true),
+        }
+    }
+
     fn hide_to_tray(&mut self) {
         self.window_visible.store(false, Ordering::SeqCst);
         self.telemetry_interval_ms
@@ -1422,7 +1751,21 @@ impl LoqApp {
         while let Ok(report) = self.diag_rx.try_recv() {
             self.diagnostic_text = report;
         }
-        while let Ok((state, manual)) = self.update_rx.try_recv() {
+        if self.stop_flag.load(Ordering::Relaxed) {
+            self.update_cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(ref pending) = self.pending_config_import {
+            if pending.created_at.elapsed() > PENDING_CONFIG_IMPORT_TTL {
+                self.pending_config_import = None;
+            }
+        }
+        while let Ok((gen, state, manual)) = self.update_rx.try_recv() {
+            if gen != 0 && gen != self.update_gen {
+                continue;
+            }
+            if gen == 0 && !matches!(self.update_state, UpdateState::Idle | UpdateState::UpToDate) {
+                continue;
+            }
             if matches!(state, UpdateState::Available(_)) {
                 self.update_banner_dismissed = false;
             }
@@ -1444,11 +1787,25 @@ impl LoqApp {
                         },
                         false,
                     ),
-                    UpdateState::Error(err) => self.notify(
+                    UpdateState::ReadyToInstall { info, .. } => self.notify(
                         if is_ro() {
-                            format!("Verificare actualizări eșuată: {err}")
+                            format!(
+                                "{} a fost verificată (SHA-256). Apasă Repornește & Actualizează.",
+                                info.tag_name
+                            )
                         } else {
-                            format!("Update check failed: {err}")
+                            format!(
+                                "{} verified (SHA-256). Click Restart & Update when ready.",
+                                info.tag_name
+                            )
+                        },
+                        false,
+                    ),
+                    UpdateState::Error { message, .. } => self.notify(
+                        if is_ro() {
+                            format!("Actualizare eșuată: {message}")
+                        } else {
+                            format!("Update failed: {message}")
                         },
                         true,
                     ),
@@ -1456,6 +1813,41 @@ impl LoqApp {
                 }
             }
             self.update_state = state;
+        }
+        while let Ok(ev) = self.services_rx.try_recv() {
+            match ev {
+                ServicesEvent::Refreshed(Ok(items)) => {
+                    self.services_state.loading = false;
+                    self.services_state.loaded = true;
+                    self.services_state.error = None;
+                    self.services_state.items = items;
+                }
+                ServicesEvent::Refreshed(Err(err)) => {
+                    self.services_state.loading = false;
+                    self.services_state.loaded = true;
+                    self.services_state.error = Some(err);
+                }
+                ServicesEvent::Toggled { id, result } => {
+                    self.services_state.busy.remove(&id);
+                    match result {
+                        Ok(updated) => {
+                            if let Some(slot) =
+                                self.services_state.items.iter_mut().find(|s| s.id == id)
+                            {
+                                *slot = updated.clone();
+                            }
+                            self.notify(
+                                format!("{}: {}", id.display_name(), updated.state.label()),
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            self.notify(format!("{}: {err}", id.display_name()), true);
+                            self.request_async_services(ctx);
+                        }
+                    }
+                }
+            }
         }
 
         // 0b. Completed background dGPU actions (Restart dGPU / GPU Mode switch)
@@ -1969,9 +2361,16 @@ impl eframe::App for LoqApp {
                                 self.snap.machine.model_name.trim()
                             };
                             ui.vertical(|ui| {
-                                ui.set_max_width(114.0);
+                                ui.set_max_width(124.0);
                                 ui.spacing_mut().item_spacing.y = 0.0;
-                                ui.label(strong_text("LOQControl", 15.5, TEXT_PRIMARY));
+                                ui.add(
+                                    egui::Label::new(strong_text(
+                                        "LenovoControl",
+                                        14.0,
+                                        TEXT_PRIMARY,
+                                    ))
+                                    .truncate(),
+                                );
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(model_sub)
@@ -2085,18 +2484,38 @@ impl eframe::App for LoqApp {
                         tr("Automation", "Automatizări"),
                         "Ctrl+5",
                     ),
+                    (
+                        Tab::Settings,
+                        IconKind::Settings,
+                        tr("Settings", "Setări"),
+                        "Ctrl+6",
+                    ),
                 ];
+                let has_update_dot = matches!(
+                    self.update_state,
+                    UpdateState::Available(_) | UpdateState::ReadyToInstall { .. }
+                );
                 let mut active_nav_rect: Option<Rect> = None;
                 for (tab, icon, label, shortcut) in nav_items {
                     let resp = sidebar_nav_item(ui, icon, label, self.tab == tab)
                         .on_hover_text(format!("{label} ({shortcut})"));
+                    if tab == Tab::Settings && has_update_dot && ui.is_rect_visible(resp.rect) {
+                        ui.painter().circle_filled(
+                            Pos2::new(resp.rect.right() - 12.0, resp.rect.center().y),
+                            3.0,
+                            ACCENT_OK,
+                        );
+                    }
                     if self.tab == tab {
                         active_nav_rect = Some(resp.rect);
                     }
                     if resp.clicked() {
                         self.tab = tab;
-                        if tab == Tab::Automation && self.diagnostic_text.is_empty() {
-                            self.request_async_diagnostic(ctx);
+                        if tab == Tab::Settings
+                            && !self.services_state.loaded
+                            && !self.services_state.loading
+                        {
+                            self.request_async_services(ctx);
                         }
                     }
                     ui.add_space(2.0);
@@ -2381,85 +2800,228 @@ impl eframe::App for LoqApp {
                     ui.add_space(10.0);
                 }
 
-                // Discreet update-available banner when a newer GitHub Release exists
-                if !self.update_banner_dismissed {
-                    if let UpdateState::Available(info) = self.update_state.clone() {
-                        Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(
-                                ACCENT_OK.r(),
-                                ACCENT_OK.g(),
-                                ACCENT_OK.b(),
-                                20,
-                            ))
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                Color32::from_rgba_unmultiplied(
-                                    ACCENT_OK.r(),
-                                    ACCENT_OK.g(),
-                                    ACCENT_OK.b(),
-                                    135,
-                                ),
-                            ))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    draw_icon(ui, IconKind::Bolt, 15.0, ACCENT_OK);
-                                    let msg = if is_ro() {
-                                        format!(
-                                            "Versiune nouă disponibilă: {} (ai v{})",
-                                            info.tag_name,
-                                            updater::CURRENT_VERSION
-                                        )
-                                    } else {
-                                        format!(
-                                            "New update available: {} (current v{})",
-                                            info.tag_name,
-                                            updater::CURRENT_VERSION
-                                        )
-                                    };
-                                    let text_w = (ui.available_width() - 165.0).max(160.0);
-                                    ui.add_sized(
-                                        Vec2::new(text_w, 0.0),
-                                        egui::Label::new(strong_text(msg, 12.5, TEXT_PRIMARY))
-                                            .wrap(),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if close_icon_button(
-                                                ui,
-                                                tr("Dismiss", "Ascunde"),
+                // Update banner (Available, Downloading, Verifying, ReadyToInstall; dismissible only while Available)
+                let show_update_banner = match &self.update_state {
+                    UpdateState::Available(_) => !self.update_banner_dismissed,
+                    UpdateState::Downloading { .. }
+                    | UpdateState::Verifying(_)
+                    | UpdateState::ReadyToInstall { .. } => true,
+                    _ => false,
+                };
+                if show_update_banner {
+                    let upd_snapshot = self.update_state.clone();
+                    let accent = match upd_snapshot {
+                        UpdateState::Downloading { .. } | UpdateState::Verifying(_) => ACCENT_QUIET,
+                        _ => ACCENT_OK,
+                    };
+                    let is_elev = self.snap.is_elevated;
+                    let admin_tip = tr(
+                        "Requires Administrator privileges — use Restart as Admin above.",
+                        "Necesită drepturi de Administrator — folosește butonul Restart ca Admin de sus.",
+                    );
+                    let mut start_dl: Option<ReleaseInfo> = None;
+                    let mut cancel_dl = false;
+                    let mut apply_now = false;
+                    let mut open_url: Option<String> = None;
+
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            accent.r(),
+                            accent.g(),
+                            accent.b(),
+                            20,
+                        ))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(
+                                accent.r(),
+                                accent.g(),
+                                accent.b(),
+                                135,
+                            ),
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                draw_icon(ui, IconKind::Download, 15.0, accent);
+                                let msg = match &upd_snapshot {
+                                    UpdateState::Available(info) => {
+                                        if is_ro() {
+                                            format!(
+                                                "Versiune nouă disponibilă: {} (ai v{})",
+                                                info.tag_name,
+                                                updater::CURRENT_VERSION
                                             )
-                                            .clicked()
+                                        } else {
+                                            format!(
+                                                "New update available: {} (current v{})",
+                                                info.tag_name,
+                                                updater::CURRENT_VERSION
+                                            )
+                                        }
+                                    }
+                                    UpdateState::Downloading {
+                                        info,
+                                        downloaded,
+                                        total,
+                                    } => {
+                                        let detail = if let Some(tot) = total.filter(|&t| t > 0) {
+                                            let pct = ((*downloaded as f64 / tot as f64) * 100.0)
+                                                .clamp(0.0, 100.0);
+                                            format!(
+                                                "{} / {} ({pct:.0}%)",
+                                                format_mb(*downloaded),
+                                                format_mb(tot)
+                                            )
+                                        } else {
+                                            format_mb(*downloaded)
+                                        };
+                                        if is_ro() {
+                                            format!("Se descarcă {} — {detail}", info.tag_name)
+                                        } else {
+                                            format!("Downloading {} — {detail}", info.tag_name)
+                                        }
+                                    }
+                                    UpdateState::Verifying(info) => {
+                                        if is_ro() {
+                                            format!(
+                                                "Se verifică SHA-256 pentru {}...",
+                                                info.tag_name
+                                            )
+                                        } else {
+                                            format!(
+                                                "Verifying SHA-256 for {}...",
+                                                info.tag_name
+                                            )
+                                        }
+                                    }
+                                    UpdateState::ReadyToInstall { info, .. } => {
+                                        if is_ro() {
+                                            format!(
+                                                "{} verificată și gata de instalat.",
+                                                info.tag_name
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} verified and ready to install.",
+                                                info.tag_name
+                                            )
+                                        }
+                                    }
+                                    _ => String::new(),
+                                };
+                                let reserve_w = match &upd_snapshot {
+                                    UpdateState::Available(_) if !is_elev => 310.0,
+                                    UpdateState::ReadyToInstall { .. } => 210.0,
+                                    _ => 185.0,
+                                };
+                                let text_w = (ui.available_width() - reserve_w).max(140.0);
+                                ui.add_sized(
+                                    Vec2::new(text_w, 0.0),
+                                    egui::Label::new(strong_text(msg, 12.5, TEXT_PRIMARY)).wrap(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| match &upd_snapshot {
+                                        UpdateState::Available(info) => {
+                                            if close_icon_button(ui, tr("Dismiss", "Ascunde"))
+                                                .clicked()
                                             {
                                                 self.update_banner_dismissed = true;
                                             }
+                                            let btn = icon_button(
+                                                ui,
+                                                IconKind::Download,
+                                                tr("Update Now", "Actualizează"),
+                                                Some(ACCENT_OK),
+                                                is_elev,
+                                            )
+                                            .on_disabled_hover_text(admin_tip);
+                                            if is_elev && btn.clicked() {
+                                                start_dl = Some(info.clone());
+                                            }
+                                            if !is_elev
+                                                && icon_button(
+                                                    ui,
+                                                    IconKind::Info,
+                                                    tr("Release Page", "Pagina Release"),
+                                                    None,
+                                                    true,
+                                                )
+                                                .clicked()
+                                            {
+                                                open_url = Some(info.html_url.clone());
+                                            }
+                                        }
+                                        UpdateState::Downloading { .. } => {
                                             if icon_button(
                                                 ui,
-                                                IconKind::Bolt,
-                                                tr("Download", "Descarcă"),
-                                                Some(ACCENT_OK),
+                                                IconKind::Close,
+                                                tr("Cancel", "Anulează"),
+                                                Some(ACCENT_WARN),
                                                 true,
                                             )
-                                            .on_hover_text(&info.html_url)
                                             .clicked()
-                                            && !updater::open_release_url(&info.html_url)
                                             {
-                                                self.notify(
-                                                    tr(
-                                                        "Could not open release page in browser.",
-                                                        "Nu s-a putut deschide pagina de download în browser.",
-                                                    ),
-                                                    true,
-                                                );
+                                                cancel_dl = true;
                                             }
-                                        },
-                                    );
-                                });
+                                        }
+                                        UpdateState::Verifying(_) => {}
+                                        UpdateState::ReadyToInstall { .. } => {
+                                            let btn = icon_button(
+                                                ui,
+                                                IconKind::Bolt,
+                                                tr("Restart & Update", "Repornește & Actualizează"),
+                                                Some(ACCENT_OK),
+                                                is_elev,
+                                            )
+                                            .on_disabled_hover_text(admin_tip);
+                                            if is_elev && btn.clicked() {
+                                                apply_now = true;
+                                            }
+                                        }
+                                        _ => {}
+                                    },
+                                );
                             });
-                        ui.add_space(10.0);
+                            if let UpdateState::Downloading {
+                                downloaded, total, ..
+                            } = &upd_snapshot
+                            {
+                                ui.add_space(6.0);
+                                let frac = match total.filter(|&t| t > 0) {
+                                    Some(tot) => (*downloaded as f32 / tot as f32).clamp(0.02, 1.0),
+                                    None => 0.35,
+                                };
+                                meter_bar(ui, frac, ACCENT_QUIET);
+                            } else if matches!(upd_snapshot, UpdateState::Verifying(_)) {
+                                ui.add_space(6.0);
+                                meter_bar(ui, 0.96, ACCENT_QUIET);
+                            }
+                        });
+
+                    if let Some(info) = start_dl {
+                        self.start_update_download(info, ctx);
                     }
+                    if cancel_dl {
+                        self.cancel_update_download();
+                    }
+                    if apply_now {
+                        self.apply_staged_update(ctx);
+                    }
+                    if let Some(url) = open_url {
+                        if !updater::open_release_url(&url) {
+                            self.notify(
+                                tr(
+                                    "Could not open release page in browser.",
+                                    "Nu s-a putut deschide pagina de release în browser.",
+                                ),
+                                true,
+                            );
+                        }
+                    }
+                    ui.add_space(10.0);
                 }
 
                 // Active Cool Shutdown countdown banner with instant Cancel button
@@ -3234,28 +3796,12 @@ impl eframe::App for LoqApp {
                         }
 
                         Tab::Automation => {
-                            if self.diagnostic_text.is_empty() {
-                                self.request_async_diagnostic(ctx);
-                            }
-                            let diag_view = if self.diagnostic_text.is_empty()
-                                && self.diag_loading.load(Ordering::Acquire)
-                            {
-                                tr(
-                                    "Collecting hardware diagnostic report (read-only)...",
-                                    "Se colectează raportul de diagnostic hardware (read-only)...",
-                                )
-                            } else {
-                                &self.diagnostic_text
-                            };
                             let mut actions = Vec::new();
                             let scroll_dc = std::mem::take(&mut self.scroll_to_dc_rule);
                             render_automation_tab(
                                 ui,
                                 &mut self.config,
-                                self.autostart_mode,
                                 &self.snap,
-                                diag_view,
-                                &self.update_state,
                                 scroll_dc,
                                 &mut actions,
                             );
@@ -3276,28 +3822,6 @@ impl eframe::App for LoqApp {
                                             self.notify(msg, true);
                                         }
                                     },
-                                    AutomationUiAction::SetLanguage(lang) => {
-                                        self.switch_language(lang);
-                                    }
-                                    AutomationUiAction::SetAutostartMode(mode) => {
-                                        match autostart::set_autostart_mode(mode) {
-                                            Ok(()) => {
-                                                self.autostart_mode = mode;
-                                                self.notify(
-                                                    format!("Startup Mode → {}", mode.label()),
-                                                    false,
-                                                );
-                                            }
-                                            Err(e) => {
-                                                let msg = if is_ro() {
-                                                    format!("Eroare Startup Mode: {e}")
-                                                } else {
-                                                    format!("Startup Mode error: {e}")
-                                                };
-                                                self.notify(msg, true);
-                                            }
-                                        }
-                                    }
                                     AutomationUiAction::TestRule { on_ac } => {
                                         if let Some(summary) =
                                             crate::automation::apply_power_source_rule(
@@ -3343,7 +3867,134 @@ impl eframe::App for LoqApp {
                                             );
                                         }
                                     }
-                                    AutomationUiAction::RefreshDiagnostic => {
+                                }
+                            }
+                        }
+
+                        Tab::Settings => {
+                            if !self.services_state.loaded && !self.services_state.loading {
+                                self.request_async_services(ctx);
+                            }
+                            let diag_view = if self.diagnostic_text.is_empty()
+                                && self.diag_loading.load(Ordering::Acquire)
+                            {
+                                tr(
+                                    "Collecting hardware diagnostic report (read-only)...",
+                                    "Se colectează raportul de diagnostic hardware (read-only)...",
+                                )
+                            } else {
+                                &self.diagnostic_text
+                            };
+                            let mut actions = Vec::new();
+                            let expanded = render_settings_tab(
+                                ui,
+                                &mut self.config,
+                                self.autostart_mode,
+                                &self.snap,
+                                &self.update_state,
+                                self.pending_config_import.as_ref(),
+                                &self.services_state,
+                                self.has_uninstaller,
+                                diag_view,
+                                &mut self.diag_expanded,
+                                &mut actions,
+                            );
+                            if expanded && self.diagnostic_text.is_empty() {
+                                self.request_async_diagnostic(ctx);
+                            }
+                            for act in actions {
+                                match act {
+                                    SettingsUiAction::SaveConfig => match self.config.save() {
+                                        Ok(_) => self.notify(
+                                            tr("Configuration saved.", "Configurație salvată."),
+                                            false,
+                                        ),
+                                        Err(e) => {
+                                            let msg = if is_ro() {
+                                                format!("Eroare salvare: {e}")
+                                            } else {
+                                                format!("Save error: {e}")
+                                            };
+                                            self.notify(msg, true);
+                                        }
+                                    },
+                                    SettingsUiAction::SetLanguage(lang) => {
+                                        self.switch_language(lang);
+                                    }
+                                    SettingsUiAction::SetAutostartMode(mode) => {
+                                        match autostart::set_autostart_mode(mode) {
+                                            Ok(()) => {
+                                                self.autostart_mode = mode;
+                                                self.notify(
+                                                    format!("Startup Mode → {}", mode.label()),
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                let msg = if is_ro() {
+                                                    format!("Eroare Startup Mode: {e}")
+                                                } else {
+                                                    format!("Startup Mode error: {e}")
+                                                };
+                                                self.notify(msg, true);
+                                            }
+                                        }
+                                    }
+                                    SettingsUiAction::CheckForUpdates => {
+                                        self.start_update_check(ctx);
+                                    }
+                                    SettingsUiAction::StartUpdateDownload(info) => {
+                                        self.start_update_download(info, ctx);
+                                    }
+                                    SettingsUiAction::CancelUpdateDownload => {
+                                        self.cancel_update_download();
+                                    }
+                                    SettingsUiAction::ApplyUpdate => {
+                                        self.apply_staged_update(ctx);
+                                    }
+                                    SettingsUiAction::OpenReleaseUrl(url) => {
+                                        if !updater::open_release_url(&url) {
+                                            self.notify(
+                                                tr(
+                                                    "Could not open release page in browser.",
+                                                    "Nu s-a putut deschide pagina de release în browser.",
+                                                ),
+                                                true,
+                                            );
+                                        }
+                                    }
+                                    SettingsUiAction::ExportFullConfig => {
+                                        self.export_full_config();
+                                    }
+                                    SettingsUiAction::PickImportFullConfig => {
+                                        self.pick_import_full_config();
+                                    }
+                                    SettingsUiAction::ConfirmImportFullConfig => {
+                                        self.confirm_import_full_config();
+                                    }
+                                    SettingsUiAction::CancelImportFullConfig => {
+                                        self.pending_config_import = None;
+                                    }
+                                    SettingsUiAction::ExportAllProfiles => {
+                                        let presets = self.config.custom_presets.clone();
+                                        self.export_profiles_dialog(
+                                            &presets,
+                                            "lenovocontrol-profiles.toml",
+                                        );
+                                    }
+                                    SettingsUiAction::ImportProfiles => {
+                                        self.import_profiles_dialog();
+                                    }
+                                    SettingsUiAction::RefreshServices => {
+                                        self.request_async_services(ctx);
+                                    }
+                                    SettingsUiAction::DisableService(id) => {
+                                        self.toggle_managed_service(id, false, ctx);
+                                    }
+                                    SettingsUiAction::EnableService(id) => {
+                                        self.toggle_managed_service(id, true, ctx);
+                                    }
+                                    SettingsUiAction::RefreshDiagnostic => {
                                         self.request_async_refresh(ctx);
                                         self.request_async_diagnostic(ctx);
                                         self.notify(
@@ -3354,7 +4005,7 @@ impl eframe::App for LoqApp {
                                             false,
                                         );
                                     }
-                                    AutomationUiAction::NotifyCopied => {
+                                    SettingsUiAction::NotifyCopied => {
                                         self.notify(
                                             tr(
                                                 "Diagnostic report copied to clipboard.",
@@ -3363,33 +4014,18 @@ impl eframe::App for LoqApp {
                                             false,
                                         );
                                     }
-                                    AutomationUiAction::CheckForUpdates => {
-                                        if !matches!(self.update_state, UpdateState::Checking) {
-                                            self.update_state = UpdateState::Checking;
-                                            let tx = self.update_tx.clone();
-                                            let ctx_c = ctx.clone();
-                                            let _ = std::thread::Builder::new()
-                                                .name("loq-update-check-manual".into())
-                                                .spawn(move || {
-                                                    let state = match updater::check_latest_release() {
-                                                        Ok(Some(info)) => UpdateState::Available(info),
-                                                        Ok(None) => UpdateState::UpToDate,
-                                                        Err(e) => UpdateState::Error(e),
-                                                    };
-                                                    let _ = tx.send((state, true));
-                                                    ctx_c.request_repaint();
-                                                });
-                                        }
-                                    }
-                                    AutomationUiAction::OpenReleaseUrl(url) => {
-                                        if !updater::open_release_url(&url) {
-                                            self.notify(
-                                                tr(
-                                                    "Could not open release page in browser.",
-                                                    "Nu s-a putut deschide pagina de release în browser.",
-                                                ),
-                                                true,
-                                            );
+                                    SettingsUiAction::UninstallApp => {
+                                        if self.snap.is_elevated {
+                                            match updater::launch_uninstaller() {
+                                                Ok(()) => {
+                                                    self.update_cancel
+                                                        .store(true, Ordering::Relaxed);
+                                                    self.allow_close = true;
+                                                    self.stop_flag.store(true, Ordering::Relaxed);
+                                                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                                                }
+                                                Err(e) => self.notify(e, true),
+                                            }
                                         }
                                     }
                                 }
@@ -3425,7 +4061,7 @@ impl eframe::App for LoqApp {
             || self.show_custom_editor
             || self.show_specs_modal;
 
-        // Global desktop shortcuts when no modal or text field owns focus (Ctrl+1..5, F5)
+        // Global desktop shortcuts when no modal or text field owns focus (Ctrl+1..6, F5)
         if !any_modal_open && !ctx.wants_keyboard_input() {
             let (switch_tab, trigger_refresh) = ctx.input(|i| {
                 let tab = if i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift {
@@ -3439,6 +4075,8 @@ impl eframe::App for LoqApp {
                         Some(Tab::Hardware)
                     } else if i.key_pressed(egui::Key::Num5) {
                         Some(Tab::Automation)
+                    } else if i.key_pressed(egui::Key::Num6) {
+                        Some(Tab::Settings)
                     } else {
                         None
                     }
@@ -3450,8 +4088,11 @@ impl eframe::App for LoqApp {
             });
             if let Some(t) = switch_tab {
                 self.tab = t;
-                if t == Tab::Automation && self.diagnostic_text.is_empty() {
-                    self.request_async_diagnostic(ctx);
+                if t == Tab::Settings
+                    && !self.services_state.loaded
+                    && !self.services_state.loading
+                {
+                    self.request_async_services(ctx);
                 }
             }
             if trigger_refresh {
@@ -3648,6 +4289,21 @@ impl eframe::App for LoqApp {
                     }
                     PowerLimitUiAction::DeleteSavedPreset { name } => {
                         self.delete_saved_custom_preset(&name);
+                    }
+                    PowerLimitUiAction::ExportSelectedPreset { name } => {
+                        if let Some(preset) = self
+                            .config
+                            .custom_presets
+                            .iter()
+                            .find(|p| p.name.eq_ignore_ascii_case(&name))
+                            .cloned()
+                        {
+                            let stem = config_io::sanitize_filename_stem(&preset.name, "profile");
+                            self.export_profiles_dialog(&[preset], &format!("{stem}.toml"));
+                        }
+                    }
+                    PowerLimitUiAction::ImportPresets => {
+                        self.import_profiles_dialog();
                     }
                     PowerLimitUiAction::ApplyLimit { spec, value } => {
                         match self.hw.set_power_limit(&spec, value) {

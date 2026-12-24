@@ -38,7 +38,7 @@ use crate::hardware::telemetry::{TelemetrySnapshot, TelemetryStore};
 use crate::hardware::{trigger_windows_shutdown, HardwareController};
 use crate::ui::dashboard::preferred_low_refresh_rate;
 
-pub const MAIN_WINDOW_TITLE: &str = "LOQControl";
+pub const MAIN_WINDOW_TITLE: &str = "LenovoControl";
 pub const COOL_SHUTDOWN_PRESET_MINS: [u64; 6] = [1, 2, 3, 5, 10, 15];
 
 /// Full Windows 2000–11 `NOTIFYICONDATAW.szTip` capacity (127 UTF-16 code units + trailing NUL).
@@ -199,6 +199,11 @@ pub fn format_tray_tooltip(
         None => format!("Disk {:.0}%", tel.disk.utilization_pct),
     };
 
+    let fans_lbl = tr("Fans", "Vent.");
+    let body = format!(
+        "CPU {}°C ({:.0}%) · {gpu_str}\n{ram_str} · {disk_str}\n{fans_lbl} {}/{} RPM",
+        tel.cpu_temp_c, tel.cpu_usage_pct, tel.fan1_rpm, tel.fan2_rpm
+    );
     let header = if let Some(rem) = cool_remaining {
         let secs = rem.as_secs();
         format!("COOL SHUTDOWN {:02}:{:02} · {bat_str}", secs / 60, secs % 60)
@@ -210,15 +215,19 @@ pub fn format_tray_tooltip(
             Some(PowerMode::Custom) => "Custom",
             None => "Auto",
         };
-        format!("LOQ · {mode_lbl} · {bat_str}")
+        let candidates = [
+            format!("LenovoControl · {mode_lbl} · {bat_str}"),
+            format!("Lenovo · {mode_lbl} · {bat_str}"),
+            format!("Lenovo·{mode_lbl}·{bat_str}"),
+        ];
+        candidates
+            .iter()
+            .find(|h| h.encode_utf16().count() + 1 + body.encode_utf16().count() <= TRAY_TOOLTIP_MAX_CHARS)
+            .cloned()
+            .unwrap_or_else(|| candidates[2].clone())
     };
 
-    let fans_lbl = tr("Fans", "Vent.");
-    let full = format!(
-        "{header}\nCPU {}°C ({:.0}%) · {gpu_str}\n{ram_str} · {disk_str}\n{fans_lbl} {}/{} RPM",
-        tel.cpu_temp_c, tel.cpu_usage_pct, tel.fan1_rpm, tel.fan2_rpm
-    );
-    clamp_tooltip(&full)
+    clamp_tooltip(&format!("{header}\n{body}"))
 }
 
 fn clamp_tooltip(s: &str) -> String {
@@ -317,7 +326,7 @@ impl NativeTrayIcon {
     ) -> Option<Self> {
         unsafe {
             let hinstance = GetModuleHandleW(PCWSTR::null()).ok()?;
-            let class_name: Vec<u16> = "LOQControl_NativeTrayWnd\0".encode_utf16().collect();
+            let class_name: Vec<u16> = "LenovoControl_NativeTrayWnd\0".encode_utf16().collect();
             let tb_msg_name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
             let taskbar_created_msg = RegisterWindowMessageW(PCWSTR(tb_msg_name.as_ptr()));
 
@@ -528,7 +537,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
             let low_hz = preferred_low_refresh_rate(&cfg.supported_rates);
 
             let menu = Menu::new();
-            let item_show = MenuItem::new(tr("Open LOQControl", "Deschide LOQControl"), true, None);
+            let item_show = MenuItem::new(tr("Open LenovoControl", "Deschide LenovoControl"), true, None);
             let item_quiet = MenuItem::new(
                 tr("Power Mode: Quiet (Blue)", "Power Mode: Quiet (Albastru)"),
                 true,
@@ -580,7 +589,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                 true,
                 None,
             );
-            let item_quit = MenuItem::new(tr("Quit LOQControl", "Ieșire LOQControl"), true, None);
+            let item_quit = MenuItem::new(tr("Quit LenovoControl", "Ieșire LenovoControl"), true, None);
 
             let ids = TrayMenuIds {
                 show: item_show.id().clone(),
@@ -630,7 +639,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
 
             let initial_mode = *cfg.current_mode.read();
             let (tray_evt_tx, tray_evt_rx) = unbounded();
-            let Some(mut tray) = NativeTrayIcon::create(initial_mode, "LOQControl", tray_evt_tx)
+            let Some(mut tray) = NativeTrayIcon::create(initial_mode, "LenovoControl", tray_evt_tx)
             else {
                 tracing::warn!("Native Win32 tray init failed");
                 return;
@@ -641,7 +650,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
             }
 
             let mut last_mode = initial_mode;
-            let mut last_tooltip = String::from("LOQControl");
+            let mut last_tooltip = String::from("LenovoControl");
             let mut last_tooltip_refresh = Instant::now() - Duration::from_secs(10);
             let mut last_register_retry = Instant::now();
             let mut last_toggle_click = Instant::now() - Duration::from_secs(5);
@@ -660,7 +669,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     }
                 }
 
-                // Retry registering the tray icon if Explorer started after LOQControl at Windows logon
+                // Retry registering the tray icon if Explorer started after LenovoControl at Windows logon
                 if !tray.registered && last_register_retry.elapsed() >= Duration::from_secs(2) {
                     last_register_retry = Instant::now();
                     if tray.register_icon(&last_tooltip) {
@@ -690,7 +699,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                 let lang_changed = cur_lang != last_lang;
                 if lang_changed {
                     last_lang = cur_lang;
-                    item_show.set_text(tr("Open LOQControl", "Deschide LOQControl"));
+                    item_show.set_text(tr("Open LenovoControl", "Deschide LenovoControl"));
                     item_quiet.set_text(tr(
                         "Power Mode: Quiet (Blue)",
                         "Power Mode: Quiet (Albastru)",
@@ -715,7 +724,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                         "Toggle Battery Conservation",
                         "Comută Battery Conservation",
                     ));
-                    item_quit.set_text(tr("Quit LOQControl", "Ieșire LOQControl"));
+                    item_quit.set_text(tr("Quit LenovoControl", "Ieșire LenovoControl"));
                 }
 
                 let is_cool_active = cool_remaining.is_some();
@@ -1033,7 +1042,7 @@ pub fn uncloak_window_for_show(hwnd: HWND) {
     }
 }
 
-/// Explicitly shows, restores, and focuses the LOQControl window.
+/// Explicitly shows, restores, and focuses the LenovoControl window.
 /// Uses `ShowWindowAsync` (never cross-thread blocking `ShowWindow` and never queues stale
 /// `ViewportCommand::Visible` into egui while hidden, which previously caused white flicker + re-hide).
 fn show_main_window(cfg: &TraySpawnConfig) {

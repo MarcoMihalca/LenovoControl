@@ -82,7 +82,7 @@ pub struct DgpuProcess {
     pub killable: bool,
 }
 
-/// Returns `true` if terminating this process would destabilize Windows, the desktop shell, or LOQControl.
+/// Returns `true` if terminating this process would destabilize Windows, the desktop shell, or LenovoControl.
 pub fn is_protected_system_process(pid: u32, name: &str) -> bool {
     if pid <= 4 || pid == std::process::id() {
         return true;
@@ -122,6 +122,7 @@ pub fn is_protected_system_process(pid: u32, name: &str) -> bool {
             | "nvcontainer.exe"
             | "nvdisplay.container.exe"
             | "loq-control.exe"
+            | "lenovo-control.exe"
     )
 }
 
