@@ -39,41 +39,94 @@ jobs:
           $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$repoRoot=/src"
           cargo build --release --locked
 
-      - name: Verify embedded UAC manifest and generate SHA-256 checksum
+      - name: Verify embedded UAC manifest, build installer, and generate SHA-256 checksums
         id: package
         shell: pwsh
         run: |
-          $exe = "target/release/loq-control.exe"
+          $exe = "target/release/lenovo-control.exe"
           if (-not (Test-Path $exe)) {
             Write-Error "Release binary not found at $exe"
             exit 1
           }
 
-          # Verify UAC requireAdministrator manifest is embedded in the PE binary
+          # Verify UAC requireAdministrator manifest and application identity are embedded
           $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exe))
           $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
           if ($ascii -notmatch 'requireAdministrator') {
             Write-Error "Embedded UAC requireAdministrator manifest not found in $exe"
             exit 1
           }
-          Write-Host "Verified embedded UAC requireAdministrator manifest."
+          if ($ascii -notmatch 'LenovoControl\.App') {
+            Write-Error "Embedded LenovoControl.App manifest identity not found in $exe"
+            exit 1
+          }
+          Write-Host "Verified embedded UAC requireAdministrator manifest and LenovoControl.App identity."
 
-          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
-          Copy-Item $exe "release-assets/loq-control.exe"
+          # Extract package version from Cargo.toml (works for both tags and workflow_dispatch)
+          $cargoToml = Get-Content -Path "Cargo.toml" -Raw
+          if ($cargoToml -notmatch '(?ms)^\[package\]\s*(?:(?!^\[).)*?^version\s*=\s*"([^"]+)"') {
+            Write-Error "Could not extract [package] version from Cargo.toml"
+            exit 1
+          }
+          $version = $Matches[1].Trim()
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            Write-Error "Extracted [package] version from Cargo.toml is empty"
+            exit 1
+          }
+          if (($env:GITHUB_REF -like 'refs/tags/v*') -and ($env:GITHUB_REF_NAME.Substring(1) -ne $version)) {
+            Write-Error "Git tag '$($env:GITHUB_REF_NAME)' does not match Cargo.toml version '$version'"
+            exit 1
+          }
 
-          $hash = (Get-FileHash "release-assets/loq-control.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  loq-control.exe" | Set-Content -Path "release-assets/SHA256SUMS.txt" -NoNewline -Encoding ascii
-          "`n" | Add-Content -Path "release-assets/SHA256SUMS.txt" -NoNewline -Encoding ascii
+          $assetsDir = Join-Path (Get-Location).Path "release-assets"
+          New-Item -ItemType Directory -Force -Path $assetsDir | Out-Null
+          $portablePath = Join-Path $assetsDir "lenovo-control.exe"
+          Copy-Item $exe $portablePath -Force
 
-          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "SHA-256: $hash"
+          $isccCmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          $iscc = if ($isccCmd) { $isccCmd.Source } else { Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) {
+            Write-Error "Inno Setup compiler (iscc.exe) not found."
+            exit 1
+          }
+
+          & $iscc "/DMyAppVersion=$version" "/DMyAppExe=$portablePath" "/O$assetsDir" "installer\lenovo-control.iss"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Inno Setup compilation failed with exit code $LASTEXITCODE."
+            exit 1
+          }
+
+          $setupName = "LenovoControl-Setup-v$version.exe"
+          $setupPath = Join-Path $assetsDir $setupName
+          if (-not (Test-Path $setupPath)) {
+            Write-Error "Compiled installer not found at $setupPath"
+            exit 1
+          }
+
+          $hashExe = (Get-FileHash $portablePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hashSetup = (Get-FileHash $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsContent = "$hashExe  lenovo-control.exe`n$hashSetup  $setupName`n"
+          [System.IO.File]::WriteAllText(
+            (Join-Path $assetsDir "SHA256SUMS.txt"),
+            $sumsContent,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup_name=$setupName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha256_exe=$hashExe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha256_setup=$hashSetup" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Version: $version"
+          Write-Host "SHA-256 (portable):  $hashExe"
+          Write-Host "SHA-256 (installer): $hashSetup"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: loq-control-windows-x64
+          name: lenovo-control-windows-x64
           path: |
-            release-assets/loq-control.exe
+            release-assets/lenovo-control.exe
+            release-assets/${{ steps.package.outputs.setup_name }}
             release-assets/SHA256SUMS.txt
           retention-days: 14
 
@@ -82,30 +135,36 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            release-assets/loq-control.exe
+            release-assets/${{ steps.package.outputs.setup_name }}
+            release-assets/lenovo-control.exe
             release-assets/SHA256SUMS.txt
           generate_release_notes: true
           body: |
             ## Downloads
 
-            - **`loq-control.exe`** — Portable Windows x64 executable (no installation or Rust toolchain required).
-            - **`SHA256SUMS.txt`** — SHA-256 checksum for integrity verification.
+            - **`${{ steps.package.outputs.setup_name }}`** — **Windows Installer (Recommended).** Installs to `C:\Program Files\LenovoControl\` with Start Menu shortcuts, optional Desktop shortcut, Installed Apps entry, and a clean uninstaller (removes the autostart task and asks before deleting saved settings, profiles, and logs).
+            - **`lenovo-control.exe`** — **Portable** Windows x64 executable (no installation or Rust toolchain required).
+            - **`SHA256SUMS.txt`** — SHA-256 checksums for integrity verification.
 
-            ### SHA-256 Checksum
+            ### SHA-256 Checksums
             ```text
-            ${{ steps.package.outputs.sha256 }}  loq-control.exe
+            ${{ steps.package.outputs.sha256_exe }}  lenovo-control.exe
+            ${{ steps.package.outputs.sha256_setup }}  ${{ steps.package.outputs.setup_name }}
             ```
 
             Verify in PowerShell after downloading:
             ```powershell
-            (Get-FileHash .\loq-control.exe -Algorithm SHA256).Hash.ToLower()
+            (Get-FileHash .\${{ steps.package.outputs.setup_name }} -Algorithm SHA256).Hash.ToLower()
+            (Get-FileHash .\lenovo-control.exe -Algorithm SHA256).Hash.ToLower()
             ```
 
-            ### About Windows SmartScreen (Unsigned Binary)
-            This executable is **not signed with a paid EV code-signing certificate**, so Windows Defender SmartScreen may display *"Windows protected your PC"* on first launch. This is expected for independent open-source releases.
+            ### About Windows SmartScreen (Unsigned Binaries)
+            The LenovoControl installer and portable executable are **not signed with a paid EV code-signing certificate**, so Windows Defender SmartScreen may display *"Windows protected your PC"* on first launch. This is expected for independent open-source releases.
 
-            - The binary attached here is compiled transparently from this exact git tag inside **GitHub Actions** (you can inspect the public build log in the **Actions** tab).
-            - Compare the SHA-256 checksum above with your downloaded file before clicking **More info -> Run anyway**, or build from source with `cargo build --release`.
+            - The binaries attached here are compiled transparently from this exact git tag inside **GitHub Actions** (you can inspect the public build log in the **Actions** tab).
+            - Compare the SHA-256 checksum above with your downloaded file before clicking **More info -> Run anyway**, or build from source with `cargo build --release --locked`.
 
-            ### License & Credits
+            ### License, Credits & Disclaimer
             Released under **GNU GPL-3.0-or-later**. Hardware WMI/ACPIVPC documentation builds on the open-source research of [Lenovo Legion Toolkit](https://github.com/BartoszCichecki/LenovoLegionToolkit) (GPL-3.0) and [LenovoLegionLinux](https://github.com/johnfanv2/LenovoLegionLinux) (GPL-2.0).
+
+            LenovoControl is an independent open-source project and is **not** affiliated with, endorsed by, or sponsored by Lenovo.

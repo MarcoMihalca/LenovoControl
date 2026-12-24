@@ -1,279 +1,48 @@
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
+use egui::{Color32, RichText, Ui, Vec2};
 
-use crate::automation::autostart::AutostartMode;
 use crate::config::{AppConfig, PowerAutomationRule};
 use crate::hardware::gamezone::PowerMode;
 use crate::hardware::lighting::WhiteKeyboardBacklight;
 use crate::hardware::FullHardwareSnapshot;
-use crate::i18n::{is_ro, tr, Language};
+use crate::i18n::tr;
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    card_frame, icon_button, page_header, section_heading, segmented_button, status_badge,
-    strong_text, toggle_switch, well_frame, ACCENT_OK, ACCENT_QUIET, ACCENT_WARN, BG_WELL,
-    BORDER_SUBTLE, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY,
+    card_frame, icon_button, page_header, section_heading, setting_toggle_row, status_badge,
+    strong_text, toggle_switch, ACCENT_OK, ACCENT_QUIET, ACCENT_WARN, TEXT_DISABLED, TEXT_MUTED,
+    TEXT_PRIMARY,
 };
-use crate::updater::{UpdateState, CURRENT_VERSION};
 
 #[derive(Debug, Clone)]
 pub enum AutomationUiAction {
     SaveConfig,
-    SetLanguage(Language),
-    SetAutostartMode(AutostartMode),
     TestRule { on_ac: bool },
-    RefreshDiagnostic,
-    NotifyCopied,
-    CheckForUpdates,
-    OpenReleaseUrl(String),
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render_automation_tab(
     ui: &mut Ui,
     config: &mut AppConfig,
-    autostart_mode: AutostartMode,
     hw: &FullHardwareSnapshot,
-    diagnostic_text: &str,
-    update_state: &UpdateState,
     scroll_to_dc_rule: bool,
     actions: &mut Vec<AutomationUiAction>,
 ) {
     page_header(
         ui,
-        tr("Automation & Diagnostics", "Automatizări & Diagnostic"),
+        tr("Automation", "Automatizări"),
         tr(
-            "Automatic rules on Battery / Charger switch, System Tray, and BIOS diagnostics",
-            "Reguli automate la trecerea pe Baterie / Încărcător, System Tray și diagnostic BIOS",
+            "Automatic rules applied when switching between Battery and Charger",
+            "Reguli automate aplicate la trecerea între Baterie și Încărcător",
         ),
     );
 
     let mut changed = false;
 
-    // 1. App Behavior & Startup Mode
+    // 1. Master Automation Controls
     card_frame().show(ui, |ui| {
         section_heading(
             ui,
-            tr("Startup & App Behavior", "Pornire & Comportament Aplicație"),
+            tr("Automation Rules", "Reguli de Automatizare"),
         );
         ui.add_space(6.0);
-
-        // Language selector
-        let lang_right_w = 180.0_f32;
-        let lang_label_w = (ui.available_width() - lang_right_w - 16.0).max(160.0);
-        ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(lang_label_w, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_max_width(lang_label_w);
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(
-                        RichText::new(tr("Language", "Limbă"))
-                            .size(12.5)
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.label(
-                        RichText::new(tr(
-                            "Interface language (applied immediately)",
-                            "Limba interfeței (se aplică imediat)",
-                        ))
-                        .size(11.0)
-                        .color(TEXT_MUTED),
-                    );
-                },
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                well_frame().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        for lang in Language::ALL {
-                            let selected = config.ui.language == lang;
-                            if segmented_button(ui, lang.label(), selected, ACCENT_QUIET).clicked()
-                                && !selected
-                            {
-                                config.ui.language = lang;
-                                changed = true;
-                                actions.push(AutomationUiAction::SetLanguage(lang));
-                            }
-                        }
-                    });
-                });
-            });
-        });
-
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        // Unified Startup Mode (Disabled | Normal Window | Minimized to Tray) stacked cleanly
-        // beneath its description so it never collides at 860px.
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(
-                RichText::new(tr(
-                    "Start automatically with Windows",
-                    "Pornire automată cu Windows",
-                ))
-                .size(12.5)
-                .color(TEXT_PRIMARY),
-            );
-            ui.label(
-                RichText::new(tr(
-                    "Elevated Task Scheduler (no UAC prompt) — choose Disabled, Normal Window, or Minimized to Tray",
-                    "Task Scheduler elevat (fără UAC pop-up) — poți alege Dezactivat, Fereastră Normală sau Minimizat în Tray",
-                ))
-                .size(11.0)
-                .color(TEXT_MUTED),
-            );
-            ui.add_space(4.0);
-            well_frame().show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    for mode in [
-                        AutostartMode::Disabled,
-                        AutostartMode::Normal,
-                        AutostartMode::Minimized,
-                    ] {
-                        let selected = autostart_mode == mode;
-                        let accent = if mode == AutostartMode::Disabled {
-                            ACCENT_WARN
-                        } else {
-                            ACCENT_QUIET
-                        };
-                        if segmented_button(ui, mode.label(), selected, accent).clicked()
-                            && !selected
-                        {
-                            config.ui.start_minimized = mode == AutostartMode::Minimized;
-                            changed = true;
-                            actions.push(AutomationUiAction::SetAutostartMode(mode));
-                        }
-                    }
-                });
-            });
-        });
-
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        let combo_w = 195.0_f32;
-        let right_w = combo_w + 16.0;
-        let label_w = (ui.available_width() - right_w - 16.0).max(160.0);
-        ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(label_w, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_max_width(label_w);
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(
-                        RichText::new(tr(
-                            "Power Mode on app startup",
-                            "Power Mode la pornirea aplicației",
-                        ))
-                        .size(12.5)
-                        .color(TEXT_PRIMARY),
-                    );
-                    ui.label(
-                        RichText::new(tr(
-                            "Automatically apply a power profile on startup, or leave Disabled to keep the current BIOS mode",
-                            "Aplică automat un profil de putere la pornire, sau lasă Dezactivat pentru a păstra modul BIOS curent",
-                        ))
-                        .size(11.0)
-                        .color(TEXT_MUTED),
-                    );
-                },
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_enabled_ui(hw.gamezone_caps.smart_fan_supported, |ui| {
-                    let disabled_bios_lbl = tr("Disabled (keep BIOS)", "Dezactivat (păstrează BIOS)");
-                    let startup_pm_lbl = if !hw.gamezone_caps.smart_fan_supported {
-                        tr("Unavailable", "Indisponibil")
-                    } else {
-                        config
-                            .ui
-                            .startup_power_mode
-                            .map(PowerMode::label)
-                            .unwrap_or(disabled_bios_lbl)
-                    };
-                    egui::ComboBox::from_id_salt("startup_power_mode_combo")
-                        .width(combo_w)
-                        .selected_text(startup_pm_lbl)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_value(
-                                    &mut config.ui.startup_power_mode,
-                                    None,
-                                    disabled_bios_lbl,
-                                )
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                            for mode in [
-                                PowerMode::Quiet,
-                                PowerMode::Balanced,
-                                PowerMode::Performance,
-                                PowerMode::Custom,
-                            ] {
-                                if ui
-                                    .selectable_value(
-                                        &mut config.ui.startup_power_mode,
-                                        Some(mode),
-                                        mode.label(),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                            }
-                        });
-                });
-            });
-        });
-
-        if config.ui.startup_power_mode.is_some()
-            && config.automation.enabled
-            && config.automation.run_on_startup
-        {
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                draw_icon(ui, IconKind::Warning, 13.0, ACCENT_WARN);
-                ui.label(
-                    RichText::new(tr(
-                        "Note: the fixed startup power mode takes priority over the AC / Battery rule when the app opens.",
-                        "Notă: modul de putere fix la pornire are prioritate față de regula AC / Baterie la deschiderea aplicației.",
-                    ))
-                    .size(11.0)
-                    .color(ACCENT_WARN),
-                );
-            });
-        }
-
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(4.0);
-
-        if setting_toggle_row(
-            ui,
-            tr(
-                "Minimize to System Tray on close (X)",
-                "Minimizează în System Tray la închiderea ferestrei (X)",
-            ),
-            tr(
-                "Keeps telemetry, Fn+Q, and AC/DC rules active in the background",
-                "Păstrează telemetria, Fn+Q și regulile AC/DC active în fundal",
-            ),
-            config.ui.close_to_tray,
-            true,
-            None,
-        ) {
-            config.ui.close_to_tray = !config.ui.close_to_tray;
-            changed = true;
-        }
-
-        ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(4.0);
 
         if setting_toggle_row(
             ui,
@@ -282,8 +51,8 @@ pub fn render_automation_tab(
                 "Activează automatizările AC / Baterie",
             ),
             tr(
-                "Applies the profiles below when connecting or disconnecting the charger",
-                "Aplică profilurile de mai jos la conectarea sau deconectarea încărcătorului",
+                "Applies the profiles below when connecting or disconnecting the charger, including while minimized to tray",
+                "Aplică profilurile de mai jos la conectarea sau deconectarea încărcătorului, inclusiv când aplicația este în tray",
             ),
             config.automation.enabled,
             true,
@@ -305,7 +74,7 @@ pub fn render_automation_tab(
             ),
             tr(
                 "Automatically syncs the matching profile (e.g. Quiet on battery / Balanced on AC) right at startup without waiting for a charger change",
-                "Sincronizează automat profilul (ex. Quiet pe baterie / Balanced pe AC) imediat la boot, fără să aștepte schimbarea încărcătorului",
+                "Sincronizează automat profilul (ex. Quiet pe baterie / Balanced pe AC) imediat la pornire, fără să aștepte schimbarea încărcătorului",
             ),
             config.automation.run_on_startup,
             config.automation.enabled,
@@ -316,171 +85,6 @@ pub fn render_automation_tab(
         ) {
             config.automation.run_on_startup = !config.automation.run_on_startup;
             changed = true;
-        }
-
-        ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        // App Updates (GitHub Releases)
-        let has_download_btn = matches!(update_state, UpdateState::Available(_));
-        let updates_sub = match update_state {
-            UpdateState::Idle => {
-                if is_ro() {
-                    format!("Versiune curentă: v{CURRENT_VERSION}")
-                } else {
-                    format!("Current version: v{CURRENT_VERSION}")
-                }
-            }
-            UpdateState::Checking => tr(
-                "Checking GitHub Releases...",
-                "Se verifică GitHub Releases...",
-            )
-            .to_string(),
-            UpdateState::UpToDate => {
-                if is_ro() {
-                    format!("Ești la zi (v{CURRENT_VERSION})")
-                } else {
-                    format!("You are up to date (v{CURRENT_VERSION})")
-                }
-            }
-            UpdateState::Available(info) => {
-                if is_ro() {
-                    format!(
-                        "Versiune nouă disponibilă: {} (curentă: v{CURRENT_VERSION})",
-                        info.tag_name
-                    )
-                } else {
-                    format!(
-                        "New version available: {} (current: v{CURRENT_VERSION})",
-                        info.tag_name
-                    )
-                }
-            }
-            UpdateState::Error(err) => {
-                if is_ro() {
-                    format!("Verificare eșuată: {err}")
-                } else {
-                    format!("Check failed: {err}")
-                }
-            }
-        };
-        let updates_sub_col = match update_state {
-            UpdateState::Available(_) => ACCENT_OK,
-            UpdateState::Error(_) => ACCENT_WARN,
-            _ => TEXT_MUTED,
-        };
-        let updates_right_w = if has_download_btn { 286.0_f32 } else { 176.0_f32 };
-        let updates_wide = ui.available_width() >= updates_right_w + 220.0;
-        let checking = matches!(update_state, UpdateState::Checking);
-
-        if updates_wide {
-            let label_w = (ui.available_width() - updates_right_w - 16.0).max(160.0);
-            ui.horizontal(|ui| {
-                ui.allocate_ui_with_layout(
-                    Vec2::new(label_w, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_max_width(label_w);
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(
-                            RichText::new(tr("App Updates", "Actualizări Aplicație"))
-                                .size(12.5)
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&updates_sub)
-                                    .size(11.0)
-                                    .color(updates_sub_col),
-                            )
-                            .wrap(),
-                        );
-                    },
-                );
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_button(
-                        ui,
-                        IconKind::Refresh,
-                        if checking {
-                            tr("Checking...", "Se verifică...")
-                        } else {
-                            tr("Check for Updates", "Verifică actualizări")
-                        },
-                        Some(ACCENT_QUIET),
-                        !checking,
-                    )
-                    .clicked()
-                    {
-                        actions.push(AutomationUiAction::CheckForUpdates);
-                    }
-
-                    if let UpdateState::Available(info) = update_state {
-                        if icon_button(
-                            ui,
-                            IconKind::Bolt,
-                            tr("Download", "Descarcă"),
-                            Some(ACCENT_OK),
-                            true,
-                        )
-                        .on_hover_text(&info.html_url)
-                        .clicked()
-                        {
-                            actions.push(AutomationUiAction::OpenReleaseUrl(info.html_url.clone()));
-                        }
-                    }
-                });
-            });
-        } else {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.label(
-                    RichText::new(tr("App Updates", "Actualizări Aplicație"))
-                        .size(12.5)
-                        .color(TEXT_PRIMARY),
-                );
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&updates_sub)
-                            .size(11.0)
-                            .color(updates_sub_col),
-                    )
-                    .wrap(),
-                );
-            });
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                if let UpdateState::Available(info) = update_state {
-                    if icon_button(
-                        ui,
-                        IconKind::Bolt,
-                        tr("Download", "Descarcă"),
-                        Some(ACCENT_OK),
-                        true,
-                    )
-                    .on_hover_text(&info.html_url)
-                    .clicked()
-                    {
-                        actions.push(AutomationUiAction::OpenReleaseUrl(info.html_url.clone()));
-                    }
-                }
-                if icon_button(
-                    ui,
-                    IconKind::Refresh,
-                    if checking {
-                        tr("Checking...", "Se verifică...")
-                    } else {
-                        tr("Check for Updates", "Verifică actualizări")
-                    },
-                    Some(ACCENT_QUIET),
-                    !checking,
-                )
-                .clicked()
-                {
-                    actions.push(AutomationUiAction::CheckForUpdates);
-                }
-            });
         }
     });
 
@@ -559,163 +163,6 @@ pub fn render_automation_tab(
 
     if changed {
         actions.push(AutomationUiAction::SaveConfig);
-    }
-
-    ui.add_space(10.0);
-
-    // 3. Hardware Diagnostic Panel
-    card_frame().show(ui, |ui| {
-        let diag_wide = ui.available_width() >= 660.0;
-        let limits_badge = if is_ro() {
-            format!("{} limite BIOS", hw.power_limits.len())
-        } else {
-            format!("{} BIOS limits", hw.power_limits.len())
-        };
-        ui.horizontal(|ui| {
-            draw_icon(ui, IconKind::Hardware, 15.0, ACCENT_QUIET);
-            ui.label(strong_text(
-                tr("Hardware & BIOS Diagnostics", "Diagnostic Hardware & BIOS"),
-                13.5,
-                TEXT_PRIMARY,
-            ));
-            if diag_wide {
-                if hw.is_elevated {
-                    status_badge(ui, "Administrator", ACCENT_OK);
-                } else {
-                    status_badge(ui, tr("Not Admin", "Fără Admin"), ACCENT_WARN);
-                }
-                status_badge(ui, &limits_badge, ACCENT_QUIET);
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icon_button(
-                    ui,
-                    IconKind::Refresh,
-                    tr("Reload", "Reîncarcă"),
-                    None,
-                    true,
-                )
-                .clicked()
-                {
-                    actions.push(AutomationUiAction::RefreshDiagnostic);
-                }
-                if icon_button(
-                    ui,
-                    IconKind::Copy,
-                    tr("Copy Report", "Copiază Raport"),
-                    None,
-                    true,
-                )
-                .clicked()
-                {
-                    ui.ctx().copy_text(diagnostic_text.to_string());
-                    actions.push(AutomationUiAction::NotifyCopied);
-                }
-            });
-        });
-
-        if !diag_wide {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                if hw.is_elevated {
-                    status_badge(ui, "Administrator", ACCENT_OK);
-                } else {
-                    status_badge(ui, tr("Not Admin", "Fără Admin"), ACCENT_WARN);
-                }
-                status_badge(ui, &limits_badge, ACCENT_QUIET);
-            });
-        }
-
-        ui.add_space(8.0);
-        Frame::new()
-            .fill(BG_WELL)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(7))
-            .inner_margin(Margin::same(8))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("diag_scroll")
-                    .max_height(210.0)
-                    .show(ui, |ui| {
-                        let mut text = diagnostic_text.to_string();
-                        ui.add(
-                            egui::TextEdit::multiline(&mut text)
-                                .font(egui::TextStyle::Monospace)
-                                .frame(false)
-                                .desired_width(f32::INFINITY)
-                                .interactive(false),
-                        );
-                    });
-            });
-    });
-}
-
-fn setting_toggle_row(
-    ui: &mut Ui,
-    title: &str,
-    subtitle: &str,
-    value: bool,
-    enabled: bool,
-    disabled_tip: Option<&str>,
-) -> bool {
-    let right_w = 40.0_f32;
-    let label_w = (ui.available_width() - right_w - 16.0).max(160.0);
-    let title_col = if enabled { TEXT_PRIMARY } else { TEXT_DISABLED };
-    let sub_col = if enabled { TEXT_MUTED } else { TEXT_DISABLED };
-    let row_resp = ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(label_w, 0.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_max_width(label_w);
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.label(RichText::new(title).size(12.5).color(title_col));
-                ui.label(RichText::new(subtitle).size(11.0).color(sub_col));
-            },
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Paint using the shared theme toggle (9.07:1 WCAG 1.4.11 knob contrast) so the entire row is one focus stop
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(34.0, 18.0), egui::Sense::hover());
-            if ui.is_rect_visible(rect) {
-                crate::ui::theme::paint_toggle_switch(
-                    ui,
-                    rect,
-                    ui.id().with(("setting_pill_anim", title)),
-                    value,
-                    enabled,
-                    false,
-                    false,
-                );
-            }
-        });
-    });
-    let interact = ui.interact(
-        row_resp.response.rect,
-        ui.id().with(("setting_row", title)),
-        if enabled {
-            egui::Sense::click()
-        } else {
-            egui::Sense::hover()
-        },
-    );
-    if enabled {
-        if interact.has_focus() {
-            ui.painter().rect_stroke(
-                row_resp.response.rect.expand(2.0),
-                CornerRadius::same(6),
-                Stroke::new(1.5_f32, ACCENT_QUIET),
-                egui::StrokeKind::Outside,
-            );
-        }
-        if interact.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        interact.clicked()
-    } else {
-        if let Some(tip) = disabled_tip {
-            interact.on_hover_text(tip);
-        }
-        false
     }
 }
 

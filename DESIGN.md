@@ -1,4 +1,4 @@
-# LOQControl Design System (`DESIGN.md`)
+# LenovoControl Design System (`DESIGN.md`)
 
 ## Surface Mode
 **Operate** — Precision native Windows 11 hardware utility for Lenovo LOQ, Legion, and IdeaPad Gaming laptops.
@@ -41,3 +41,4 @@ Used exclusively for active state, primary action, and hardware telemetry meanin
 - **Segmented Control (`segmented_button`):** Recessed `well_frame()` track with crisp active pill; used uniformly for Battery Mode, Refresh Rate, GPU Mode, Keyboard Backlight (`Off | Low | High`), and Always-On USB.
 - **Toggle Switch (`toggle_switch` / `labeled_toggle`):** Compact `34x18px` Windows-style pill switch with clear disabled/hover/focus states.
 - **Power Mode Strip:** Directly clickable tiles with LED status dot; switches to 2×2 below `680px` panel width; no redundant inner "Activate" buttons.
+- **Sidebar Navigation:** 6-tab vertical rail ending with the dedicated `Settings` tab (`Ctrl+6`) — flat `32px` items, gliding active accent indicator, and a static `6px` `ACCENT_OK` dot on `Settings` when an update is available or ready to install (zero idle repaints).

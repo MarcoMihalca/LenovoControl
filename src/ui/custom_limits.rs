@@ -23,6 +23,8 @@ pub enum PowerLimitUiAction {
     LoadSavedPreset { name: String, apply_now: bool },
     SaveCurrentPreset { name: String },
     DeleteSavedPreset { name: String },
+    ExportSelectedPreset { name: String },
+    ImportPresets,
     ApplyLimit { spec: PowerLimitSpec, value: u32 },
     ApplyAll(Vec<(PowerLimitSpec, u32)>),
     ApplyFullProfile(Vec<(PowerLimitSpec, u32)>),
@@ -367,14 +369,31 @@ fn render_bios_and_profiles_section(
     }
 
     if config.custom_presets.is_empty() {
-        ui.label(
-            RichText::new(tr(
-                "No saved profiles yet. Configure the limits and fan curve, then save below.",
-                "Nu există încă profiluri salvate. Configurează limitele și curba de ventilatoare, apoi salvează mai jos.",
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(tr(
+                    "No saved profiles yet. Configure the limits and fan curve, then save below.",
+                    "Nu există încă profiluri salvate. Configurează limitele și curba de ventilatoare, apoi salvează mai jos.",
+                ))
+                .size(12.0)
+                .color(TEXT_MUTED),
+            );
+            if icon_button(
+                ui,
+                IconKind::Upload,
+                tr("Import", "Importă"),
+                None,
+                true,
+            )
+            .on_hover_text(tr(
+                "Import profiles from a .toml file (merges with existing profiles).",
+                "Importă profiluri dintr-un fișier .toml (le îmbină cu cele existente).",
             ))
-            .size(12.0)
-            .color(TEXT_MUTED),
-        );
+            .clicked()
+            {
+                actions.push(PowerLimitUiAction::ImportPresets);
+            }
+        });
     } else {
         let saved_choice_id = ui.id().with("custom_saved_preset_choice");
         let default_name = config
@@ -533,6 +552,42 @@ fn render_bios_and_profiles_section(
                 if close_icon_button(ui, &del_tip).clicked() {
                     pending_delete = Some((selected_name.clone(), Instant::now()));
                 }
+            }
+
+            if icon_button(
+                ui,
+                IconKind::Download,
+                tr("Export", "Exportă"),
+                None,
+                true,
+            )
+            .on_hover_text(tr(
+                "Export the selected profile to a .toml file.",
+                "Exportă profilul selectat într-un fișier .toml.",
+            ))
+            .clicked()
+            {
+                pending_delete = None;
+                actions.push(PowerLimitUiAction::ExportSelectedPreset {
+                    name: selected_name.clone(),
+                });
+            }
+
+            if icon_button(
+                ui,
+                IconKind::Upload,
+                tr("Import", "Importă"),
+                None,
+                true,
+            )
+            .on_hover_text(tr(
+                "Import profiles from a .toml file (merges with existing profiles).",
+                "Importă profiluri dintr-un fișier .toml (le îmbină cu cele existente).",
+            ))
+            .clicked()
+            {
+                pending_delete = None;
+                actions.push(PowerLimitUiAction::ImportPresets);
             }
         });
     }

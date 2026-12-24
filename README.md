@@ -1,19 +1,19 @@
-# LOQControl
+# LenovoControl
 
 **A fast, lightweight, open-source Windows control center for Lenovo LOQ, Legion, and IdeaPad Gaming laptops — written in pure Rust.**
 
-LOQControl replaces heavy background vendor suites with a single portable executable (~5 MB) that starts instantly, uses almost zero RAM/CPU, and stays out of your way in the System Tray.
+LenovoControl replaces heavy background vendor suites with a single lightweight executable (~5 MB) — available as a standard Windows installer or a standalone portable binary — that starts instantly, uses almost zero RAM/CPU, and stays out of your way in the System Tray.
 
-![LOQControl Dashboard](docs/screenshots/dashboard.png)
+![LenovoControl Dashboard](docs/screenshots/dashboard.png)
 
 ---
 
-## Why LOQControl?
+## Why LenovoControl?
 
-- **Lightweight & Portable** — Single ~5 MB native Windows binary. No Electron, no .NET runtime, no installer, and no telemetry or background bloatware.
+- **Lightweight & Native** — Single ~5 MB native Windows binary, available as a clean installer or a standalone portable `.exe`. No Electron, no .NET runtime, and no telemetry or background bloatware.
 - **Instant Power & Thermal Control** — Switch between **Quiet**, **Balanced**, **Performance**, and **Custom** modes with real-time sync to your laptop's `Fn+Q` key and power LED color.
 - **Sleep-Safe Battery Life** — Monitors your dedicated NVIDIA GPU *without* waking it from `D3Cold` sleep, so your battery drains at idle instead of getting chewed up by polling tools.
-- **100% Local & Private** — Never connects to the internet, never phones home, and automatically hides your laptop's serial number from diagnostic reports and clipboard exports.
+- **Private & Telemetry-Free** — Zero telemetry, analytics, or tracking. Only connects to GitHub Releases over HTTPS to check for and download optional updates (verified with SHA-256), and automatically hides your laptop's serial number from diagnostic reports and clipboard exports.
 
 ---
 
@@ -26,20 +26,20 @@ LOQControl replaces heavy background vendor suites with a single portable execut
 - **Quick Switches** right on the dashboard for Fan Full Speed, Battery Conservation, Rapid Charge, Overnight Charging, Win Key Lock, Keyboard Backlight, and Display Refresh Rate.
 
 ### Interactive Fan Curves & Cool Shutdown
-![LOQControl Fan Curves](docs/screenshots/fans.png)
+![LenovoControl Fan Curves](docs/screenshots/fans.png)
 
 - Inspect the real BIOS fan curves for every power mode or drag the 10-point curve in **Custom Mode**.
 - Built-in **thermal safety floors** prevent accidental overheating at high temperatures (`97–100°C`).
 - **Cool Shutdown** — ramps fans to Full Speed for a chosen cooldown timer (e.g., 3–10 minutes) and automatically shuts Windows down once your laptop has cooled off.
 
 ### Custom Mode Profiles & Power Limits
-![LOQControl Custom Mode Editor](docs/screenshots/custom-mode.png)
+![LenovoControl Custom Mode Editor](docs/screenshots/custom-mode.png)
 
 - Load your laptop's factory **Quiet**, **Balanced**, or **Performance** BIOS limits as a starting point, then fine-tune CPU/GPU wattage and temperature sliders.
 - Save unlimited named profiles (e.g., *Silent Gaming*, *Max Performance*) storing both power limits and fan curves together.
 
 ### Hardware, Battery & Display Controls
-![LOQControl Hardware & Display](docs/screenshots/hardware.png)
+![LenovoControl Hardware & Display](docs/screenshots/hardware.png)
 
 - **Battery Care** — Switch between Normal (100%), **Conservation Mode (~75–80%)**, Rapid Charge, and Overnight Charging.
 - **Hardware Switches** — Toggle `Fn Lock`, `Win Key Lock`, `Touchpad Lock`, `Always-On USB`, LCD **Overdrive**, and White Keyboard Backlight (`Off / Low / High`).
@@ -48,27 +48,41 @@ LOQControl replaces heavy background vendor suites with a single portable execut
 ### AC / Battery Automation, System Tray & Languages
 - Automatically switch power mode, screen refresh rate, Overdrive, and keyboard backlight whenever you plug in or unplug your charger (and optionally on startup).
 - Start minimized in the **System Tray** via Windows Task Scheduler (no repetitive UAC prompt at login) with a live temperature/battery/fan tooltip and full right-click quick menu.
-- **Instant Bilingual UI (English & Romanian)** — Defaults to **English**, with a one-click `EN | RO` switcher in the sidebar and in **Automation** settings (updates the interface and System Tray menu live without restarting).
+- **Instant Bilingual UI (English & Romanian)** — Defaults to **English**, with a one-click `EN | RO` switcher in the sidebar and in the **Settings** tab (updates the interface and System Tray menu live without restarting).
+
+### Settings, Updates & Services
+- **Verified In-App Self-Updater** — Check for, download, and install new releases from GitHub directly in the **Settings** tab (script-free, SHA-256-verified, and only restarts when you click **Restart & Update**).
+- **TOML Config & Profile Backup** — Export and import your full configuration or share Custom Mode profiles (fan curves and power limits) using native Windows file dialogs.
+- **Lenovo Services Manager** — Disable or re-enable conflicting OEM background services (Lenovo Vantage, System Interface Foundation / `ImControllerService`, Fn & Hotkeys, and Legion Zone) without uninstalling them or touching the required `EnergyDrv` power driver.
 
 ---
 
 ## Download & Quick Start
 
-You **do not** need to install Rust or build anything yourself.
+You **do not** need to install Rust or build anything yourself. Grab the latest files from the **[Latest GitHub Release](https://github.com/MarcoMihalca/LenovoControl/releases/latest)**:
 
-1. Download **`loq-control.exe`** (and optionally `SHA256SUMS.txt`) from the **[Latest GitHub Release](https://github.com/MarcoMihalca/LenovoControl/releases/latest)**.
-2. Put `loq-control.exe` in any folder you like (for example `C:\Tools\LOQControl\`).
-3. Double-click `loq-control.exe` and accept the Administrator (UAC) prompt — administrator privileges are required by Windows to talk to Lenovo's BIOS WMI and battery driver (`ACPIVPC`).
+### Option 1: Windows Installer (Recommended)
+1. Download **`LenovoControl-Setup-v*.exe`** (and optionally `SHA256SUMS.txt`).
+2. Run the installer to install LenovoControl to `C:\Program Files\LenovoControl\` with a Start Menu entry and an optional Desktop shortcut.
+3. Uninstall anytime from Windows **Installed Apps** (or the Start Menu / **Settings** tab) — the clean uninstaller removes the autostart task and asks before removing saved settings, custom profiles, and logs.
+
+### Option 2: Portable
+1. Download **`lenovo-control.exe`** (and optionally `SHA256SUMS.txt`).
+2. Put `lenovo-control.exe` in any folder you like (for example `C:\Tools\LenovoControl\`).
+3. Double-click `lenovo-control.exe` and accept the Administrator (UAC) prompt — administrator privileges are required by Windows to talk to Lenovo's BIOS WMI and battery driver (`ACPIVPC`).
+
+*(Upgrading from `LOQControl`? Existing saved settings and autostart tasks are migrated automatically on first launch.)*
 
 ### About Windows SmartScreen & SHA-256 Verification
 
-Because LOQControl is a free, independent open-source project, `loq-control.exe` is **not signed with a paid code-signing certificate**. On first launch, Windows Defender SmartScreen may show *"Windows protected your PC"* — this is normal and expected for unsigned open-source releases.
+Because LenovoControl is a free, independent open-source project, neither the installer nor `lenovo-control.exe` is **signed with a paid code-signing certificate**. On first launch, Windows Defender SmartScreen may show *"Windows protected your PC"* — this is normal and expected for unsigned open-source releases.
 
 - Every official release binary is built transparently from the exact git tag inside **GitHub Actions** (you can inspect the public build workflow in [`.github/workflows/release.yml`](.github/workflows/release.yml) and verify every build log in the **Actions** tab).
-- Before running the binary, you can verify its **SHA-256 checksum** in PowerShell against the published `SHA256SUMS.txt`:
+- Before running the downloaded file, you can verify its **SHA-256 checksum** in PowerShell against the published `SHA256SUMS.txt`:
 
 ```powershell
-(Get-FileHash .\loq-control.exe -Algorithm SHA256).Hash.ToLower()
+(Get-FileHash .\LenovoControl-Setup-v*.exe -Algorithm SHA256).Hash.ToLower()
+(Get-FileHash .\lenovo-control.exe -Algorithm SHA256).Hash.ToLower()
 ```
 
 If the hash matches `SHA256SUMS.txt` on the Release page, click **More info -> Run anyway** in SmartScreen (or compile from source yourself below).
@@ -77,7 +91,7 @@ If the hash matches `SHA256SUMS.txt` on the Release page, click **More info -> R
 
 ## Compatibility
 
-LOQControl automatically probes your laptop's BIOS and hardware capabilities at startup — unsupported controls are gracefully disabled rather than crashing or breaking your system.
+LenovoControl automatically probes your laptop's BIOS and hardware capabilities at startup — unsupported controls are gracefully disabled rather than crashing or breaking your system.
 
 | Family / Generation | Example Models | Support Status | Notes |
 |---|---|---|---|
@@ -91,22 +105,22 @@ LOQControl automatically probes your laptop's BIOS and hardware capabilities at 
 - Works with both **AMD Ryzen** and **Intel Core** CPUs and integrated GPUs.
 - Works on both **NVIDIA dGPU** laptops (with or without a MUX switch) and **iGPU-only** models.
 
-### Tested LOQControl on your laptop? Add your model!
+### Tested LenovoControl on your laptop? Add your model!
 
 Help expand the **Verified** table above:
 
 1. Open an elevated PowerShell / Command Prompt and run:
    ```powershell
-   .\loq-control.exe --probe
+   .\lenovo-control.exe --probe
    ```
-   *(Or open the **Automation** tab in the app and click **Copy Report**. Your serial number and personal paths are automatically omitted.)*
+   *(Or open the **Settings** tab -> **Hardware & BIOS Diagnostics** in the app and click **Copy Report**. Your serial number and personal paths are automatically omitted.)*
 2. Submit a quick report using the **[Add / Verify Laptop Model](https://github.com/MarcoMihalca/LenovoControl/issues/new?template=add_model.yml)** issue template.
 
 ---
 
 ## Building from Source
 
-If you prefer to audit the code and compile `loq-control.exe` yourself:
+If you prefer to audit the code and compile `lenovo-control.exe` yourself:
 
 **Prerequisites:** Windows 10/11 (x64) and the stable [Rust toolchain](https://rustup.rs/).
 
@@ -117,21 +131,21 @@ cargo test --lib --locked
 cargo build --release --locked
 ```
 
-The standalone executable will be generated at `target\release\loq-control.exe`.
+The standalone executable will be generated at `target\release\lenovo-control.exe`.
 
 ---
 
 ## Privacy & Security
 
-- **Zero network activity** — LOQControl makes no outbound network requests and collects zero analytics.
+- **Zero telemetry & minimal network activity** — LenovoControl collects zero telemetry, analytics, or tracking data. It only connects to GitHub Releases over HTTPS to check for and download optional updates (verified with SHA-256).
 - **No leaked serial numbers** — Device serial numbers are masked by default in the System Specs popup and automatically stripped from `--probe` and clipboard exports.
-- **Hardened local operations** — Refuses symlink/reparse-point redirection for config/logs, protects critical Windows system processes from accidental termination, and compiles release binaries with remapped source paths (`--remap-path-prefix`).
+- **Hardened local operations** — Refuses symbolic-link and junction redirection for config, logs, exports/imports, and updates (while allowing Microsoft OneDrive cloud-sync tags), protects critical Windows system processes from accidental termination, and compiles release binaries with remapped source paths (`--remap-path-prefix`).
 
 ---
 
 ## Credits & Acknowledgements
 
-LOQControl would not be possible without the open-source research and reverse-engineering work of the Lenovo Linux and Windows communities:
+LenovoControl would not be possible without the open-source research and reverse-engineering work of the Lenovo Linux and Windows communities:
 
 - **[Lenovo Legion Toolkit](https://github.com/BartoszCichecki/LenovoLegionToolkit)** by Bartosz Cichecki (`GPL-3.0`) — for documenting Lenovo's WMI namespaces (`LENOVO_GAMEZONE_DATA`, `LENOVO_FAN_METHOD`, `LENOVO_OTHER_METHOD`), ACPIVPC (`EnergyDrv`) IOCTLs, AI Engine `balancemode.json` behavior, dGPU sleep/eject flows, and multi-generation model compatibility (`Compatibility.cs`).
 - **[LenovoLegionLinux](https://github.com/johnfanv2/LenovoLegionLinux)** (`GPL-2.0`) — for open-source documentation of Lenovo EC/BIOS fan tables and thermal interfaces.
@@ -141,6 +155,6 @@ LOQControl would not be possible without the open-source research and reverse-en
 
 ## License & Disclaimer
 
-LOQControl is licensed under the **GNU General Public License v3.0 or later ([GPL-3.0-or-later](LICENSE))**.
+LenovoControl is licensed under the **GNU General Public License v3.0 or later ([GPL-3.0-or-later](LICENSE))**.
 
-> **Disclaimer:** LOQControl is an independent community project and is **not** affiliated with, endorsed by, or sponsored by Lenovo. Modifying power limits and fan curves interacts directly with your laptop's firmware; use responsibly and at your own risk.
+> **Disclaimer:** LenovoControl is an independent open-source project and is **not** affiliated with, endorsed by, or sponsored by Lenovo. Modifying power limits and fan curves interacts directly with your laptop's firmware; use responsibly and at your own risk.

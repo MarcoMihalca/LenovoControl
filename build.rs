@@ -17,7 +17,7 @@ fn main() {
             ExecutionLevel::AsInvoker
         };
 
-        let manifest = new_manifest("LOQControl.App")
+        let manifest = new_manifest("LenovoControl.App")
             .requested_execution_level(level)
             .dpi_awareness(DpiAwareness::PerMonitorV2);
 

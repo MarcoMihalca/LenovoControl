@@ -1009,7 +1009,7 @@ pub enum NvmlPollAction {
 /// Pure sleep-safe decision logic for NVML polling:
 /// - Never holds an open `Nvml` session while the dGPU is sleeping (`SleepingD3`), disabled,
 ///   disconnected (`None`), or during a GPU mode switch / restart (`nvml_paused`), so Windows
-///   ACPI PCIe hot-eject (`Hybrid-iGPU Only`) is never vetoed by LOQControl.
+///   ACPI PCIe hot-eject (`Hybrid-iGPU Only`) is never vetoed by LenovoControl.
 /// - While hidden in System Tray (`!window_visible`), never touches NVML on idle ticks.
 /// - While visible and `AwakeD0`, enforces a 6-second quiet cooldown (`in_inactive_cooldown`)
 ///   after seeing `Inactive (0 apps)` so NVIDIA Optimus completes its ~3s idle D3Cold transition.

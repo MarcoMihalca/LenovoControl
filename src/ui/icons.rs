@@ -31,6 +31,9 @@ pub enum IconKind {
     Close,
     ChevronLeft,
     ChevronRight,
+    Settings,
+    Download,
+    Upload,
 }
 
 /// Allocates a crisp square icon slot and paints a uniform 1.5px vector icon.
@@ -473,6 +476,65 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Co
                     Pos2::new(c.x - r * 0.28, c.y - r * 0.68),
                     Pos2::new(c.x + r * 0.38, c.y),
                     Pos2::new(c.x - r * 0.28, c.y + r * 0.68),
+                ],
+                stroke,
+            ));
+        }
+
+        IconKind::Settings => {
+            painter.circle_stroke(c, r * 0.36, stroke);
+            painter.circle_stroke(c, r * 0.72, stroke);
+            for k in 0..8 {
+                let a = (k as f32) * (TAU / 8.0);
+                let p1 = Pos2::new(c.x + a.cos() * r * 0.72, c.y + a.sin() * r * 0.72);
+                let p2 = Pos2::new(c.x + a.cos() * r * 0.98, c.y + a.sin() * r * 0.98);
+                painter.line_segment([p1, p2], stroke);
+            }
+        }
+
+        IconKind::Download => {
+            painter.line_segment(
+                [Pos2::new(c.x, c.y - r * 0.85), Pos2::new(c.x, c.y + r * 0.35)],
+                stroke,
+            );
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(c.x - r * 0.48, c.y - r * 0.08),
+                    Pos2::new(c.x, c.y + r * 0.42),
+                    Pos2::new(c.x + r * 0.48, c.y - r * 0.08),
+                ],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(c.x - r * 0.82, c.y + r * 0.45),
+                    Pos2::new(c.x - r * 0.82, c.y + r * 0.82),
+                    Pos2::new(c.x + r * 0.82, c.y + r * 0.82),
+                    Pos2::new(c.x + r * 0.82, c.y + r * 0.45),
+                ],
+                stroke,
+            ));
+        }
+
+        IconKind::Upload => {
+            painter.line_segment(
+                [Pos2::new(c.x, c.y + r * 0.42), Pos2::new(c.x, c.y - r * 0.78)],
+                stroke,
+            );
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(c.x - r * 0.48, c.y - r * 0.32),
+                    Pos2::new(c.x, c.y - r * 0.82),
+                    Pos2::new(c.x + r * 0.48, c.y - r * 0.32),
+                ],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(c.x - r * 0.82, c.y + r * 0.45),
+                    Pos2::new(c.x - r * 0.82, c.y + r * 0.82),
+                    Pos2::new(c.x + r * 0.82, c.y + r * 0.82),
+                    Pos2::new(c.x + r * 0.82, c.y + r * 0.45),
                 ],
                 stroke,
             ));

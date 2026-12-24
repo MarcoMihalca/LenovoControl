@@ -8,7 +8,8 @@ use thiserror::Error;
 use crate::config::reject_reparse_point;
 use crate::i18n::tr;
 
-const TASK_NAME: &str = r"\LOQControl_AutoStart";
+const TASK_NAME: &str = r"\LenovoControl_AutoStart";
+const TASK_NAME_LEGACY: &str = r"\LOQControl_AutoStart";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn known_folder_path(folder_id: &windows::core::GUID) -> Option<PathBuf> {
@@ -106,9 +107,9 @@ pub fn is_autostart_enabled() -> bool {
     current_autostart_mode() != AutostartMode::Disabled
 }
 
-fn query_task_xml() -> Option<String> {
+fn query_task_xml_by_name(task_name: &str) -> Option<String> {
     let output = Command::new(system32_exe("schtasks.exe"))
-        .args(["/Query", "/TN", TASK_NAME, "/XML"])
+        .args(["/Query", "/TN", task_name, "/XML"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()?;
@@ -116,6 +117,10 @@ fn query_task_xml() -> Option<String> {
         return None;
     }
     Some(decode_schtasks_output(&output.stdout))
+}
+
+fn query_task_xml() -> Option<String> {
+    query_task_xml_by_name(TASK_NAME)
 }
 
 pub fn parse_autostart_mode_from_xml(xml: &str) -> AutostartMode {
@@ -220,13 +225,45 @@ fn secure_xml_staging_dir() -> PathBuf {
     use windows::Win32::UI::Shell::FOLDERID_ProgramData;
     let base = known_folder_path(&FOLDERID_ProgramData)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("LOQControl")
+    base.join("LenovoControl")
 }
 
-/// Upgrades an older `\LOQControl_AutoStart` task created with default `schtasks /Create` flags
-/// (`DisallowStartIfOnBatteries=true`) so autostart also works on battery and never stops on unplug.
+/// Pure helper deciding whether a legacy `\LOQControl_AutoStart` task should be migrated to
+/// `\LenovoControl_AutoStart`, returning the preserved `AutostartMode` when migration applies.
+pub fn resolve_legacy_task_migration(
+    current_xml: Option<&str>,
+    legacy_xml: Option<&str>,
+) -> Option<AutostartMode> {
+    if current_xml.is_some() {
+        return None;
+    }
+    legacy_xml.map(parse_autostart_mode_from_xml)
+}
+
+/// Migrates a legacy `\LOQControl_AutoStart` task to `\LenovoControl_AutoStart` (pointing at the
+/// current executable) and upgrades older tasks created with `DisallowStartIfOnBatteries=true`.
 pub fn upgrade_legacy_task_if_needed() {
-    let Some(xml) = query_task_xml() else {
+    let current_xml = query_task_xml();
+    let legacy_xml = if current_xml.is_none() {
+        query_task_xml_by_name(TASK_NAME_LEGACY)
+    } else {
+        None
+    };
+    if let Some(mode) = resolve_legacy_task_migration(current_xml.as_deref(), legacy_xml.as_deref())
+    {
+        if let Err(err) = set_autostart_mode(mode) {
+            tracing::warn!("Could not migrate legacy autostart task: {err}");
+        } else {
+            let _ = Command::new(system32_exe("schtasks.exe"))
+                .args(["/Delete", "/TN", TASK_NAME_LEGACY, "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            tracing::info!("Migrated \\LOQControl_AutoStart -> \\LenovoControl_AutoStart (mode={mode:?})");
+        }
+        return;
+    }
+
+    let Some(xml) = current_xml else {
         return;
     };
     if xml.contains("<DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>")
@@ -236,7 +273,7 @@ pub fn upgrade_legacy_task_if_needed() {
         if let Err(err) = set_autostart_mode(mode) {
             tracing::warn!("Could not upgrade legacy autostart task: {err}");
         } else {
-            tracing::info!("Upgraded \\LOQControl_AutoStart task XML (battery-safe, mode={mode:?})");
+            tracing::info!("Upgraded \\LenovoControl_AutoStart task XML (battery-safe, mode={mode:?})");
         }
     }
 }
@@ -249,6 +286,11 @@ pub fn set_autostart_mode(mode: AutostartMode) -> Result<(), AutostartError> {
                 .args(["/Delete", "/TN", TASK_NAME, "/F"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output()?;
+            // Also clean up any leftover legacy LOQControl task (ignore not-found)
+            let _ = Command::new(&schtasks)
+                .args(["/Delete", "/TN", TASK_NAME_LEGACY, "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
             if !output.status.success() && is_autostart_enabled() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 return Err(AutostartError::Schtasks(stderr.trim().to_string()));
@@ -316,15 +358,29 @@ mod tests {
 
     #[test]
     fn builds_and_parses_battery_safe_task_xml() {
-        let min_xml = build_task_xml_for_user(r"C:\Apps\loq-control.exe", true, None);
+        let min_xml = build_task_xml_for_user(r"C:\Apps\lenovo-control.exe", true, None);
         assert!(min_xml.contains("<Arguments>--minimized</Arguments>"));
         assert!(min_xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
         assert!(min_xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
         assert_eq!(parse_autostart_mode_from_xml(&min_xml), AutostartMode::Minimized);
 
-        let norm_xml = build_task_xml_for_user(r"C:\Apps\loq-control.exe", false, None);
+        let norm_xml = build_task_xml_for_user(r"C:\Apps\lenovo-control.exe", false, None);
         assert!(!norm_xml.contains("--minimized"));
         assert_eq!(parse_autostart_mode_from_xml(&norm_xml), AutostartMode::Normal);
+
+        assert_eq!(
+            resolve_legacy_task_migration(None, Some(&min_xml)),
+            Some(AutostartMode::Minimized)
+        );
+        assert_eq!(
+            resolve_legacy_task_migration(None, Some(&norm_xml)),
+            Some(AutostartMode::Normal)
+        );
+        assert_eq!(
+            resolve_legacy_task_migration(Some(&norm_xml), Some(&min_xml)),
+            None
+        );
+        assert_eq!(resolve_legacy_task_migration(None, None), None);
     }
 
     #[test]
@@ -335,7 +391,7 @@ mod tests {
         assert!(lowered.ends_with(r"\system32\schtasks.exe"), "path={lowered}");
 
         let xml = build_task_xml_for_user(
-            r"C:\Program Files\LOQControl\loq-control.exe",
+            r"C:\Program Files\LenovoControl\lenovo-control.exe",
             true,
             Some(r"PC\Alice"),
         );

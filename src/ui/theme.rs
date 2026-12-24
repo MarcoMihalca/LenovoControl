@@ -998,3 +998,73 @@ pub fn labeled_toggle(
 
     enabled && row_resp.clicked()
 }
+
+/// Shared full-width toggle row with title, subtitle, and right-aligned animated switch (single
+/// keyboard focus stop). Used across `Automation` and `Settings`.
+pub fn setting_toggle_row(
+    ui: &mut Ui,
+    title: &str,
+    subtitle: &str,
+    value: bool,
+    enabled: bool,
+    disabled_tip: Option<&str>,
+) -> bool {
+    let right_w = 40.0_f32;
+    let label_w = (ui.available_width() - right_w - 16.0).max(160.0);
+    let title_col = if enabled { TEXT_PRIMARY } else { TEXT_DISABLED };
+    let sub_col = if enabled { TEXT_MUTED } else { TEXT_DISABLED };
+    let row_resp = ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(label_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(label_w);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(RichText::new(title).size(12.5).color(title_col));
+                ui.label(RichText::new(subtitle).size(11.0).color(sub_col));
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(34.0, 18.0), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                paint_toggle_switch(
+                    ui,
+                    rect,
+                    ui.id().with(("setting_pill_anim", title)),
+                    value,
+                    enabled,
+                    false,
+                    false,
+                );
+            }
+        });
+    });
+    let interact = ui.interact(
+        row_resp.response.rect,
+        ui.id().with(("setting_row", title)),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if enabled {
+        if interact.has_focus() {
+            ui.painter().rect_stroke(
+                row_resp.response.rect.expand(2.0),
+                CornerRadius::same(6),
+                Stroke::new(1.5_f32, ACCENT_QUIET),
+                egui::StrokeKind::Outside,
+            );
+        }
+        if interact.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        interact.clicked()
+    } else {
+        if let Some(tip) = disabled_tip {
+            interact.on_hover_text(tip);
+        }
+        false
+    }
+}

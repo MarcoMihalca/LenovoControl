@@ -6,8 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Help expand LOQControl's verified compatibility table!
-        Run `loq-control.exe --probe` in an elevated PowerShell/Command Prompt (or click **Copiază Raport** in the **Automatizări & Diagnostic** tab) and paste the output below.
+        Help expand LenovoControl's verified compatibility table!
+        Run `lenovo-control.exe --probe` in an elevated PowerShell/Command Prompt (or use **Settings -> Hardware & BIOS Diagnostics -> Copy Report** in the app) and paste the output below.
         **Privacy note:** `--probe` intentionally omits your laptop's serial number and personal paths.
 
   - type: input
@@ -54,8 +54,8 @@ body:
   - type: textarea
     id: probe_output
     attributes:
-      label: Hardware Probe Output (`loq-control.exe --probe`)
-      description: Paste the full output of `loq-control.exe --probe` here (contains no serial number).
+      label: Hardware Probe Output (`lenovo-control.exe --probe`)
+      description: Paste the full output of `lenovo-control.exe --probe` here (contains no serial number).
       render: text
     validations:
       required: true
