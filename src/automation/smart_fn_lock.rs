@@ -140,7 +140,7 @@ pub fn spawn_smart_fn_lock(
         let tid_store = Arc::clone(&hook_thread_id);
         let stop_hook = Arc::clone(&stop_flag);
         let _ = std::thread::Builder::new()
-            .name("loq-smart-fnlock-hook".into())
+            .name("lenovo-smart-fnlock-hook".into())
             .spawn(move || unsafe {
                 let tid = GetCurrentThreadId();
                 tid_store.store(tid, Ordering::Release);
@@ -166,7 +166,7 @@ pub fn spawn_smart_fn_lock(
         let stop_w = Arc::clone(&stop_flag);
         let tid_w = Arc::clone(&hook_thread_id);
         let _ = std::thread::Builder::new()
-            .name("loq-smart-fnlock-worker".into())
+            .name("lenovo-smart-fnlock-worker".into())
             .spawn(move || {
                 let mut temporarily_disabled = false;
                 while !stop_w.load(Ordering::Relaxed) {

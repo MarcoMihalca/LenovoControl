@@ -1047,7 +1047,7 @@ pub fn spawn_telemetry_thread(
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
-        .name("loq-telemetry".into())
+        .name("lenovo-telemetry".into())
         .spawn(move || {
             let mut sys = System::new_with_specifics(
                 RefreshKind::nothing()

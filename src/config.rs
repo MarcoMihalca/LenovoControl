@@ -194,7 +194,7 @@ impl UiSettings {
 pub struct AutomationConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Apply the matching AC / Battery rule immediately when LOQControl starts (matches LLT RunOnStartup).
+    /// Apply the matching AC / Battery rule immediately when LenovoControl starts (matches LLT RunOnStartup).
     #[serde(default = "default_true")]
     pub run_on_startup: bool,
     #[serde(default = "default_on_battery")]
@@ -731,7 +731,7 @@ mod tests {
 
     #[test]
     fn atomic_replace_overwrites_existing_destination() {
-        let dir = std::env::temp_dir().join(format!("loqcontrol_replace_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lenovocontrol_replace_test_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let dst = dir.join("config.toml");
         let tmp1 = dir.join("tmp1.tmp");

@@ -148,7 +148,7 @@ impl WmiWorker {
     fn spawn() -> Self {
         let (tx, rx) = unbounded::<WmiTask>();
         std::thread::Builder::new()
-            .name("loq-wmi-worker".into())
+            .name("lenovo-wmi-worker".into())
             .spawn(move || {
                 // COM MTA is initialized ONLY on this dedicated worker thread,
                 // keeping the main GUI thread clean for winit/OLE STA!

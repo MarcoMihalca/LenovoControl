@@ -21,7 +21,7 @@ use lenovo_control::config::{reject_reparse_point, AppConfig};
 use lenovo_control::hardware::telemetry::{spawn_telemetry_thread, TelemetryStore};
 use lenovo_control::hardware::{build_probe_report, HardwareController};
 use lenovo_control::tray::{generate_icon_rgba, uncloak_window_for_show, MAIN_WINDOW_TITLE};
-use lenovo_control::ui::LoqApp;
+use lenovo_control::ui::LenovoControlApp;
 use lenovo_control::updater;
 
 struct SingleInstanceGuard(HANDLE);
@@ -273,7 +273,7 @@ fn main() -> eframe::Result<()> {
         MAIN_WINDOW_TITLE,
         native_options,
         Box::new(move |cc| {
-            Ok(Box::new(LoqApp::new(
+            Ok(Box::new(LenovoControlApp::new(
                 cc,
                 hw,
                 telemetry,

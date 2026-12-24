@@ -86,7 +86,7 @@ pub fn spawn_event_watchers(
         let ctx_wmi = ctx.clone();
         let stop_wmi = Arc::clone(&stop);
         if let Ok(h) = std::thread::Builder::new()
-            .name("loq-wmi-events".into())
+            .name("lenovo-wmi-events".into())
             .spawn(move || {
                 let Ok(wmi) = WmiClient::connect_root_wmi() else {
                     tracing::warn!("WMI event listener could not connect to root\\WMI");
@@ -116,7 +116,7 @@ pub fn spawn_event_watchers(
         let ctx_util = ctx.clone();
         let stop_util = Arc::clone(&stop);
         if let Ok(h) = std::thread::Builder::new()
-            .name("loq-utility-events".into())
+            .name("lenovo-utility-events".into())
             .spawn(move || {
                 let Ok(wmi) = WmiClient::connect_root_wmi() else {
                     return;
@@ -146,7 +146,7 @@ pub fn spawn_event_watchers(
         let ctx_drv = ctx.clone();
         let stop_drv = Arc::clone(&stop);
         if let Ok(h) = std::thread::Builder::new()
-            .name("loq-driver-keys".into())
+            .name("lenovo-driver-keys".into())
             .spawn(move || {
                 run_driver_key_listener(tx_drv, ctx_drv, stop_drv);
             })
@@ -161,7 +161,7 @@ pub fn spawn_event_watchers(
         let ctx_ac = ctx.clone();
         let stop_ac = Arc::clone(&stop);
         if let Ok(h) = std::thread::Builder::new()
-            .name("loq-ac-watcher".into())
+            .name("lenovo-ac-watcher".into())
             .spawn(move || {
                 let mut last_ac = read_ac_online();
                 while !stop_ac.load(Ordering::Relaxed) {
@@ -200,7 +200,7 @@ pub fn spawn_event_watchers(
         let vis_sync = window_visible;
         let stop_sync = stop;
         if let Ok(h) = std::thread::Builder::new()
-            .name("loq-live-sync".into())
+            .name("lenovo-live-sync".into())
             .spawn(move || {
                 let wmi = WmiClient::connect_root_wmi().ok();
                 let lighting_path = wmi

@@ -62,7 +62,7 @@ use crate::ui::settings_tab::{
     PENDING_CONFIG_IMPORT_TTL,
 };
 use crate::ui::theme::{
-    apply_loq_theme, close_icon_button, font_semibold, icon_button, meter_bar, mode_color,
+    apply_lenovo_theme, close_icon_button, font_semibold, icon_button, meter_bar, mode_color,
     optical_galley_y, status_badge, strong_text, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET,
     ACCENT_WARN, BG_ACTIVE, BG_CANVAS, BG_CARD, BG_HOVER, BG_SIDEBAR, BG_WELL, BORDER_STRONG,
     BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
@@ -130,7 +130,7 @@ enum UiHardwareNotification {
     },
 }
 
-pub struct LoqApp {
+pub struct LenovoControlApp {
     tab: Tab,
     last_rendered_tab: Tab,
     tab_changed_at: Instant,
@@ -202,7 +202,7 @@ pub struct LoqApp {
     status_toast: Option<StatusToast>,
 }
 
-impl LoqApp {
+impl LenovoControlApp {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
@@ -215,7 +215,7 @@ impl LoqApp {
         stop_flag: Arc<AtomicBool>,
         start_minimized: bool,
     ) -> Self {
-        apply_loq_theme(&cc.egui_ctx);
+        apply_lenovo_theme(&cc.egui_ctx);
 
         let mut config = AppConfig::load_or_default();
         set_language(config.ui.language);
@@ -322,7 +322,7 @@ impl LoqApp {
             let ctx_upd = cc.egui_ctx.clone();
             let stop_upd = Arc::clone(&stop_flag);
             let _ = std::thread::Builder::new()
-                .name("loq-update-check-startup".into())
+                .name("lenovo-update-check-startup".into())
                 .spawn(move || {
                     for _ in 0..8 {
                         if stop_upd.load(Ordering::Relaxed) {
@@ -359,7 +359,7 @@ impl LoqApp {
             let stop_bg = Arc::clone(&stop_flag);
             let ctx_bg = cc.egui_ctx.clone();
             let _ = std::thread::Builder::new()
-                .name("loq-automation-worker".into())
+                .name("lenovo-automation-worker".into())
                 .spawn(move || {
                     while !stop_bg.load(Ordering::Relaxed) {
                         match raw_evt_rx.recv_timeout(Duration::from_millis(250)) {
@@ -735,7 +735,7 @@ impl LoqApp {
         let tx = self.dgpu_action_tx.clone();
         let ctx = ctx.clone();
         let _ = std::thread::Builder::new()
-            .name("loq-dgpu-restart".into())
+            .name("lenovo-dgpu-restart".into())
             .spawn(move || {
                 // Release LenovoControl's own NVML handle cleanly before SetupAPI disable/enable
                 let _pause = NvmlPauseGuard::acquire(nvml_paused, Arc::clone(&force_ref));
@@ -782,7 +782,7 @@ impl LoqApp {
         let ctx = ctx.clone();
 
         let _ = std::thread::Builder::new()
-            .name("loq-gpu-mode-switch".into())
+            .name("lenovo-gpu-mode-switch".into())
             .spawn(move || {
                 // Pause telemetry NVML and drop any open handle BEFORE calling Lenovo BIOS WMI
                 // so LenovoControl itself never vetoes Windows ACPI PCIe hot-eject!
@@ -1352,7 +1352,7 @@ impl LoqApp {
         let flag = Arc::clone(&self.refresh_in_flight);
         let ctx = ctx.clone();
         let _ = std::thread::Builder::new()
-            .name("loq-hw-refresh".into())
+            .name("lenovo-hw-refresh".into())
             .spawn(move || {
                 let snap = hw.refresh_all();
                 let _ = tx.send(snap);
@@ -1370,7 +1370,7 @@ impl LoqApp {
         let flag = Arc::clone(&self.specs_loading);
         let ctx = ctx.clone();
         let _ = std::thread::Builder::new()
-            .name("loq-specs-load".into())
+            .name("lenovo-specs-load".into())
             .spawn(move || {
                 let specs = hw.read_system_specs();
                 let _ = tx.send(specs);
@@ -1388,7 +1388,7 @@ impl LoqApp {
         let flag = Arc::clone(&self.diag_loading);
         let ctx = ctx.clone();
         let _ = std::thread::Builder::new()
-            .name("loq-diag-probe".into())
+            .name("lenovo-diag-probe".into())
             .spawn(move || {
                 let report = hw.build_probe_report();
                 let _ = tx.send(report);
@@ -2238,7 +2238,7 @@ fn sidebar_lang_pill(ui: &mut Ui, current: Language) -> egui::Response {
         ))
 }
 
-impl eframe::App for LoqApp {
+impl eframe::App for LenovoControlApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         BG_CANVAS.to_normalized_gamma_f32()
     }
@@ -2294,7 +2294,7 @@ impl eframe::App for LoqApp {
         };
 
         // Left Navigation Rail (right-edge divider only, no 4-sided border)
-        let side_resp = egui::SidePanel::left("loq_sidebar")
+        let side_resp = egui::SidePanel::left("lenovo_sidebar")
             .resizable(false)
             .exact_width(214.0)
             .frame(
@@ -2524,7 +2524,7 @@ impl eframe::App for LoqApp {
                 if let Some(target_rect) = active_nav_rect {
                     let rail_y = motion::animate_t(
                         ctx,
-                        egui::Id::new("loq_sidebar_active_rail_y"),
+                        egui::Id::new("lenovo_sidebar_active_rail_y"),
                         target_rect.center().y,
                         motion::DUR_NORMAL,
                     );
@@ -4113,13 +4113,13 @@ impl eframe::App for LoqApp {
         // smoothly fades in/out without blocking background clicks once closed)
         let scrim_t = motion::ease_out_cubic(motion::animate_t(
             ctx,
-            egui::Id::new("loq_modal_scrim_anim"),
+            egui::Id::new("lenovo_modal_scrim_anim"),
             if any_modal_open { 1.0 } else { 0.0 },
             motion::DUR_FAST,
         ));
         if any_modal_open || scrim_t > 0.01 {
             let scrim_alpha = (135.0 * scrim_t).round() as u8;
-            egui::Area::new(egui::Id::new("loq_modal_backdrop_scrim"))
+            egui::Area::new(egui::Id::new("lenovo_modal_backdrop_scrim"))
                 .order(egui::Order::Middle)
                 .fixed_pos(screen_rect.min)
                 .interactable(any_modal_open)
@@ -4155,7 +4155,7 @@ impl eframe::App for LoqApp {
                 "Confirm GPU Mode Change (MUX)",
                 "Confirmare Schimbare Mod GPU (MUX)",
             ))
-                .id(egui::Id::new("loq_gpu_mux_confirm_modal"))
+                .id(egui::Id::new("lenovo_gpu_mux_confirm_modal"))
                 .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
@@ -4246,7 +4246,7 @@ impl eframe::App for LoqApp {
                 "Custom Mode Setup — Power Limits & Profiles",
                 "Configurare Mod Custom — Limite Putere & Profiluri",
             ))
-                .id(egui::Id::new("loq_custom_mode_modal"))
+                .id(egui::Id::new("lenovo_custom_mode_modal"))
                 .order(egui::Order::Foreground)
                 .open(&mut open)
                 .collapsible(false)
@@ -4392,7 +4392,7 @@ impl eframe::App for LoqApp {
                 .unwrap_or_else(|| tr("System Specs", "Specificații Sistem").to_string());
 
             egui::Window::new(specs_title)
-                .id(egui::Id::new("loq_specs_modal"))
+                .id(egui::Id::new("lenovo_specs_modal"))
                 .order(egui::Order::Foreground)
                 .open(&mut open)
                 .collapsible(false)
@@ -4872,7 +4872,7 @@ impl eframe::App for LoqApp {
                 (1.0, -18.0, false)
             };
 
-            let area_resp = egui::Area::new(egui::Id::new("loq_bottom_right_toast"))
+            let area_resp = egui::Area::new(egui::Id::new("lenovo_bottom_right_toast"))
                 .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, toast_y_off))
                 .order(egui::Order::Foreground)
                 .interactable(true)
@@ -5131,7 +5131,7 @@ fn spawn_ensure_dgpu_ejected(
     // Acquire refcounted pause synchronously before returning to caller so there is zero gap
     let pause_guard = NvmlPauseGuard::acquire(nvml_paused, Arc::clone(&force_refresh));
     let _ = std::thread::Builder::new()
-        .name("loq-dgpu-eject".into())
+        .name("lenovo-dgpu-eject".into())
         .spawn(move || {
             let _pause = pause_guard;
             // Give the telemetry thread a brief beat to drop any open NVML handle first
@@ -5231,7 +5231,7 @@ fn spawn_notify_dgpu_later(
     stop_flag: Arc<AtomicBool>,
 ) {
     let _ = std::thread::Builder::new()
-        .name("loq-dgpu-notify-later".into())
+        .name("lenovo-dgpu-notify-later".into())
         .spawn(move || {
             for _ in 0..25 {
                 if stop_flag.load(Ordering::Relaxed)

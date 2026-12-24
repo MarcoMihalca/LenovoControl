@@ -122,7 +122,7 @@ pub fn close_icon_button(ui: &mut Ui, tooltip: &str) -> Response {
         .on_hover_text(tooltip)
 }
 
-pub fn apply_loq_theme(ctx: &egui::Context) {
+pub fn apply_lenovo_theme(ctx: &egui::Context) {
     install_native_windows_fonts(ctx);
 
     let mut visuals = egui::Visuals::dark();

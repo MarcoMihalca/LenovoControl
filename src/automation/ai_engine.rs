@@ -41,7 +41,7 @@ pub struct AiEngineStatus {
     pub synced_with_llt: bool,
 }
 
-/// Thread-safe handle to control and inspect the background `loq-ai-engine` worker.
+/// Thread-safe handle to control and inspect the background `lenovo-ai-engine` worker.
 #[derive(Clone)]
 pub struct AiEngineHandle {
     enabled: Arc<AtomicBool>,
@@ -380,7 +380,7 @@ fn build_op_list_map(entries: Vec<IntelligentOpEntry>) -> BTreeMap<String, (Stri
     map
 }
 
-/// Spawns the continuous Balanced AI Engine controller thread (`loq-ai-engine`), matching
+/// Spawns the continuous Balanced AI Engine controller thread (`lenovo-ai-engine`), matching
 /// Lenovo Legion Toolkit's `AIController.cs`:
 /// - Only applies `SetIntelligentSubMode(1..=4)` when **AI Engine is enabled** AND **on AC**
 ///   AND **Power Mode == Balanced** AND **a game is running** (from `LENOVO_INTELLIGENT_OP_LIST`
@@ -418,7 +418,7 @@ pub fn spawn_ai_engine(
     };
 
     let _ = std::thread::Builder::new()
-        .name("loq-ai-engine".into())
+        .name("lenovo-ai-engine".into())
         .spawn(move || {
             run_ai_engine_loop(
                 hw,

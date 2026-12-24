@@ -45,7 +45,7 @@ pub const COOL_SHUTDOWN_PRESET_MINS: [u64; 6] = [1, 2, 3, 5, 10, 15];
 /// Using native `Shell_NotifyIconW` with `cbSize = size_of::<NOTIFYICONDATAW>()` on `NIM_ADD` and
 /// `NIM_MODIFY` unlocks the full 127 characters (avoiding `tray-icon 0.19`'s zeroed-cbSize 64-char cap).
 const TRAY_TOOLTIP_MAX_CHARS: usize = 127;
-const WM_LOQ_TRAY: u32 = 0x8000 + 42;
+const WM_LENOVO_TRAY: u32 = 0x8000 + 42;
 const TRAY_ICON_UID: u32 = 1;
 
 #[derive(Debug, Clone, Copy)]
@@ -272,7 +272,7 @@ unsafe extern "system" fn native_tray_wnd_proc(
     let ptr = GetWindowLongPtrW(hwnd, GWL_USERDATA) as *const TrayWndState;
     if !ptr.is_null() {
         let st = &*ptr;
-        if msg == WM_LOQ_TRAY {
+        if msg == WM_LENOVO_TRAY {
             let mouse_msg = (lparam.0 as u32) & 0xFFFF;
             if mouse_msg == WM_LBUTTONUP {
                 let _ = st.tx.send(NativeTrayEvent::LeftClick);
@@ -404,7 +404,7 @@ impl NativeTrayIcon {
             hWnd: self.hwnd,
             uID: TRAY_ICON_UID,
             uFlags: flags,
-            uCallbackMessage: WM_LOQ_TRAY,
+            uCallbackMessage: WM_LENOVO_TRAY,
             hIcon: self.hicon,
             ..Default::default()
         }
@@ -531,7 +531,7 @@ fn create_mode_hicon(mode: Option<PowerMode>) -> Option<HICON> {
 /// Cool Shutdown monitoring, and strict left-click (show/hide) vs right-click (menu) separation.
 pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
-        .name("loq-tray".into())
+        .name("lenovo-tray".into())
         .spawn(move || {
             let max_hz = cfg.supported_rates.last().copied().unwrap_or(144);
             let low_hz = preferred_low_refresh_rate(&cfg.supported_rates);
@@ -775,7 +775,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     let ui_tx = cfg.ui_tx.clone();
                     let ctx = cfg.ctx.clone();
                     let _ = std::thread::Builder::new()
-                        .name("loq-dgpu-arrival".into())
+                        .name("lenovo-dgpu-arrival".into())
                         .spawn(move || {
                             if let Ok(avail) = hw.notify_dgpu_status() {
                                 tracing::info!("DisplayDeviceArrival -> NotifyDGPUStatus({avail})");
@@ -792,7 +792,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     let ui_tx = cfg.ui_tx.clone();
                     let ctx = cfg.ctx.clone();
                     let _ = std::thread::Builder::new()
-                        .name("loq-dgpu-resume".into())
+                        .name("lenovo-dgpu-resume".into())
                         .spawn(move || {
                             for _ in 0..25 {
                                 if stop.load(Ordering::Relaxed) {

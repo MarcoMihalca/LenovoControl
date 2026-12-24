@@ -288,7 +288,7 @@ pub fn render_dashboard(
         .filter_map(|(idx, slot)| slot.visible.then_some(idx))
         .collect();
 
-    let drag_state_id = Id::new("loq_dash_card_drag_src");
+    let drag_state_id = Id::new("lenovo_dash_card_drag_src");
     if !*customize_cards || visible_indices.is_empty() {
         ui.data_mut(|d| d.remove::<usize>(drag_state_id));
     }
@@ -328,7 +328,7 @@ pub fn render_dashboard(
             }
             if chunk.len() == 2 {
                 let row_h_id = Id::new((
-                    "loq_dash_row_h",
+                    "lenovo_dash_row_h",
                     row_idx,
                     dashboard_cards[chunk[0]].id,
                     dashboard_cards[chunk[1]].id,
@@ -518,7 +518,7 @@ pub fn render_dashboard(
                 // 3. Floating drag ghost pill on Tooltip layer clamped inside screen_rect
                 if let Some(pos) = pointer_pos {
                     let ghost_layer =
-                        egui::LayerId::new(egui::Order::Tooltip, Id::new("loq_drag_ghost"));
+                        egui::LayerId::new(egui::Order::Tooltip, Id::new("lenovo_drag_ghost"));
                     let ghost_painter = ui.ctx().layer_painter(ghost_layer);
                     let galley = ghost_painter.layout_no_wrap(
                         dashboard_cards[src_idx].id.label().to_owned(),
@@ -1028,8 +1028,8 @@ fn render_card_slot(
         let mut changed = false;
         let mut natural_content_h = 0.0_f32;
 
-        let card_rect_id = Id::new(("loq_card_rect", slot.id));
-        let card_drag_id = Id::new(("loq_card_body_drag", slot.id));
+        let card_rect_id = Id::new(("lenovo_card_rect", slot.id));
+        let card_drag_id = Id::new(("lenovo_card_body_drag", slot.id));
 
         // Register background drag sensor BEFORE child controls so non-button card regions can
         // initiate dragging without stealing clicks or tooltips from inner buttons.
