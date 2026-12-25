@@ -1038,10 +1038,40 @@ pub fn decide_nvml_poll_action(
     NvmlPollAction::QueryNvml
 }
 
+/// Returns `true` only when the UI window is shown, displays are on (or dimmed), and the system
+/// is not suspended — gating NVML, GPU-temp WMI, ADLX/PDH, and live control polling.
+#[inline]
+pub fn is_ui_actively_viewed(
+    window_visible: bool,
+    display_on: bool,
+    system_suspended: bool,
+) -> bool {
+    window_visible && display_on && !system_suspended
+}
+
+/// Computes the telemetry polling interval, slowing to at least 5 seconds whenever displays are
+/// off or the system is suspended so background tracing stays light without losing wakeup history.
+#[inline]
+pub fn effective_telemetry_interval_ms(
+    base_ms: u64,
+    display_on: bool,
+    system_suspended: bool,
+) -> u64 {
+    let clamped = base_ms.clamp(500, 15_000);
+    if !display_on || system_suspended {
+        clamped.max(5_000)
+    } else {
+        clamped
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_telemetry_thread(
     store: Arc<RwLock<TelemetryStore>>,
     interval_ms: Arc<AtomicU64>,
     window_visible: Arc<AtomicBool>,
+    display_on: Arc<AtomicBool>,
+    system_suspended: Arc<AtomicBool>,
     dgpu_force_refresh: Arc<AtomicBool>,
     dgpu_nvml_paused: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
@@ -1078,9 +1108,22 @@ pub fn spawn_telemetry_thread(
             let mut pnp_monitor = DgpuPnpMonitor::new();
             let mut nvml: Option<Nvml> = None;
             let mut cached_dgpu_name: Option<String> = None;
+            let mut cached_igpu_name: Option<String> = None;
             let mut nvml_inactive_cooldown_until: Option<Instant> = None;
 
             while !stop.load(Ordering::Relaxed) {
+                if system_suspended.load(Ordering::Relaxed) {
+                    // Drop NVML while suspended so nothing blocks sleep / D3Cold transitions.
+                    nvml = None;
+                    nvml_inactive_cooldown_until = None;
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+
+                let is_display_on = display_on.load(Ordering::Relaxed);
+                let is_visible = window_visible.load(Ordering::Relaxed);
+                let actively_viewed = is_ui_actively_viewed(is_visible, is_display_on, false);
+
                 sys.refresh_cpu_frequency();
                 sys.refresh_memory();
 
@@ -1147,6 +1190,9 @@ pub fn spawn_telemetry_thread(
                 let pnp_info = pnp_monitor.probe(force_reinit);
                 let pnp_power = pnp_info.as_ref().map(|i| i.power);
                 let dgpu_awake_d0 = pnp_power == Some(DgpuPnpPower::AwakeD0);
+                // Only read WMI GPU temp when the UI is actively viewed so display-off / tray idle
+                // never pokes a transitioning or D3Cold dGPU.
+                let poll_gpu_temp = dgpu_awake_d0 && actively_viewed;
 
                 // 2. Read live Lenovo sensors: prefer cached LENOVO_OTHER_METHOD (Gen 8+), fall back
                 //    to cached LENOVO_GAMEZONE_DATA (Gen 6/7), skipping GPU temp when dGPU sleeps!
@@ -1157,7 +1203,7 @@ pub fn spawn_telemetry_thread(
                         .and_then(|c| c.first_instance_path(CLASS_OTHER_METHOD).ok());
                 }
                 let (cpu_temp, mut gpu_temp, fan1, fan2) = match (wmi.as_ref(), cached_other_path.as_deref()) {
-                    (Some(c), Some(path)) => match power_limits::read_gen8_sensors_cached(c, path, dgpu_awake_d0) {
+                    (Some(c), Some(path)) => match power_limits::read_gen8_sensors_cached(c, path, poll_gpu_temp) {
                         Ok(s) => (
                             s.cpu_temp_c.unwrap_or(0),
                             s.gpu_temp_c.unwrap_or(0),
@@ -1177,7 +1223,7 @@ pub fn spawn_telemetry_thread(
                         }
                         cached_gz
                             .as_ref()
-                            .map(|gz| gz.get_telemetry_fast(dgpu_awake_d0))
+                            .map(|gz| gz.get_telemetry_fast(poll_gpu_temp))
                             .unwrap_or((0, 0, 0, 0))
                     }
                     _ => (0, 0, 0, 0),
@@ -1185,15 +1231,14 @@ pub fn spawn_telemetry_thread(
 
                 // 3. Sleep-safe dGPU NVML sampling with automatic handle release & 6s Optimus sleep grace.
                 let nvml_paused = dgpu_nvml_paused.load(Ordering::Acquire) > 0;
-                let is_visible = window_visible.load(Ordering::Relaxed);
                 let in_cooldown = nvml_inactive_cooldown_until
                     .is_some_and(|until| Instant::now() < until);
 
                 let dgpu_tel = match decide_nvml_poll_action(
                     pnp_power,
                     nvml_paused,
-                    is_visible,
-                    force_reinit,
+                    actively_viewed,
+                    force_reinit && is_display_on,
                     in_cooldown,
                 ) {
                     NvmlPollAction::DropAndPoweredOff { pnp_present } => {
@@ -1256,8 +1301,20 @@ pub fn spawn_telemetry_thread(
                     }
                 };
 
-                // Integrated GPU (AMD Radeon 760M) live utilization & VRAM via passive DXGI + PDH
-                let igpu_tel = igpu_monitor.sample(None);
+                // Integrated GPU live utilization & VRAM via passive DXGI + PDH (skipped while displays are off)
+                let igpu_tel = if is_display_on {
+                    let t = igpu_monitor.sample(None);
+                    if t.name.is_some() {
+                        cached_igpu_name = t.name.clone();
+                    }
+                    t
+                } else {
+                    IgpuTelemetry {
+                        available: cached_igpu_name.is_some(),
+                        name: cached_igpu_name.clone(),
+                        ..Default::default()
+                    }
+                };
                 // Native CPU Package power draw (W) via Windows inbox EMI / RAPL (`amdppm.sys`)
                 let cpu_power_watts = cpu_power_monitor.sample();
 
@@ -1282,12 +1339,21 @@ pub fn spawn_telemetry_thread(
 
                 store.write().push(snap);
 
-                let sleep_ms = interval_ms.load(Ordering::Relaxed).clamp(500, 15_000);
+                let sleep_ms = effective_telemetry_interval_ms(
+                    interval_ms.load(Ordering::Relaxed),
+                    is_display_on,
+                    system_suspended.load(Ordering::Relaxed),
+                );
                 let mut elapsed = 0u64;
                 while elapsed < sleep_ms
                     && !stop.load(Ordering::Relaxed)
                     && !dgpu_force_refresh.load(Ordering::Acquire)
                 {
+                    if display_on.load(Ordering::Relaxed) != is_display_on
+                        || system_suspended.load(Ordering::Relaxed)
+                    {
+                        break;
+                    }
                     let chunk = 200.min(sleep_ms - elapsed);
                     std::thread::sleep(Duration::from_millis(chunk));
                     elapsed += chunk;
@@ -1429,6 +1495,20 @@ mod tests {
         assert_eq!(util, 0.0);
         assert_eq!(r, 0.0);
         assert_eq!(w, 0.0);
+    }
+
+    #[test]
+    fn ui_active_view_and_telemetry_interval_gate_display_off_and_sleep() {
+        assert!(is_ui_actively_viewed(true, true, false));
+        assert!(!is_ui_actively_viewed(false, true, false));
+        assert!(!is_ui_actively_viewed(true, false, false));
+        assert!(!is_ui_actively_viewed(true, true, true));
+
+        assert_eq!(effective_telemetry_interval_ms(1_000, true, false), 1_000);
+        assert_eq!(effective_telemetry_interval_ms(100, true, false), 500);
+        assert_eq!(effective_telemetry_interval_ms(1_000, false, false), 5_000);
+        assert_eq!(effective_telemetry_interval_ms(1_000, true, true), 5_000);
+        assert_eq!(effective_telemetry_interval_ms(8_000, false, false), 8_000);
     }
 
     #[test]

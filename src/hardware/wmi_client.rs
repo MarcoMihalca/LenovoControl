@@ -69,13 +69,15 @@ impl WmiValue {
     }
 
     pub fn as_u32(&self) -> Option<u32> {
-        match *self {
-            WmiValue::U8(v) => Some(v as u32),
-            WmiValue::U16(v) => Some(v as u32),
-            WmiValue::U32(v) => Some(v),
-            WmiValue::I32(v) => Some(v as u32),
-            WmiValue::U64(v) => u32::try_from(v).ok(),
-            WmiValue::Bool(v) => Some(u32::from(v)),
+        match self {
+            WmiValue::U8(v) => Some(*v as u32),
+            WmiValue::U16(v) => Some(*v as u32),
+            WmiValue::U32(v) => Some(*v),
+            WmiValue::I32(v) => Some(*v as u32),
+            WmiValue::U64(v) => u32::try_from(*v).ok(),
+            WmiValue::Bool(v) => Some(u32::from(*v)),
+            // Some Lenovo WMI tables (e.g. LENOVO_INTELLIGENT_OP_LIST.mode) encode integers as VT_BSTR.
+            WmiValue::String(s) => s.trim().parse::<u32>().ok(),
             _ => None,
         }
     }
@@ -663,6 +665,17 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wmi_value_as_u32_parses_numeric_strings() {
+        assert_eq!(WmiValue::String("4".into()).as_u32(), Some(4));
+        assert_eq!(WmiValue::String(" 2 ".into()).as_u32(), Some(2));
+        assert_eq!(WmiValue::String("0".into()).as_u32(), Some(0));
+        assert_eq!(WmiValue::String("".into()).as_u32(), None);
+        assert_eq!(WmiValue::String("abc".into()).as_u32(), None);
+        assert_eq!(WmiValue::String("-1".into()).as_u32(), None);
+        assert_eq!(WmiValue::String("4294967296".into()).as_u32(), None);
+    }
 
     #[test]
     fn wmi_value_i32_bit31_preserves_unsigned_bits() {

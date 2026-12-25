@@ -16,7 +16,7 @@ use crate::hardware::display::{self, DisplayInfo};
 use crate::hardware::energy_drv::{self, EnergyDrvState};
 use crate::hardware::gamezone::PowerMode;
 use crate::hardware::lighting::{self, WhiteKeyboardBacklight};
-use crate::hardware::telemetry::read_ac_online;
+use crate::hardware::telemetry::{is_ui_actively_viewed, read_ac_online};
 use crate::hardware::wmi_client::WmiClient;
 
 /// Lenovo `\\.\EnergyDrv` (ACPIVPC) hotkey notification IOCTLs (LLT `DriverKeyListener.cs`).
@@ -76,6 +76,8 @@ pub fn spawn_event_watchers(
     tx: Sender<HardwareEvent>,
     ctx: egui::Context,
     window_visible: Arc<AtomicBool>,
+    display_on: Arc<AtomicBool>,
+    system_suspended: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) -> Vec<std::thread::JoinHandle<()>> {
     let mut handles = Vec::new();
@@ -220,8 +222,12 @@ pub fn spawn_event_watchers(
                         std::thread::sleep(Duration::from_millis(250));
                     }
 
-                    // Do zero work while hidden in System Tray
-                    if !vis_sync.load(Ordering::Relaxed) {
+                    // Do zero work while hidden in System Tray, displays are off, or system is suspended
+                    if !is_ui_actively_viewed(
+                        vis_sync.load(Ordering::Relaxed),
+                        display_on.load(Ordering::Relaxed),
+                        system_suspended.load(Ordering::Relaxed),
+                    ) {
                         continue;
                     }
 

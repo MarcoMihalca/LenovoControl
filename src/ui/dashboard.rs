@@ -374,10 +374,19 @@ pub fn render_dashboard(
                     }
                 });
                 if row_natural_max > 0.0 {
-                    let changed_h = stored_row_h.is_none_or(|prev| (prev - row_natural_max).abs() > 0.5);
+                    let settle_id = row_h_id.with("settle_streak");
+                    let changed_h =
+                        stored_row_h.is_none_or(|prev| (prev - row_natural_max).abs() > 1.0);
                     ui.data_mut(|d| d.insert_temp::<f32>(row_h_id, row_natural_max));
                     if changed_h {
-                        ui.ctx().request_repaint();
+                        let streak: u8 = ui.data(|d| d.get_temp(settle_id).unwrap_or(0));
+                        // Cap consecutive layout-settle repaints so rounding oscillations can never spin.
+                        if streak < 3 {
+                            ui.data_mut(|d| d.insert_temp::<u8>(settle_id, streak + 1));
+                            ui.ctx().request_repaint();
+                        }
+                    } else {
+                        ui.data_mut(|d| d.insert_temp::<u8>(settle_id, 0));
                     }
                 }
             } else {

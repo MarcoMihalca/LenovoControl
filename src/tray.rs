@@ -7,10 +7,14 @@ use crossbeam_channel::{unbounded, Sender};
 use egui::ViewportCommand;
 use muda::{ContextMenu, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use parking_lot::RwLock;
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::core::{GUID, PCWSTR};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY,
+    POWERBROADCAST_SETTING,
+};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW,
@@ -24,10 +28,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE,
     DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W, DEV_BROADCAST_HDR, GWL_EXSTYLE,
     GWL_USERDATA, HDEVNOTIFY, HICON, HMENU, ICONINFO, MSG, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, PM_REMOVE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_NULL,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PM_REMOVE, SWP_ASYNCWINDOWPOS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
+    SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_DEVICECHANGE, WM_DISPLAYCHANGE,
+    WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
 use crate::hardware::dgpu::GUID_DISPLAY_DEVICE_ARRIVAL;
@@ -54,10 +59,25 @@ pub struct CoolShutdownState {
     pub total: Duration,
 }
 
+/// Standard Windows `GUID_CONSOLE_DISPLAY_STATE` (`{6FE69556-704A-47A0-8F24-C28D936FDA47}`):
+/// `0` = displays off, `1` = displays on, `2` = displays dimmed.
+const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_u128(0x6fe6_9556_704a_47a0_8f24_c28d_936f_da47);
+
+/// Maps Windows `GUID_CONSOLE_DISPLAY_STATE` values to whether displays are visible to the user.
+pub fn decode_console_display_state(state: u32) -> Option<bool> {
+    match state {
+        0 => Some(false),
+        1 | 2 => Some(true),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum TrayUiNotification {
     RefreshHardware,
     DisplaySettingsChanged,
+    DisplayPowerChanged { on: bool },
+    SystemSuspendedChanged(bool),
     Toast { message: String, is_err: bool },
     VisibilityChanged(bool),
 }
@@ -71,6 +91,8 @@ pub struct TraySpawnConfig {
     pub cool_shutdown_default_mins: Arc<AtomicU64>,
     pub supported_rates: Vec<u32>,
     pub window_visible: Arc<AtomicBool>,
+    pub display_on: Arc<AtomicBool>,
+    pub system_suspended: Arc<AtomicBool>,
     pub dgpu_force_refresh: Arc<AtomicBool>,
     pub stop_flag: Arc<AtomicBool>,
     pub ui_tx: Sender<TrayUiNotification>,
@@ -255,6 +277,8 @@ enum NativeTrayEvent {
     TaskbarRecreated,
     DisplayDeviceChanged,
     DisplaySettingsChanged,
+    DisplayPowerChanged { on: bool },
+    SystemSuspending,
     SystemResumed,
 }
 
@@ -296,8 +320,24 @@ unsafe extern "system" fn native_tray_wnd_proc(
             let _ = st.tx.send(NativeTrayEvent::DisplaySettingsChanged);
         } else if msg == WM_POWERBROADCAST {
             let ev = wparam.0 as u32;
-            if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+            if ev == PBT_APMSUSPEND {
+                let _ = st.tx.send(NativeTrayEvent::SystemSuspending);
+            } else if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
                 let _ = st.tx.send(NativeTrayEvent::SystemResumed);
+            } else if ev == PBT_POWERSETTINGCHANGE && lparam.0 != 0 {
+                let setting = &*(lparam.0 as *const POWERBROADCAST_SETTING);
+                if setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && setting.DataLength >= 4 {
+                    let data_ptr = setting.Data.as_ptr();
+                    let raw = u32::from_le_bytes([
+                        *data_ptr,
+                        *data_ptr.add(1),
+                        *data_ptr.add(2),
+                        *data_ptr.add(3),
+                    ]);
+                    if let Some(on) = decode_console_display_state(raw) {
+                        let _ = st.tx.send(NativeTrayEvent::DisplayPowerChanged { on });
+                    }
+                }
             }
         } else if st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg {
             let _ = st.tx.send(NativeTrayEvent::TaskbarRecreated);
@@ -309,11 +349,12 @@ unsafe extern "system" fn native_tray_wnd_proc(
 
 /// Pure-Win32 System Tray wrapper that always supplies full `NOTIFYICONDATAW.cbSize`, unlocking
 /// the entire 127-character Windows 11 tooltip, strict left-click vs right-click separation,
-/// and Win32 `GUID_DISPLAY_DEVICE_ARRIVAL` / resume listeners for Lenovo `NotifyDGPUStatus`.
+/// and Win32 `GUID_DISPLAY_DEVICE_ARRIVAL` / `GUID_CONSOLE_DISPLAY_STATE` / suspend-resume listeners.
 struct NativeTrayIcon {
     hwnd: HWND,
     hicon: HICON,
     dev_notify: HDEVNOTIFY,
+    display_power_notify: Option<HPOWERNOTIFY>,
     state_ptr: *mut TrayWndState,
     registered: bool,
 }
@@ -375,7 +416,17 @@ impl NativeTrayIcon {
             )
             .unwrap_or_default();
 
+            let display_power_notify = RegisterPowerSettingNotification(
+                HANDLE(hwnd.0),
+                &GUID_CONSOLE_DISPLAY_STATE,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
+            .ok();
+
             let Some(hicon) = create_mode_hicon(mode) else {
+                if let Some(pnotify) = display_power_notify {
+                    let _ = UnregisterPowerSettingNotification(pnotify);
+                }
                 if !dev_notify.is_invalid() {
                     let _ = UnregisterDeviceNotification(dev_notify);
                 }
@@ -388,6 +439,7 @@ impl NativeTrayIcon {
                 hwnd,
                 hicon,
                 dev_notify,
+                display_power_notify,
                 state_ptr,
                 registered: false,
             };
@@ -466,6 +518,9 @@ impl Drop for NativeTrayIcon {
             if self.registered {
                 let nid = self.build_nid(NIF_ICON);
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            if let Some(pnotify) = self.display_power_notify.take() {
+                let _ = UnregisterPowerSettingNotification(pnotify);
             }
             if !self.dev_notify.is_invalid() {
                 let _ = UnregisterDeviceNotification(self.dev_notify);
@@ -752,6 +807,8 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                 let mut right_clicked = false;
                 let mut display_changed = false;
                 let mut display_settings_changed = false;
+                let mut display_power_changed: Option<bool> = None;
+                let mut system_suspending = false;
                 let mut system_resumed = false;
                 while let Ok(evt) = tray_evt_rx.try_recv() {
                     match evt {
@@ -762,12 +819,46 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                         }
                         NativeTrayEvent::DisplayDeviceChanged => display_changed = true,
                         NativeTrayEvent::DisplaySettingsChanged => display_settings_changed = true,
+                        NativeTrayEvent::DisplayPowerChanged { on } => {
+                            display_power_changed = Some(on);
+                        }
+                        NativeTrayEvent::SystemSuspending => system_suspending = true,
                         NativeTrayEvent::SystemResumed => system_resumed = true,
                     }
                 }
+                if let Some(on) = display_power_changed {
+                    let prev_on = cfg.display_on.swap(on, Ordering::SeqCst);
+                    if on {
+                        cfg.system_suspended.store(false, Ordering::SeqCst);
+                        let _ = cfg.ai_wake.try_send(());
+                    }
+                    if prev_on != on {
+                        tracing::info!(
+                            "Display power state -> {}",
+                            if on { "ON" } else { "OFF" }
+                        );
+                    }
+                    let _ = cfg
+                        .ui_tx
+                        .send(TrayUiNotification::DisplayPowerChanged { on });
+                    if on {
+                        cfg.ctx.request_repaint();
+                    }
+                }
+                if system_suspending && !system_resumed {
+                    cfg.system_suspended.store(true, Ordering::SeqCst);
+                    tracing::info!("System suspending -> pausing UI & telemetry polling");
+                    let _ = cfg
+                        .ui_tx
+                        .send(TrayUiNotification::SystemSuspendedChanged(true));
+                }
                 if display_settings_changed {
                     let _ = cfg.ui_tx.send(TrayUiNotification::DisplaySettingsChanged);
-                    cfg.ctx.request_repaint();
+                    if cfg.display_on.load(Ordering::Relaxed)
+                        && !cfg.system_suspended.load(Ordering::Relaxed)
+                    {
+                        cfg.ctx.request_repaint();
+                    }
                 }
                 if display_changed {
                     let hw = Arc::clone(&cfg.hw);
@@ -786,6 +877,11 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                         });
                 }
                 if system_resumed {
+                    cfg.system_suspended.store(false, Ordering::SeqCst);
+                    let _ = cfg.ai_wake.try_send(());
+                    let _ = cfg
+                        .ui_tx
+                        .send(TrayUiNotification::SystemSuspendedChanged(false));
                     let hw = Arc::clone(&cfg.hw);
                     let force_ref = Arc::clone(&cfg.dgpu_force_refresh);
                     let stop = Arc::clone(&cfg.stop_flag);
@@ -945,13 +1041,16 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     }
                 }
 
-                // Refresh live 127-char hover tooltip & mode-colored icon
+                // Refresh live 127-char hover tooltip & mode-colored icon only while displays are on
+                // and system is awake (skip unnecessary Shell_NotifyIconW calls during display-off/sleep).
+                let can_update_tray = cfg.display_on.load(Ordering::Relaxed)
+                    && !cfg.system_suspended.load(Ordering::Relaxed);
                 let refresh_period = if is_cool_active {
                     Duration::from_millis(900)
                 } else {
                     Duration::from_millis(1500)
                 };
-                if last_tooltip_refresh.elapsed() >= refresh_period {
+                if can_update_tray && last_tooltip_refresh.elapsed() >= refresh_period {
                     last_tooltip_refresh = Instant::now();
                     let mode = *cfg.current_mode.read();
                     let tel = cfg.telemetry.read().latest.clone();
@@ -967,7 +1066,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     }
                 }
 
-                std::thread::sleep(Duration::from_millis(35));
+                std::thread::sleep(Duration::from_millis(if can_update_tray { 35 } else { 100 }));
             }
 
             unsafe {
@@ -1002,6 +1101,11 @@ pub fn find_main_window_hwnd() -> Option<HWND> {
 /// Returns `true` when the real Win32 window is currently visible and not minimized to the taskbar.
 pub fn is_window_shown_on_os(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}
+
+/// Returns `true` when the window is currently minimized to the taskbar.
+pub fn is_window_iconic(hwnd: HWND) -> bool {
+    unsafe { IsIconic(hwnd).as_bool() }
 }
 
 /// Temporarily marks the window as `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` during `--minimized`
@@ -1234,6 +1338,14 @@ mod tests {
         );
         assert!(cool_tip.encode_utf16().count() <= TRAY_TOOLTIP_MAX_CHARS);
         assert!(cool_tip.contains("COOL SHUTDOWN 02:45"));
+    }
+
+    #[test]
+    fn decodes_console_display_state_values() {
+        assert_eq!(decode_console_display_state(0), Some(false));
+        assert_eq!(decode_console_display_state(1), Some(true));
+        assert_eq!(decode_console_display_state(2), Some(true));
+        assert_eq!(decode_console_display_state(99), None);
     }
 
     #[test]

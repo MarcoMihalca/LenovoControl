@@ -45,8 +45,8 @@ use crate::hardware::{relaunch_as_admin, FullHardwareSnapshot, HardwareControlle
 use crate::i18n::{is_ro, set_language, tr, Language};
 use crate::tray::{
     cancel_cool_shutdown, cloak_window_for_hidden_startup, find_main_window_hwnd,
-    is_window_shown_on_os, spawn_tray_thread, start_cool_shutdown, uncloak_window_for_show,
-    CoolShutdownState, TraySpawnConfig, TrayUiNotification,
+    is_window_iconic, is_window_shown_on_os, spawn_tray_thread, start_cool_shutdown,
+    uncloak_window_for_show, CoolShutdownState, TraySpawnConfig, TrayUiNotification,
 };
 use crate::ui::automation_tab::{render_automation_tab, AutomationUiAction};
 use crate::ui::battery_tab::{render_battery_tab, BatteryUiAction};
@@ -183,6 +183,8 @@ pub struct LenovoControlApp {
     config: AppConfig,
     autostart_mode: AutostartMode,
     window_visible: Arc<AtomicBool>,
+    display_on: Arc<AtomicBool>,
+    system_suspended: Arc<AtomicBool>,
     allow_close: bool,
     viewed_fan_mode: PowerMode,
     fan_curve: FanCurve,
@@ -210,6 +212,8 @@ impl LenovoControlApp {
         telemetry: Arc<RwLock<TelemetryStore>>,
         telemetry_interval_ms: Arc<AtomicU64>,
         window_visible: Arc<AtomicBool>,
+        display_on: Arc<AtomicBool>,
+        system_suspended: Arc<AtomicBool>,
         dgpu_force_refresh: Arc<AtomicBool>,
         dgpu_nvml_paused: Arc<AtomicUsize>,
         stop_flag: Arc<AtomicBool>,
@@ -284,6 +288,8 @@ impl LenovoControlApp {
             raw_evt_tx,
             cc.egui_ctx.clone(),
             Arc::clone(&window_visible),
+            Arc::clone(&display_on),
+            Arc::clone(&system_suspended),
             Arc::clone(&stop_flag),
         );
 
@@ -298,6 +304,7 @@ impl LenovoControlApp {
         let ai_engine = ai_engine::spawn_ai_engine(
             Arc::clone(&hw),
             Arc::clone(&shared_power_mode),
+            Arc::clone(&system_suspended),
             Arc::clone(&stop_flag),
             snap.gamezone_caps.ai_mode_supported,
             config.ai_engine_balanced,
@@ -463,6 +470,8 @@ impl LenovoControlApp {
             cool_shutdown_default_mins: Arc::clone(&cool_shutdown_default_mins),
             supported_rates: snap.display.supported_rates.clone(),
             window_visible: Arc::clone(&window_visible),
+            display_on: Arc::clone(&display_on),
+            system_suspended: Arc::clone(&system_suspended),
             dgpu_force_refresh: Arc::clone(&dgpu_force_refresh),
             stop_flag: Arc::clone(&stop_flag),
             ui_tx: tray_tx,
@@ -559,6 +568,8 @@ impl LenovoControlApp {
             config,
             autostart_mode,
             window_visible,
+            display_on,
+            system_suspended,
             allow_close: false,
             viewed_fan_mode,
             fan_curve,
@@ -1981,6 +1992,16 @@ impl LenovoControlApp {
                         self.snap.display = info;
                     }
                 }
+                TrayUiNotification::DisplayPowerChanged { on } => {
+                    if on && self.window_visible.load(Ordering::Relaxed) {
+                        self.request_async_refresh(ctx);
+                    }
+                }
+                TrayUiNotification::SystemSuspendedChanged(suspended) => {
+                    if !suspended && self.window_visible.load(Ordering::Relaxed) {
+                        self.request_async_refresh(ctx);
+                    }
+                }
                 TrayUiNotification::Toast { message, is_err } => self.notify(message, is_err),
                 TrayUiNotification::VisibilityChanged(visible) => {
                     if visible {
@@ -2269,10 +2290,11 @@ impl eframe::App for LenovoControlApp {
         self.process_background_events(ctx);
 
         // Auto-heal visibility flag if OS restored the window (e.g. single-instance relaunch / Alt+Tab)
+        let os_hwnd = find_main_window_hwnd();
         if !self.window_visible.load(Ordering::SeqCst) {
-            let os_shown = find_main_window_hwnd().is_some_and(is_window_shown_on_os);
+            let os_shown = os_hwnd.is_some_and(is_window_shown_on_os);
             if os_shown {
-                if let Some(hwnd) = find_main_window_hwnd() {
+                if let Some(hwnd) = os_hwnd {
                     uncloak_window_for_show(hwnd);
                 }
                 self.window_visible.store(true, Ordering::SeqCst);
@@ -2280,8 +2302,23 @@ impl eframe::App for LenovoControlApp {
                     .store(self.config.ui.telemetry_interval_ms, Ordering::Relaxed);
                 self.request_async_refresh(ctx);
             } else {
+                // Guard against unthrottled eframe/glow redraw loops while hidden in tray
+                // (window.is_minimized() is false for SW_HIDE).
+                std::thread::sleep(Duration::from_millis(50));
                 return;
             }
+        }
+
+        // Guard against OpenGL VSync-loss CPU spins when displays are off (Modern Standby),
+        // the system is suspending, or the window is minimized to the taskbar.
+        if !self.display_on.load(Ordering::Relaxed) || self.system_suspended.load(Ordering::Relaxed)
+        {
+            std::thread::sleep(Duration::from_millis(100));
+            return;
+        }
+        if os_hwnd.is_some_and(is_window_iconic) {
+            std::thread::sleep(Duration::from_millis(50));
+            return;
         }
 
         ctx.request_repaint_after(Duration::from_millis(500));

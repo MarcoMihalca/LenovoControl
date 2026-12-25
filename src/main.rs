@@ -239,6 +239,8 @@ fn main() -> eframe::Result<()> {
     }));
     let stop_flag = Arc::new(AtomicBool::new(false));
     let window_visible = Arc::new(AtomicBool::new(!start_min));
+    let display_on = Arc::new(AtomicBool::new(true));
+    let system_suspended = Arc::new(AtomicBool::new(false));
     let dgpu_force_refresh = Arc::new(AtomicBool::new(false));
     let dgpu_nvml_paused = Arc::new(AtomicUsize::new(0));
 
@@ -246,6 +248,8 @@ fn main() -> eframe::Result<()> {
         Arc::clone(&telemetry),
         Arc::clone(&interval_ms),
         Arc::clone(&window_visible),
+        Arc::clone(&display_on),
+        Arc::clone(&system_suspended),
         Arc::clone(&dgpu_force_refresh),
         Arc::clone(&dgpu_nvml_paused),
         Arc::clone(&stop_flag),
@@ -279,6 +283,8 @@ fn main() -> eframe::Result<()> {
                 telemetry,
                 interval_ms,
                 window_visible,
+                display_on,
+                system_suspended,
                 dgpu_force_refresh,
                 dgpu_nvml_paused,
                 stop_flag,

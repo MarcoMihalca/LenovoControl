@@ -390,6 +390,7 @@ fn build_op_list_map(entries: Vec<IntelligentOpEntry>) -> BTreeMap<String, (Stri
 pub fn spawn_ai_engine(
     hw: Arc<HardwareController>,
     shared_power_mode: Arc<RwLock<Option<PowerMode>>>,
+    system_suspended: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     supported: bool,
     initial_enabled: bool,
@@ -423,6 +424,7 @@ pub fn spawn_ai_engine(
             run_ai_engine_loop(
                 hw,
                 shared_power_mode,
+                system_suspended,
                 stop_flag,
                 supported,
                 enabled,
@@ -439,6 +441,7 @@ pub fn spawn_ai_engine(
 fn run_ai_engine_loop(
     hw: Arc<HardwareController>,
     shared_power_mode: Arc<RwLock<Option<PowerMode>>>,
+    system_suspended: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     supported: bool,
     enabled: Arc<AtomicBool>,
@@ -480,6 +483,18 @@ fn run_ai_engine_loop(
     let mut last_enabled = enabled.load(Ordering::Relaxed);
 
     while !stop_flag.load(Ordering::Relaxed) {
+        if system_suspended.load(Ordering::Relaxed) {
+            match wake_rx.recv_timeout(Duration::from_millis(1000)) {
+                Ok(()) => {
+                    while wake_rx.try_recv().is_ok() {}
+                    force_eval = true;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            continue;
+        }
+
         // Two-way sync if user changed AIModeEnabled directly in Lenovo Legion Toolkit
         if let Some(disk_mtime) = llt_balance_mode_mtime() {
             let written_mtime = *last_written_llt_mtime.read();
