@@ -12,14 +12,15 @@ use crate::hardware::gamezone::{GpuWorkingMode, PowerMode};
 use crate::hardware::lighting::WhiteKeyboardBacklight;
 use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::FullHardwareSnapshot;
-use crate::i18n::{is_ro, tr};
+use crate::i18n::{is_ro, tr, tr_plural};
 use crate::ui::icons::{draw_icon, paint_icon, IconKind};
 use crate::ui::theme::{
-    card_frame, icon_button, labeled_toggle, mode_color, mono_strong, multi_meter_bar,
-    multi_sparkline, optical_galley_y, page_header_with_action, segmented_button, status_badge,
-    strong_text, well_frame, BarSeries, SparklineSeries, ACCENT_CUSTOM, ACCENT_OK,
-    ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN, BG_ACTIVE, BG_CARD, BG_HOVER, BG_WELL,
-    BORDER_STRONG, BORDER_SUBTLE, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY,
+    card_frame, get_pending_confirm, icon_button, labeled_toggle_response, mode_color, mono_strong,
+    multi_meter_bar, multi_sparkline, optical_galley_y, page_header_with_action, segmented_button,
+    set_pending_confirm, status_badge, strong_text, take_escape_cancel, well_frame, BarSeries,
+    SparklineSeries, ACCENT_CUSTOM, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN,
+    BG_ACTIVE, BG_CARD, BG_HOVER, BG_WELL, BORDER_STRONG, BORDER_SUBTLE, TEXT_DISABLED, TEXT_MUTED,
+    TEXT_PRIMARY,
 };
 
 #[derive(Debug, Clone)]
@@ -167,8 +168,14 @@ pub fn render_dashboard(
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(12, 9))
             .show(ui, |ui| {
-                // Non-wrapped top row: title + Reset button (never clips on narrow viewports)
-                ui.horizontal(|ui| {
+                // Non-wrapped top row: title + non-timed 2-click Reset confirmation
+                let reset_confirm_id = ui.id().with("dash_customize_reset_confirm");
+                let mut reset_pending =
+                    get_pending_confirm::<bool>(ui, reset_confirm_id).unwrap_or(false);
+                if reset_pending && take_escape_cancel(ui) {
+                    reset_pending = false;
+                }
+                ui.horizontal_wrapped(|ui| {
                     draw_icon(ui, IconKind::Sliders, 14.0, ACCENT_QUIET);
                     ui.label(strong_text(
                         tr("Dashboard Cards", "Carduri Dashboard"),
@@ -176,12 +183,53 @@ pub fn render_dashboard(
                         TEXT_PRIMARY,
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon_button(ui, IconKind::Reset, "Reset", None, true).clicked() {
-                            *dashboard_cards = default_dashboard_cards();
-                            layout_changed = true;
+                        if reset_pending {
+                            if icon_button(
+                                ui,
+                                IconKind::Close,
+                                tr("Cancel", "Anulează"),
+                                None,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                reset_pending = false;
+                            }
+                            if icon_button(
+                                ui,
+                                IconKind::Warning,
+                                tr("Confirm Reset?", "Confirmi resetarea?"),
+                                Some(ACCENT_PERFORMANCE),
+                                true,
+                            )
+                            .on_hover_text(tr(
+                                "Restore default card order, visibility, bar, and graph settings.",
+                                "Restabilește ordinea, vizibilitatea, barele și graficele implicite.",
+                            ))
+                            .clicked()
+                            {
+                                reset_pending = false;
+                                *dashboard_cards = default_dashboard_cards();
+                                layout_changed = true;
+                            }
+                        } else if icon_button(
+                            ui,
+                            IconKind::Reset,
+                            tr("Reset", "Resetează"),
+                            None,
+                            true,
+                        )
+                        .on_hover_text(tr(
+                            "Ask for confirmation before resetting the Dashboard layout.",
+                            "Cere confirmare înainte de a reseta aspectul Dashboard.",
+                        ))
+                        .clicked()
+                        {
+                            reset_pending = true;
                         }
                     });
                 });
+                set_pending_confirm(ui, reset_confirm_id, reset_pending.then_some(true));
                 ui.add_space(6.0);
                 // Compact short-label visibility chips
                 ui.horizontal_wrapped(|ui| {
@@ -322,7 +370,9 @@ pub fn render_dashboard(
         let mut card_rects: Vec<(usize, Rect)> = Vec::with_capacity(visible_indices.len());
 
         let total_vis = visible_indices.len();
-        for (row_idx, chunk) in visible_indices.chunks(2).enumerate() {
+        let single_col = ui.available_width() < 640.0;
+        let chunk_size = if single_col { 1 } else { 2 };
+        for (row_idx, chunk) in visible_indices.chunks(chunk_size).enumerate() {
             if row_idx > 0 {
                 ui.add_space(10.0);
             }
@@ -391,7 +441,7 @@ pub fn render_dashboard(
                 }
             } else {
                 let slot_idx = chunk[0];
-                let vis_pos = row_idx * 2;
+                let vis_pos = row_idx * chunk_size;
                 let slot = dashboard_cards[slot_idx].clone();
                 let (rect, _natural_h, move_req, started_drag, updated_slot) = render_card_slot(
                     ui,
@@ -401,7 +451,7 @@ pub fn render_dashboard(
                     dgpu_restarting,
                     *customize_cards,
                     vis_pos > 0,
-                    false,
+                    vis_pos + 1 < total_vis,
                     dragged_slot == Some(slot_idx),
                     dragged_slot.is_some(),
                     None,
@@ -418,7 +468,7 @@ pub fn render_dashboard(
                     let target_vis = if dir < 0 {
                         vis_pos.saturating_sub(1)
                     } else {
-                        vis_pos
+                        (vis_pos + 1).min(total_vis - 1)
                     };
                     pending_reorder = Some((slot_idx, visible_indices[target_vis]));
                 }
@@ -632,7 +682,14 @@ pub fn render_dashboard(
                             ui.allocate_exact_size(Vec2::splat(13.5), Sense::hover());
                         paint_icon(ui.painter(), kb_rect, IconKind::Keyboard, TEXT_MUTED);
                         kb_resp.on_hover_text(tr("Keyboard Backlight", "Iluminare Tastatură"));
-                        ui.add_space(3.0);
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(tr("Backlight", "Iluminare"))
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        )
+                        .on_hover_text(tr("Keyboard Backlight", "Iluminare Tastatură"));
+                        ui.add_space(4.0);
                         for state in [
                             WhiteKeyboardBacklight::Off,
                             WhiteKeyboardBacklight::Low,
@@ -696,11 +753,37 @@ pub fn render_dashboard(
         let fs_sub = if !fs_supported {
             tr("Unavailable", "Indisponibil")
         } else if fs {
-            tr("Active (EC Max)", "Activ (EC Max)")
+            tr("Active (100%)", "Activ (100%)")
         } else if !on_ac {
             tr("Requires AC", "Necesită AC")
         } else {
             tr("Off", "Oprit")
+        };
+        let fs_tip = tr(
+            "Sets fans to maximum speed. On supported laptops this temporarily switches to Custom Mode while preserving your power limits.",
+            "Setează ventilatoarele la turație maximă. Pe laptopurile suportate comută temporar în Custom Mode păstrând limitele de putere.",
+        );
+        let fs_disabled_tip = if !fs_supported {
+            tr(
+                "Unavailable: BIOS does not expose Full Speed control on this laptop.",
+                "Indisponibil: BIOS-ul nu expune controlul Full Speed pe acest laptop.",
+            )
+        } else {
+            tr(
+                "Connect the charger (AC) to enable Full Speed.",
+                "Conectează încărcătorul (AC) pentru a porni Full Speed.",
+            )
+        };
+        let energy_disabled_tip = if hw.is_elevated {
+            tr(
+                "Unavailable: the Lenovo Power Driver was not detected on this system.",
+                "Indisponibil: driverul Lenovo Power nu a fost detectat pe acest sistem.",
+            )
+        } else {
+            tr(
+                "Requires Administrator privileges and the Lenovo Power Driver.",
+                "Necesită drepturi de Administrator și driverul Lenovo Power.",
+            )
         };
         let cons = hw.energy_state.battery_mode == Some(BatteryChargeMode::Conservation);
         let rapid = hw.energy_state.battery_mode == Some(BatteryChargeMode::RapidCharge);
@@ -713,6 +796,8 @@ pub fn render_dashboard(
             sub: &'a str,
             on: bool,
             enabled: bool,
+            hover_tip: Option<&'a str>,
+            disabled_tip: Option<&'a str>,
             action: DashboardAction,
         }
 
@@ -723,18 +808,22 @@ pub fn render_dashboard(
                 sub: fs_sub,
                 on: fs,
                 enabled: fs_supported && (on_ac || fs),
+                hover_tip: Some(fs_tip),
+                disabled_tip: Some(fs_disabled_tip),
                 action: DashboardAction::SetFullSpeed(!fs),
             },
             QuickToggle {
                 icon: IconKind::Battery,
-                label: "Conservation",
+                label: BatteryChargeMode::Conservation.label(),
                 sub: if cons {
-                    tr("75–80% Limit", "Limită 75–80%")
+                    tr("Active", "Activ")
                 } else {
                     energy_off_sub
                 },
                 on: cons,
                 enabled: energy_avail,
+                hover_tip: None,
+                disabled_tip: Some(energy_disabled_tip),
                 action: DashboardAction::SetBatteryMode(if cons {
                     BatteryChargeMode::Normal
                 } else {
@@ -743,7 +832,7 @@ pub fn render_dashboard(
             },
             QuickToggle {
                 icon: IconKind::Bolt,
-                label: "Rapid Charge",
+                label: BatteryChargeMode::RapidCharge.label(),
                 sub: if rapid {
                     tr("Fast", "Rapidă")
                 } else {
@@ -751,6 +840,8 @@ pub fn render_dashboard(
                 },
                 on: rapid,
                 enabled: energy_avail,
+                hover_tip: None,
+                disabled_tip: Some(energy_disabled_tip),
                 action: DashboardAction::SetBatteryMode(if rapid {
                     BatteryChargeMode::Normal
                 } else {
@@ -759,7 +850,7 @@ pub fn render_dashboard(
             },
             QuickToggle {
                 icon: IconKind::Lock,
-                label: "Win Key",
+                label: tr("Win Key", "Tasta Win"),
                 sub: if !win_key_supported {
                     tr("Unavailable", "Indisponibil")
                 } else if win_locked {
@@ -769,13 +860,18 @@ pub fn render_dashboard(
                 },
                 on: win_locked,
                 enabled: win_key_supported,
+                hover_tip: None,
+                disabled_tip: Some(tr(
+                    "Unavailable: not reported as supported by BIOS.",
+                    "Indisponibil: nu este raportat ca suportat de BIOS.",
+                )),
                 action: DashboardAction::SetWinKeyLock(!win_locked),
             },
         ];
         if show_night {
             toggle_items.push(QuickToggle {
                 icon: IconKind::Moon,
-                label: tr("Night Charge", "Încărcare de Noapte"),
+                label: tr("Overnight Charging", "Încărcare de Noapte"),
                 sub: if night {
                     tr("On", "Pornit")
                 } else {
@@ -783,6 +879,8 @@ pub fn render_dashboard(
                 },
                 on: night,
                 enabled: energy_avail,
+                hover_tip: None,
+                disabled_tip: Some(energy_disabled_tip),
                 action: DashboardAction::SetNightCharge(!night),
             });
         }
@@ -803,14 +901,21 @@ pub fn render_dashboard(
             }
             ui.columns(responsive_cols, |cols| {
                 for (col_i, item) in row.iter().enumerate() {
-                    if labeled_toggle(
+                    let mut resp = labeled_toggle_response(
                         &mut cols[col_i],
                         item.icon,
                         item.label,
                         Some(item.sub),
                         item.on,
                         item.enabled,
-                    ) {
+                    );
+                    if let Some(tip) = item.hover_tip {
+                        resp = resp.on_hover_text(tip);
+                    }
+                    if let Some(dtip) = item.disabled_tip {
+                        resp = resp.on_disabled_hover_text(dtip);
+                    }
+                    if item.enabled && resp.clicked() {
                         actions.push(item.action.clone());
                     }
                 }
@@ -853,6 +958,22 @@ fn mini_pill_button(ui: &mut Ui, label: &str, selected: bool, accent: Color32) -
             .corner_radius(CornerRadius::same(4))
             .min_size(Vec2::new(0.0, 20.0)),
     );
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            resp.rect.expand(1.5),
+            CornerRadius::same(5),
+            Stroke::new(1.5_f32, ACCENT_QUIET),
+            egui::StrokeKind::Middle,
+        );
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
     if resp.hovered() {
         let cursor = if ui.is_enabled() {
             egui::CursorIcon::PointingHand
@@ -903,6 +1024,9 @@ fn icon_nudge_button(
         let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(13.0));
         paint_icon(painter, icon_rect, icon, icon_col);
     }
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tooltip)
+    });
     if resp.hovered() {
         ui.ctx().set_cursor_icon(if enabled {
             egui::CursorIcon::PointingHand
@@ -1743,12 +1867,14 @@ fn render_gpu_card(
                 ACCENT_QUIET,
             ),
             DgpuPowerState::Active => (
-                if is_ro() {
-                    format!("Activ ({} apl.)", dgpu.processes.len())
-                } else {
+                {
                     let n = dgpu.processes.len();
-                    let unit = if n == 1 { "app" } else { "apps" };
-                    format!("Active ({n} {unit})")
+                    let unit = tr_plural(n, "app", "apps", "apl.", "apl.");
+                    if is_ro() {
+                        format!("Activ ({n} {unit})")
+                    } else {
+                        format!("Active ({n} {unit})")
+                    }
                 },
                 ACCENT_CUSTOM,
             ),
@@ -1759,27 +1885,44 @@ fn render_gpu_card(
         }
     };
 
-    ui.horizontal(|ui| {
-        draw_icon(ui, IconKind::Bolt, 14.0, state_col);
-        ui.label(strong_text(
-            tr("Dedicated GPU", "GPU Dedicat"),
-            13.0,
-            TEXT_PRIMARY,
-        ))
-        .on_hover_text(gpu_label);
-        if !gpu_short.is_empty() && ui.available_width() >= 270.0 {
-            ui.add(
-                egui::Label::new(RichText::new(&gpu_short).size(11.0).color(TEXT_MUTED)).truncate(),
-            )
+    if ui.available_width() < 340.0 {
+        ui.horizontal_wrapped(|ui| {
+            draw_icon(ui, IconKind::Bolt, 14.0, state_col);
+            ui.label(strong_text(
+                tr("Dedicated GPU", "GPU Dedicat"),
+                13.0,
+                TEXT_PRIMARY,
+            ))
             .on_hover_text(gpu_label);
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            status_badge(ui, &state_text, state_col);
             if dgpu.active && gpu_temp > 0 {
                 status_badge(ui, &format!("{gpu_temp}°C"), temp_badge_color(gpu_temp));
             }
-            status_badge(ui, &state_text, state_col);
         });
-    });
+    } else {
+        ui.horizontal(|ui| {
+            draw_icon(ui, IconKind::Bolt, 14.0, state_col);
+            ui.label(strong_text(
+                tr("Dedicated GPU", "GPU Dedicat"),
+                13.0,
+                TEXT_PRIMARY,
+            ))
+            .on_hover_text(gpu_label);
+            if !gpu_short.is_empty() && ui.available_width() >= 270.0 {
+                ui.add(
+                    egui::Label::new(RichText::new(&gpu_short).size(11.0).color(TEXT_MUTED))
+                        .truncate(),
+                )
+                .on_hover_text(gpu_label);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if dgpu.active && gpu_temp > 0 {
+                    status_badge(ui, &format!("{gpu_temp}°C"), temp_badge_color(gpu_temp));
+                }
+                status_badge(ui, &state_text, state_col);
+            });
+        });
+    }
 
     ui.add_space(6.0);
     if dgpu.active {
@@ -1855,30 +1998,62 @@ fn render_gpu_card(
             Some(&tip),
         );
 
-        // Dedicated non-colliding footer row: app preview left + styled pill buttons right
+        // Dedicated non-colliding footer row with non-timed Cancel/Confirm on Kill (N)
+        let kill_confirm_id = ui.id().with("dash_kill_all_dgpu_confirm");
+        let mut kill_pending = get_pending_confirm::<bool>(ui, kill_confirm_id).unwrap_or(false);
+        if killable_count == 0 || dgpu_restarting {
+            kill_pending = false;
+        }
+        if kill_pending && take_escape_cancel(ui) {
+            kill_pending = false;
+        }
+
         ui.add_space(5.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(ui.available_width(), 22.0),
-            Layout::right_to_left(Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let can_restart = dgpu.pnp_present && !is_mux_only && !dgpu_restarting;
-                let restart_lbl = if dgpu_restarting {
-                    tr("Restarting...", "Repornește...")
-                } else {
-                    "Restart dGPU"
-                };
-                let restart_tip = if is_mux_only {
-                    tr(
-                        "Unavailable in dGPU Only (MUX) mode.",
-                        "Indisponibil în modul dGPU Only (MUX).",
-                    )
-                } else {
-                    tr(
-                        "Disables and re-enables the NVIDIA GPU to return it to D3 sleep.",
-                        "Dezactivează și reactivează placa NVIDIA pentru a o readuce în sleep D3.",
-                    )
-                };
+        let can_restart = dgpu.pnp_present && !is_mux_only && !dgpu_restarting;
+        let restart_lbl = if dgpu_restarting {
+            tr("Restarting...", "Repornește...")
+        } else {
+            "Restart dGPU"
+        };
+        let restart_tip = if dgpu_restarting {
+            tr(
+                "Restarting dGPU — please wait for the operation to finish.",
+                "Se repornește dGPU — așteaptă finalizarea operațiunii.",
+            )
+        } else if is_mux_only {
+            tr(
+                "Unavailable in dGPU Only (MUX) mode.",
+                "Indisponibil în modul dGPU Only (MUX).",
+            )
+        } else {
+            tr(
+                "Disables and re-enables the NVIDIA GPU to return it to D3 sleep.",
+                "Dezactivează și reactivează placa NVIDIA pentru a o readuce în sleep D3.",
+            )
+        };
+
+        if kill_pending {
+            let app_unit = tr_plural(killable_count, "app", "apps", "aplicație", "aplicații");
+            let confirm_lbl = if is_ro() {
+                format!("Confirmi ({killable_count} {app_unit})?")
+            } else {
+                format!("Confirm ({killable_count} {app_unit})?")
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                if mini_pill_button(ui, &confirm_lbl, true, ACCENT_PERFORMANCE)
+                    .on_hover_text(tr(
+                        "Close all user applications running on the NVIDIA GPU (critical Windows system processes are protected).",
+                        "Închide toate aplicațiile utilizator de pe placa NVIDIA (procesele critice de sistem Windows sunt protejate).",
+                    ))
+                    .clicked()
+                {
+                    kill_pending = false;
+                    actions.push(DashboardAction::KillAllDgpuApps);
+                }
+                if mini_pill_button(ui, tr("Cancel", "Anulează"), false, TEXT_MUTED).clicked() {
+                    kill_pending = false;
+                }
                 ui.add_enabled_ui(can_restart, |ui| {
                     if mini_pill_button(ui, restart_lbl, false, ACCENT_QUIET)
                         .on_hover_text(restart_tip)
@@ -1888,76 +2063,95 @@ fn render_gpu_card(
                         actions.push(DashboardAction::RestartDgpu);
                     }
                 });
+            });
+        } else {
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 22.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.add_enabled_ui(can_restart, |ui| {
+                        if mini_pill_button(ui, restart_lbl, false, ACCENT_QUIET)
+                            .on_hover_text(restart_tip)
+                            .on_disabled_hover_text(restart_tip)
+                            .clicked()
+                        {
+                            actions.push(DashboardAction::RestartDgpu);
+                        }
+                    });
 
-                if killable_count > 0
-                    && mini_pill_button(
-                        ui,
-                        &if is_ro() {
-                            format!("Oprește ({killable_count})")
-                        } else {
-                            format!("Kill ({killable_count})")
-                        },
-                        true,
-                        ACCENT_PERFORMANCE,
-                    )
-                    .on_hover_text(tr(
-                        "Terminates all user applications running on the NVIDIA GPU",
-                        "Oprește toate aplicațiile utilizator care rulează pe placa video NVIDIA",
-                    ))
-                    .clicked()
-                {
-                    actions.push(DashboardAction::KillAllDgpuApps);
-                }
-
-                // Remaining left width holds app preview without overlapping buttons
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    if !dgpu.processes.is_empty() {
-                        let preview: String = dgpu
-                            .processes
-                            .iter()
-                            .take(2)
-                            .map(|p| p.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let more = if dgpu.processes.len() > 2 {
-                            format!(" +{}", dgpu.processes.len() - 2)
-                        } else {
-                            String::new()
-                        };
-                        let full_tip: String = dgpu
-                            .processes
-                            .iter()
-                            .map(|p| {
-                                let mem = p
-                                    .vram_mb
-                                    .map(|m| format!(" ({m} MB)"))
-                                    .unwrap_or_default();
-                                format!("• {} [PID {}]{mem}", p.name, p.pid)
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("{preview}{more}"))
-                                    .size(10.5)
-                                    .color(TEXT_MUTED),
-                            )
-                            .truncate(),
+                    if killable_count > 0
+                        && mini_pill_button(
+                            ui,
+                            &if is_ro() {
+                                format!("Oprește ({killable_count})")
+                            } else {
+                                format!("Kill ({killable_count})")
+                            },
+                            true,
+                            ACCENT_PERFORMANCE,
                         )
-                        .on_hover_text(full_tip);
-                    } else {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(tr("No active apps", "Fără aplicații active"))
-                                    .size(10.5)
-                                    .color(TEXT_MUTED),
-                            )
-                            .truncate(),
-                        );
+                        .on_hover_text(tr(
+                            "Ask for confirmation before closing all user applications running on the NVIDIA GPU.",
+                            "Cere confirmare înainte de a închide toate aplicațiile utilizator care rulează pe placa video NVIDIA.",
+                        ))
+                        .clicked()
+                    {
+                        kill_pending = true;
                     }
-                });
-            },
-        );
+
+                    // Remaining left width holds app preview without overlapping buttons
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if !dgpu.processes.is_empty() {
+                            let preview: String = dgpu
+                                .processes
+                                .iter()
+                                .take(2)
+                                .map(|p| p.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let more = if dgpu.processes.len() > 2 {
+                                format!(" +{}", dgpu.processes.len() - 2)
+                            } else {
+                                String::new()
+                            };
+                            let full_tip: String = dgpu
+                                .processes
+                                .iter()
+                                .map(|p| {
+                                    let mem = p
+                                        .vram_mb
+                                        .map(|m| format!(" ({m} MB)"))
+                                        .unwrap_or_default();
+                                    format!("• {} [PID {}]{mem}", p.name, p.pid)
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{preview}{more}"))
+                                        .size(10.5)
+                                        .color(TEXT_MUTED),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(full_tip);
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tr("No active apps", "Fără aplicații active"))
+                                        .size(10.5)
+                                        .color(TEXT_MUTED),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    });
+                },
+            );
+        }
+
+        set_pending_confirm(ui, kill_confirm_id, kill_pending.then_some(true));
     } else {
         let mode_str = hw
             .gamezone_state
@@ -2130,9 +2324,17 @@ fn render_fans_card(
                     TEXT_MUTED,
                 );
             } else if hw.gamezone_state.fan_cooling_boost {
-                status_badge(ui, "MAX BOOST", ACCENT_PERFORMANCE);
+                status_badge(
+                    ui,
+                    tr("Max Boost (BIOS)", "Boost Maxim (BIOS)"),
+                    ACCENT_PERFORMANCE,
+                );
             } else if hw.gamezone_state.fan_full_speed {
-                status_badge(ui, "FULL SPEED", ACCENT_PERFORMANCE);
+                status_badge(
+                    ui,
+                    tr("Full Speed (100%)", "Full Speed (100%)"),
+                    ACCENT_PERFORMANCE,
+                );
             } else if hw.gamezone_caps.fan_max_speed > 0 {
                 status_badge(
                     ui,
@@ -2150,35 +2352,37 @@ fn render_fans_card(
     });
 
     ui.add_space(6.0);
-    ui.allocate_ui_with_layout(
-        Vec2::new(ui.available_width(), 26.0),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.label(RichText::new("CPU").size(11.5).color(TEXT_MUTED));
-            let fan1_txt = if has_fan_sensors {
-                format!("{:4} RPM", latest.fan1_rpm)
-            } else {
-                "   — RPM".to_string()
-            };
-            ui.label(mono_strong(
-                fan1_txt,
-                17.0,
-                if has_fan_sensors { TEXT_PRIMARY } else { TEXT_MUTED },
-            ));
-            ui.add_space(14.0);
-            ui.label(RichText::new("GPU").size(11.5).color(TEXT_MUTED));
-            let fan2_txt = if has_fan_sensors {
-                format!("{:4} RPM", latest.fan2_rpm)
-            } else {
-                "   — RPM".to_string()
-            };
-            ui.label(mono_strong(
-                fan2_txt,
-                17.0,
-                if has_fan_sensors { TEXT_PRIMARY } else { TEXT_MUTED },
-            ));
-        },
-    );
+    let rpm_font_sz = if ui.available_width() < 320.0 {
+        14.5
+    } else {
+        17.0
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+        ui.label(RichText::new("CPU").size(11.5).color(TEXT_MUTED));
+        let fan1_txt = if has_fan_sensors {
+            format!("{:4} RPM", latest.fan1_rpm)
+        } else {
+            "   — RPM".to_string()
+        };
+        ui.label(mono_strong(
+            fan1_txt,
+            rpm_font_sz,
+            if has_fan_sensors { TEXT_PRIMARY } else { TEXT_MUTED },
+        ));
+        ui.add_space(8.0);
+        ui.label(RichText::new("GPU").size(11.5).color(TEXT_MUTED));
+        let fan2_txt = if has_fan_sensors {
+            format!("{:4} RPM", latest.fan2_rpm)
+        } else {
+            "   — RPM".to_string()
+        };
+        ui.label(mono_strong(
+            fan2_txt,
+            rpm_font_sz,
+            if has_fan_sensors { TEXT_PRIMARY } else { TEXT_MUTED },
+        ));
+    });
 
     let fan_boost = hw.gamezone_state.fan_full_speed || hw.gamezone_state.fan_cooling_boost;
     render_card_bars(
@@ -2411,14 +2615,17 @@ fn render_battery_card(
         (Some(f), Some(d)) => format!("   ·   {f}/{d} mWh"),
         _ => String::new(),
     };
-    ui.label(
-        RichText::new(if is_ro() {
-            format!("Mod încărcare: {mode_text}{cap_str}")
-        } else {
-            format!("Charge mode: {mode_text}{cap_str}")
-        })
-        .size(11.0)
-        .color(TEXT_MUTED),
+    ui.add(
+        egui::Label::new(
+            RichText::new(if is_ro() {
+                format!("Mod încărcare: {mode_text}{cap_str}")
+            } else {
+                format!("Charge mode: {mode_text}{cap_str}")
+            })
+            .size(11.0)
+            .color(TEXT_MUTED),
+        )
+        .wrap(),
     );
 }
 
@@ -2692,7 +2899,15 @@ fn render_disk_card(ui: &mut Ui, slot: &DashboardCardSlot, telemetry: &Telemetry
             })
             .collect::<Vec<_>>()
             .join("   ·   ");
-        ui.label(RichText::new(summary).monospace().size(10.5).color(TEXT_MUTED));
+        ui.add(
+            egui::Label::new(
+                RichText::new(summary)
+                    .monospace()
+                    .size(10.5)
+                    .color(TEXT_MUTED),
+            )
+            .wrap(),
+        );
     }
 }
 
@@ -2901,7 +3116,7 @@ fn power_mode_tile(
                 if icon_button(
                     ui,
                     IconKind::Sliders,
-                    tr("Edit", "Editează"),
+                    tr("Power Limits & Profiles", "Limite Putere & Profiluri"),
                     Some(ACCENT_CUSTOM),
                     true,
                 )
@@ -2909,18 +3124,37 @@ fn power_mode_tile(
                 {
                     inner_outcome = TileOutcome::OpenCustomEditor;
                 }
-            } else if !active && mode == PowerMode::Balanced && ai_status.supported && ai_status.enabled {
+            } else if !active && mode == PowerMode::Balanced && ai_status.supported {
                 ui.add_space(8.0);
-                ui.label(
-                    RichText::new(tr("AI Engine: On", "AI Engine: Pornit"))
-                        .size(10.5)
-                        .color(ACCENT_QUIET),
-                );
+                let (tag, col) = if ai_status.enabled {
+                    (tr("AI Engine: On", "AI Engine: Pornit"), ACCENT_QUIET)
+                } else {
+                    (tr("AI Engine", "AI Engine"), TEXT_MUTED)
+                };
+                ui.label(RichText::new(tag).size(10.5).color(col));
             }
         });
 
+    let tile_a11y = format!(
+        "{}. {desc}. {}",
+        mode.label(),
+        match block_reason {
+            Some(TileBlockReason::NeedsAc) => tr("AC Only", "Doar AC"),
+            Some(TileBlockReason::Unsupported) => tr("Unsupported", "Nesuportat"),
+            None if active => tr("Active", "Activ"),
+            None => tr("Inactive", "Inactiv"),
+        }
+    );
     if clickable {
         let interact = ui.interact(frame_resp.response.rect, id, Sense::click());
+        interact.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                true,
+                active,
+                tile_a11y.clone(),
+            )
+        });
         ui.data_mut(|d| d.insert_temp(id, interact.hovered()));
         if interact.has_focus() {
             ui.painter().rect_stroke(
@@ -2938,6 +3172,15 @@ fn power_mode_tile(
         }
     } else {
         ui.data_mut(|d| d.insert_temp(id, false));
+        let hover_resp = ui.interact(frame_resp.response.rect, id, Sense::hover());
+        hover_resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                !blocked,
+                active,
+                tile_a11y.clone(),
+            )
+        });
         if let Some(reason) = block_reason {
             let tip = match reason {
                 TileBlockReason::NeedsAc => tr(
@@ -2949,8 +3192,7 @@ fn power_mode_tile(
                     "Profilurile de putere Lenovo nu sunt raportate ca suportate de BIOS-ul acestui dispozitiv.",
                 ),
             };
-            ui.interact(frame_resp.response.rect, id, Sense::hover())
-                .on_hover_text(tip);
+            hover_resp.on_hover_text(tip);
         }
     }
 

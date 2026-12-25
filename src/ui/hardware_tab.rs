@@ -6,12 +6,12 @@ use crate::hardware::gamezone::GpuWorkingMode;
 use crate::hardware::lighting::WhiteKeyboardBacklight;
 use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::FullHardwareSnapshot;
-use crate::i18n::{is_ro, tr};
+use crate::i18n::{is_ro, tr, tr_plural};
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    card_frame, icon_button, labeled_toggle, page_header, segmented_button, status_badge,
-    strong_text, well_frame, ACCENT_CUSTOM, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET,
-    ACCENT_WARN, TEXT_MUTED, TEXT_PRIMARY,
+    card_frame, get_pending_confirm, icon_button, labeled_toggle, page_header, segmented_button,
+    set_pending_confirm, status_badge, strong_text, take_escape_cancel, well_frame, ACCENT_CUSTOM,
+    ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN, TEXT_MUTED, TEXT_PRIMARY,
 };
 
 #[derive(Debug, Clone)]
@@ -397,10 +397,14 @@ pub fn render_hardware_tab(
                 ),
             ),
             DgpuPowerState::Active => (
-                if is_ro() {
-                    format!("Activ ({} aplicații)", dgpu.processes.len())
-                } else {
-                    format!("Active ({} apps)", dgpu.processes.len())
+                {
+                    let n = dgpu.processes.len();
+                    let unit = tr_plural(n, "app", "apps", "aplicație", "aplicații");
+                    if is_ro() {
+                        format!("Activ ({n} {unit})")
+                    } else {
+                        format!("Active ({n} {unit})")
+                    }
                 },
                 ACCENT_CUSTOM,
                 tr(
@@ -450,7 +454,28 @@ pub fn render_hardware_tab(
         if !no_dgpu {
             ui.add_space(8.0);
 
+            let kill_confirm_id = ui.id().with("hw_kill_all_dgpu_confirm");
+            let proc_confirm_id = ui.id().with("hw_kill_proc_confirm");
+            let mut kill_pending: bool =
+                get_pending_confirm::<bool>(ui, kill_confirm_id).unwrap_or(false);
+            let mut proc_pending: Option<u32> = get_pending_confirm::<u32>(ui, proc_confirm_id);
+            if killable_count == 0 || dgpu_restarting {
+                kill_pending = false;
+            }
+            if dgpu_restarting
+                || proc_pending.is_some_and(|pid| {
+                    !dgpu.processes.iter().any(|p| p.pid == pid && p.killable)
+                })
+            {
+                proc_pending = None;
+            }
+            if (kill_pending || proc_pending.is_some()) && take_escape_cancel(ui) {
+                kill_pending = false;
+                proc_pending = None;
+            }
+
             ui.horizontal_wrapped(|ui| {
+                let app_unit = tr_plural(killable_count, "app", "apps", "aplicație", "aplicații");
                 let kill_lbl = if killable_count > 0 {
                     if is_ro() {
                         format!("Oprește aplicații dGPU ({killable_count})")
@@ -460,19 +485,22 @@ pub fn render_hardware_tab(
                 } else {
                     tr("Stop dGPU Apps", "Oprește aplicații dGPU").to_string()
                 };
-                let kill_confirm_id = ui.id().with("hw_kill_all_dgpu_confirm");
-                let mut kill_pending: Option<std::time::Instant> =
-                    ui.data(|d| d.get_temp(kill_confirm_id));
-                if let Some(ts) = kill_pending {
-                    if ts.elapsed() > std::time::Duration::from_secs(4) || killable_count == 0 {
-                        kill_pending = None;
-                    }
-                }
-                if kill_pending.is_some() {
+                let kill_disabled_tip = if dgpu_restarting {
+                    tr(
+                        "Restarting dGPU — please wait for the operation to finish.",
+                        "Se repornește dGPU — așteaptă finalizarea operațiunii.",
+                    )
+                } else {
+                    tr(
+                        "No user applications are currently using the dGPU.",
+                        "Nicio aplicație utilizator nu folosește momentan placa video dedicată.",
+                    )
+                };
+                if kill_pending {
                     let confirm_lbl = if is_ro() {
-                        format!("Confirmi oprirea ({killable_count})?")
+                        format!("Confirmi oprirea ({killable_count} {app_unit})?")
                     } else {
-                        format!("Confirm Stop ({killable_count} apps)?")
+                        format!("Confirm Stop ({killable_count} {app_unit})?")
                     };
                     if icon_button(
                         ui,
@@ -482,13 +510,19 @@ pub fn render_hardware_tab(
                         killable_count > 0 && !dgpu_restarting,
                     )
                     .on_hover_text(tr(
-                        "Click again to close all user apps running on the dGPU.",
-                        "Apasă din nou pentru a închide toate aplicațiile utilizator de pe dGPU.",
+                        "Close all user apps running on the dGPU (critical Windows system processes are protected).",
+                        "Închide toate aplicațiile utilizator de pe dGPU (procesele critice de sistem Windows sunt protejate).",
                     ))
+                    .on_disabled_hover_text(kill_disabled_tip)
                     .clicked()
                     {
-                        kill_pending = None;
+                        kill_pending = false;
                         actions.push(HardwareUiAction::KillAllDgpuApps);
+                    }
+                    if icon_button(ui, IconKind::Close, tr("Cancel", "Anulează"), None, true)
+                        .clicked()
+                    {
+                        kill_pending = false;
                     }
                 } else if icon_button(
                     ui,
@@ -502,18 +536,14 @@ pub fn render_hardware_tab(
                     killable_count > 0 && !dgpu_restarting,
                 )
                 .on_hover_text(tr(
-                    "Click twice to close all user applications using the dGPU (critical Windows system processes are protected).",
-                    "Apasă de două ori pentru a închide toate aplicațiile utilizator care folosesc dGPU (procesele critice de sistem Windows sunt protejate).",
+                    "Closes all user applications using the dGPU after confirmation (critical Windows system processes are protected).",
+                    "Închide toate aplicațiile utilizator care folosesc dGPU după confirmare (procesele critice de sistem Windows sunt protejate).",
                 ))
+                .on_disabled_hover_text(kill_disabled_tip)
                 .clicked()
                 {
-                    kill_pending = Some(std::time::Instant::now());
-                }
-                if let Some(ts) = kill_pending {
-                    ui.data_mut(|d| d.insert_temp(kill_confirm_id, ts));
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-                } else {
-                    ui.data_mut(|d| d.remove::<std::time::Instant>(kill_confirm_id));
+                    kill_pending = true;
+                    proc_pending = None;
                 }
 
                 let can_restart = dgpu.pnp_present && !is_mux_only && !dgpu_restarting;
@@ -522,14 +552,12 @@ pub fn render_hardware_tab(
                 } else {
                     "Restart dGPU"
                 };
-                if icon_button(
-                    ui,
-                    IconKind::Refresh,
-                    restart_lbl,
-                    if can_restart { Some(ACCENT_QUIET) } else { None },
-                    can_restart,
-                )
-                .on_hover_text(if is_mux_only {
+                let restart_tip = if dgpu_restarting {
+                    tr(
+                        "Restarting dGPU — please wait for the operation to finish.",
+                        "Se repornește dGPU — așteaptă finalizarea operațiunii.",
+                    )
+                } else if is_mux_only {
                     tr(
                         "Unavailable in dGPU Only (MUX) mode — the NVIDIA GPU drives the primary display.",
                         "Indisponibil în modul dGPU Only (MUX) — placa NVIDIA controlează ecranul principal.",
@@ -544,7 +572,16 @@ pub fn render_hardware_tab(
                         "Disables and re-enables the NVIDIA GPU (just like Legion Toolkit) to release stuck processes and enter D3 Sleep.",
                         "Dezactivează și reactivează placa NVIDIA (exact ca Legion Toolkit) pentru a elibera procesele blocate și a intra în D3 Sleep.",
                     )
-                })
+                };
+                if icon_button(
+                    ui,
+                    IconKind::Refresh,
+                    restart_lbl,
+                    if can_restart { Some(ACCENT_QUIET) } else { None },
+                    can_restart,
+                )
+                .on_hover_text(restart_tip)
+                .on_disabled_hover_text(restart_tip)
                 .clicked()
                 {
                     actions.push(HardwareUiAction::RestartDgpu);
@@ -622,22 +659,78 @@ pub fn render_hardware_tab(
                                 );
                             });
                             if proc.killable {
-                                let mut btn = ui.add_enabled(
-                                    !dgpu_restarting,
-                                    egui::Button::new(
-                                        RichText::new(tr("Stop", "Oprește"))
-                                            .color(ACCENT_PERFORMANCE),
-                                    )
-                                    .small(),
+                                let stop_disabled_tip = tr(
+                                    "Restarting dGPU — please wait for the operation to finish.",
+                                    "Se repornește dGPU — așteaptă finalizarea operațiunii.",
                                 );
-                                if !dgpu_restarting {
-                                    btn = btn.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                }
-                                if btn.clicked() {
-                                    actions.push(HardwareUiAction::KillDgpuProcess {
-                                        pid: proc.pid,
-                                        name: proc.name.clone(),
+                                if proc_pending == Some(proc.pid) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let confirm_btn = ui
+                                            .add_enabled(
+                                                !dgpu_restarting,
+                                                egui::Button::new(
+                                                    RichText::new(tr("Confirm?", "Confirmi?"))
+                                                        .strong()
+                                                        .color(ACCENT_PERFORMANCE),
+                                                )
+                                                .small(),
+                                            )
+                                            .on_hover_text(tr(
+                                                "Terminate this application using the dGPU.",
+                                                "Închide această aplicație care folosește dGPU.",
+                                            ))
+                                            .on_disabled_hover_text(stop_disabled_tip);
+                                        let confirm_btn = if !dgpu_restarting {
+                                            confirm_btn.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        } else {
+                                            confirm_btn
+                                        };
+                                        if confirm_btn.clicked() {
+                                            proc_pending = None;
+                                            actions.push(HardwareUiAction::KillDgpuProcess {
+                                                pid: proc.pid,
+                                                name: proc.name.clone(),
+                                            });
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(tr("Cancel", "Anulează"))
+                                                        .color(TEXT_MUTED),
+                                                )
+                                                .small(),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            proc_pending = None;
+                                        }
                                     });
+                                } else {
+                                    let btn = ui
+                                        .add_enabled(
+                                            !dgpu_restarting,
+                                            egui::Button::new(
+                                                RichText::new(tr("Stop", "Oprește"))
+                                                    .color(ACCENT_PERFORMANCE),
+                                            )
+                                            .small(),
+                                        )
+                                        .on_hover_text(tr(
+                                            "Ask for confirmation before stopping this app.",
+                                            "Cere confirmare înainte de a opri această aplicație.",
+                                        ))
+                                        .on_disabled_hover_text(stop_disabled_tip);
+                                    let btn = if !dgpu_restarting {
+                                        btn.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    } else {
+                                        btn
+                                    };
+                                    if btn.clicked() {
+                                        proc_pending = Some(proc.pid);
+                                        kill_pending = false;
+                                    }
                                 }
                             } else {
                                 status_badge(ui, tr("System", "Sistem"), TEXT_MUTED);
@@ -646,6 +739,9 @@ pub fn render_hardware_tab(
                         }
                     });
             }
+
+            set_pending_confirm(ui, kill_confirm_id, kill_pending.then_some(true));
+            set_pending_confirm(ui, proc_confirm_id, proc_pending);
         }
     });
 

@@ -1,4 +1,5 @@
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use egui::{Color32, Context, Id};
 
@@ -22,27 +23,44 @@ extern "system" {
     ) -> i32;
 }
 
+const ANIMATION_SETTING_TTL: Duration = Duration::from_secs(5);
+
 /// Returns whether Windows client-area animations are enabled (`SPI_GETCLIENTAREAANIMATION`),
-/// cached once at startup so reduced-motion users automatically get instant transitions.
+/// cached with a 5-second TTL so mid-session changes in Windows Animation Effects take effect
+/// automatically without per-frame Win32 calls.
 pub fn animations_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        #[cfg(windows)]
-        unsafe {
-            const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
-            let mut val: i32 = 1;
-            let ok = SystemParametersInfoW(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                (&mut val as *mut i32).cast(),
-                0,
-            );
-            if ok != 0 {
-                return val != 0;
+    static CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((checked_at, enabled)) = *guard {
+            if checked_at.elapsed() < ANIMATION_SETTING_TTL {
+                return enabled;
             }
         }
-        true
-    })
+    }
+    let enabled = query_system_animations_enabled();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), enabled));
+    }
+    enabled
+}
+
+fn query_system_animations_enabled() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+        let mut val: i32 = 1;
+        let ok = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut val as *mut i32).cast(),
+            0,
+        );
+        if ok != 0 {
+            return val != 0;
+        }
+    }
+    true
 }
 
 /// Safe unit-interval clamp that converts `NaN` to `0.0`.

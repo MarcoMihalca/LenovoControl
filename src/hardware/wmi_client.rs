@@ -22,8 +22,45 @@ use windows::Win32::System::Variant::{
 };
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
-    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE,
 };
+
+const WQL_NEXT_TIMEOUT_MS: i32 = 10_000;
+const WBEM_S_TIMEDOUT_I32: i32 = 0x0004_0004;
+
+/// Returns `true` when an HRESULT indicates a dead/stale WMI or COM RPC transport.
+pub fn is_transport_hresult(code: u32) -> bool {
+    matches!(
+        code,
+        0x8001_0108 // RPC_E_DISCONNECTED
+            | 0x8004_01FD // CO_E_OBJNOTCONNECTED
+            | 0x8004_100E // WBEM_E_INVALID_NAMESPACE
+            | 0x8004_1015 // WBEM_E_TRANSPORT_FAILURE
+            | 0x8004_1032 // WBEM_E_CALL_CANCELLED
+            | 0x8004_1033 // WBEM_E_SHUTTING_DOWN
+            | 0x8007_06BA // RPC_S_SERVER_UNAVAILABLE
+            | 0x8007_06BE // RPC_S_CALL_FAILED
+            | 0x8007_06BF // RPC_S_CALL_FAILED_DNE
+    )
+}
+
+/// Validates a boolean-like WMI `u32` flag, rejecting `0` and the `-1` (`u32::MAX`) error sentinel.
+#[inline]
+pub fn filter_wmi_flag(raw: u32) -> bool {
+    raw != 0 && raw != u32::MAX
+}
+
+/// Validates a WMI temperature reading in °C, rejecting `0`, `u32::MAX`, and implausible values.
+#[inline]
+pub fn filter_wmi_temp_c(raw: u32) -> Option<u32> {
+    (1..150).contains(&raw).then_some(raw)
+}
+
+/// Validates a direct WMI fan RPM reading (`0` = stopped, `> 15_000` or `u32::MAX` = error sentinel).
+#[inline]
+pub fn filter_wmi_fan_rpm(raw: u32) -> Option<u32> {
+    (raw <= 15_000).then_some(raw)
+}
 
 #[derive(Debug, Error)]
 pub enum WmiError {
@@ -35,6 +72,16 @@ pub enum WmiError {
     MissingField(String),
     #[error("Unexpected WMI value type for '{0}'")]
     TypeMismatch(String),
+}
+
+impl WmiError {
+    /// Returns `true` if this error likely reflects a broken COM/WMI transport or restarted `winmgmt`.
+    pub fn is_transport_error(&self) -> bool {
+        match self {
+            WmiError::Win(err) => is_transport_hresult(err.code().0 as u32),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -100,7 +147,7 @@ impl WmiValue {
     pub fn as_u16_vec(&self) -> Option<Vec<u16>> {
         match self {
             WmiValue::U16Array(v) => Some(v.clone()),
-            WmiValue::U32Array(v) => Some(v.iter().map(|&x| x as u16).collect()),
+            WmiValue::U32Array(v) => v.iter().map(|&x| u16::try_from(x).ok()).collect(),
             WmiValue::U8Array(v) => Some(v.iter().map(|&x| x as u16).collect()),
             _ => None,
         }
@@ -248,8 +295,11 @@ impl WmiClient {
             loop {
                 let mut objs = [None; 1];
                 let mut returned = 0u32;
-                let hr = enumerator.Next(WBEM_INFINITE, &mut objs, &mut returned);
+                let hr = enumerator.Next(WQL_NEXT_TIMEOUT_MS, &mut objs, &mut returned);
                 if hr.is_err() {
+                    return Err(WmiError::Win(hr.into()));
+                }
+                if hr.0 == WBEM_S_TIMEDOUT_I32 {
                     return Err(WmiError::Win(hr.into()));
                 }
                 if returned > 0 {
@@ -364,13 +414,13 @@ impl WmiClient {
                 EOAC_NONE,
             );
 
-            const WBEM_S_TIMEDOUT: i32 = 0x0004_0004;
-
+            let mut empty_ok_count = 0u32;
             while !stop.load(Ordering::Relaxed) {
                 let mut objs = [None; 1];
                 let mut returned = 0u32;
                 let hr = enumerator.Next(1000, &mut objs, &mut returned);
                 if returned > 0 {
+                    empty_ok_count = 0;
                     if let Some(obj) = objs[0].take() {
                         if let Ok(row) = extract_row(&obj) {
                             on_event(row);
@@ -379,8 +429,16 @@ impl WmiClient {
                 } else if hr == S_FALSE {
                     // Enumerator reached end cleanly (e.g. unsupported event provider); avoid spinning.
                     break;
-                } else if hr.0 == WBEM_S_TIMEDOUT {
+                } else if hr.0 == WBEM_S_TIMEDOUT_I32 {
+                    empty_ok_count = 0;
                     continue;
+                } else if hr.0 == 0 {
+                    // Provider returned S_OK with 0 events; back off and break if persistent to avoid spinning.
+                    empty_ok_count = empty_ok_count.saturating_add(1);
+                    if empty_ok_count >= 3 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
                 } else if hr.is_err() {
                     return Err(WmiError::Win(hr.into()));
                 }
@@ -685,6 +743,47 @@ mod tests {
         assert_eq!(WmiValue::I32(-1).as_u64(), Some(u32::MAX as u64));
         assert_eq!(safe_array_len(0, -1), 0);
         assert_eq!(safe_array_len(0, 3), 4);
+    }
+
+    #[test]
+    fn wmi_as_u16_vec_rejects_narrowing_overflow() {
+        assert_eq!(
+            WmiValue::U32Array(vec![0, 1400, 65_535]).as_u16_vec(),
+            Some(vec![0, 1400, 65_535])
+        );
+        assert_eq!(WmiValue::U32Array(vec![1400, 65_536]).as_u16_vec(), None);
+        assert_eq!(WmiValue::U32Array(vec![u32::MAX]).as_u16_vec(), None);
+        assert_eq!(
+            WmiValue::U8Array(vec![1, 2, 3]).as_u16_vec(),
+            Some(vec![1, 2, 3])
+        );
+    }
+
+    #[test]
+    fn wmi_sentinel_and_transport_error_filters() {
+        assert!(!filter_wmi_flag(0));
+        assert!(!filter_wmi_flag(u32::MAX));
+        assert!(filter_wmi_flag(1));
+        assert!(filter_wmi_flag(2));
+
+        assert_eq!(filter_wmi_temp_c(0), None);
+        assert_eq!(filter_wmi_temp_c(65), Some(65));
+        assert_eq!(filter_wmi_temp_c(150), None);
+        assert_eq!(filter_wmi_temp_c(u32::MAX), None);
+
+        assert_eq!(filter_wmi_fan_rpm(0), Some(0));
+        assert_eq!(filter_wmi_fan_rpm(3200), Some(3200));
+        assert_eq!(filter_wmi_fan_rpm(15_000), Some(15_000));
+        assert_eq!(filter_wmi_fan_rpm(15_001), None);
+        assert_eq!(filter_wmi_fan_rpm(0xFFFF), None);
+        assert_eq!(filter_wmi_fan_rpm(u32::MAX), None);
+
+        assert!(is_transport_hresult(0x8001_0108));
+        assert!(is_transport_hresult(0x8004_1015));
+        assert!(is_transport_hresult(0x8007_06BA));
+        assert!(is_transport_hresult(0x8004_1033));
+        assert!(!is_transport_hresult(0x8004_1002));
+        assert!(!is_transport_hresult(0));
     }
 
     #[test]

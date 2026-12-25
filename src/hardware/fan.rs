@@ -80,6 +80,21 @@ pub fn detect_fan_encoding(rows: &[FanTableRow]) -> FanTableEncoding {
     FanTableEncoding::Unsupported
 }
 
+/// Resolves the BIOS Custom mode code (`255` or `224`) and safe `FanTableEncoding` from
+/// `LENOVO_FAN_TABLE_DATA` rows. Refuses custom fan-table writes (`Unsupported`) unless the
+/// BIOS explicitly advertises mode `255` or `224`.
+pub fn resolve_custom_fan_config(rows: &[FanTableRow]) -> (u32, FanTableEncoding) {
+    let has_255 = rows.iter().any(|t| t.mode == 255);
+    let has_224 = rows.iter().any(|t| t.mode == 224);
+    if has_255 {
+        (255, detect_fan_encoding(rows))
+    } else if has_224 {
+        (224, detect_fan_encoding(rows))
+    } else {
+        (255, FanTableEncoding::Unsupported)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FanTableRow {
     pub mode: u16,
@@ -178,27 +193,46 @@ impl FanCurve {
             mode_rows
         };
 
-        for row in source {
-            if row.fan_speeds.len() >= 10 {
-                // Gen 6/7 BIOSes sometimes store speeds in RPM/100 (e.g. 14..48); normalize to RPM for UI
-                let scale: u16 = if row.max_rpm > 0 && row.max_rpm <= 100
-                    || row.fan_speeds.iter().copied().max().unwrap_or(0) <= 100
-                {
-                    100
-                } else {
-                    1
-                };
-                for i in 0..10 {
-                    curve.rpm_points[i] = row.fan_speeds[i].saturating_mul(scale);
-                }
-                curve.min_rpm = row.min_rpm.saturating_mul(scale);
-                let scaled_max = row.max_rpm.saturating_mul(scale);
-                let data_max = curve.rpm_points.iter().copied().max().unwrap_or(100);
-                curve.max_rpm = scaled_max.max(data_max).max(curve.min_rpm).max(100);
-                if row.rpm_step > 0 {
-                    curve.rpm_step = row.rpm_step.saturating_mul(scale).max(100);
-                }
+        // Choose the primary fan row (1,4)/(1,0) over secondary (2,5)/(2,1), skipping all-zero rows
+        // so unused/IC rows never trigger bogus 100x scaling or overwrite the RPM ladder.
+        let speed_row = source
+            .iter()
+            .copied()
+            .filter(|r| {
+                r.fan_speeds.len() >= 10
+                    && r.fan_speeds.iter().copied().max().unwrap_or(0) > 0
+            })
+            .min_by_key(|r| match (r.fan_id, r.sensor_id) {
+                (1, 4) | (1, 0) => 0u8,
+                (2, 5) | (2, 1) => 1u8,
+                _ => 2u8,
+            });
+
+        if let Some(row) = speed_row {
+            let max_speed = row.fan_speeds.iter().copied().max().unwrap_or(0);
+            // Gen 6/7 BIOSes sometimes store speeds in RPM/100 (e.g. 14..48); require non-zero
+            // max speed <= 100 AND matching max_rpm <= 100 (when non-zero) before multiplying by 100.
+            let scale: u16 = if max_speed > 0
+                && max_speed <= 100
+                && (row.max_rpm == 0 || row.max_rpm <= 100)
+            {
+                100
+            } else {
+                1
+            };
+            for i in 0..10 {
+                curve.rpm_points[i] = row.fan_speeds[i].saturating_mul(scale);
             }
+            curve.min_rpm = row.min_rpm.saturating_mul(scale);
+            let scaled_max = row.max_rpm.saturating_mul(scale);
+            let data_max = curve.rpm_points.iter().copied().max().unwrap_or(100);
+            curve.max_rpm = scaled_max.max(data_max).max(curve.min_rpm).max(100);
+            if row.rpm_step > 0 {
+                curve.rpm_step = row.rpm_step.saturating_mul(scale).max(100);
+            }
+        }
+
+        for row in source {
             if row.sensor_temps.len() >= 10 {
                 let mut temps = [0u16; 10];
                 temps.copy_from_slice(&row.sensor_temps[..10]);
@@ -266,15 +300,16 @@ impl FanCurve {
         let (safe_step8_floor, safe_step9_floor) = self.thermal_safety_floors();
 
         for (i, &rpm) in self.rpm_points.iter().enumerate() {
+            let point_num = i + 1;
             if rpm < self.min_rpm || rpm > self.max_rpm {
                 return Err(FanError::Validation(if is_ro() {
                     format!(
-                        "Punctul {i} ({rpm} RPM) este în afara limitelor BIOS [{}..{}]",
+                        "Punctul {point_num} ({rpm} RPM) este în afara limitelor BIOS [{}..{}]",
                         self.min_rpm, self.max_rpm
                     )
                 } else {
                     format!(
-                        "Point {i} ({rpm} RPM) is outside BIOS bounds [{}..{}]",
+                        "Point {point_num} ({rpm} RPM) is outside BIOS bounds [{}..{}]",
                         self.min_rpm, self.max_rpm
                     )
                 }));
@@ -282,12 +317,12 @@ impl FanCurve {
             if i > 0 && rpm < self.rpm_points[i - 1] {
                 return Err(FanError::Validation(if is_ro() {
                     format!(
-                        "Curba trebuie să fie crescătoare (punctul {i}: {rpm} < {})",
+                        "Curba trebuie să fie crescătoare (punctul {point_num}: {rpm} < {})",
                         self.rpm_points[i - 1]
                     )
                 } else {
                     format!(
-                        "Fan curve must be monotonic (point {i}: {rpm} < {})",
+                        "Fan curve must be monotonic (point {point_num}: {rpm} < {})",
                         self.rpm_points[i - 1]
                     )
                 }));
@@ -736,5 +771,81 @@ mod tests {
         assert!(c6
             .to_wmi_bytes(FanTableEncoding::Unsupported, &c6.rpm_points)
             .is_err());
+    }
+
+    #[test]
+    fn from_bios_rows_skips_zero_rows_prefers_primary_and_guards_scale() {
+        let primary = FanTableRow {
+            mode: 255,
+            fan_id: 1,
+            sensor_id: 4,
+            min_rpm: 0,
+            max_rpm: 5200,
+            rpm_step: 100,
+            design_max_speed_num: 10,
+            start_only_upward: 0,
+            end_only_upward: 0,
+            fan_speeds: vec![1400, 1700, 1900, 2200, 2600, 2900, 3200, 3600, 4400, 5200],
+            sensor_temps: vec![60, 68, 72, 76, 80, 84, 88, 92, 97, 100],
+        };
+        let secondary = FanTableRow {
+            fan_id: 2,
+            sensor_id: 5,
+            fan_speeds: vec![1500, 1800, 2000, 2300, 2700, 3000, 3300, 3700, 4500, 5000],
+            sensor_temps: vec![50, 55, 60, 65, 70, 75, 80, 85, 90, 95],
+            ..primary.clone()
+        };
+        let all_zero_ic = FanTableRow {
+            fan_id: 1,
+            sensor_id: 1,
+            max_rpm: 5200,
+            fan_speeds: vec![0; 10],
+            sensor_temps: vec![40, 50, 60, 65, 70, 75, 80, 85, 90, 100],
+            ..primary.clone()
+        };
+        // Even with secondary and all-zero IC rows after primary, primary CPU row wins cleanly
+        let curve = FanCurve::from_bios_rows(&[all_zero_ic.clone(), secondary, primary.clone()], 255);
+        assert_eq!(curve.rpm_points[0], 1400);
+        assert_eq!(curve.rpm_points[9], 5200);
+        assert_eq!(curve.max_rpm, 5200);
+        assert_eq!(curve.rpm_step, 100);
+
+        // Low speed values with max_rpm > 100 must NOT trigger bogus 100x scaling
+        let odd_low = FanTableRow {
+            max_rpm: 5200,
+            rpm_step: 100,
+            fan_speeds: vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
+            ..primary.clone()
+        };
+        let odd_curve = FanCurve::from_bios_rows(&[odd_low], 255);
+        assert_eq!(odd_curve.rpm_points[0], 10);
+        assert_eq!(odd_curve.rpm_step, 100);
+
+        // resolve_custom_fan_config refuses BIOSes without mode 255 or 224
+        let balanced_only = FanTableRow { mode: 2, ..primary.clone() };
+        assert_eq!(
+            resolve_custom_fan_config(&[balanced_only]),
+            (255, FanTableEncoding::Unsupported)
+        );
+        let custom_224 = FanTableRow { mode: 224, ..primary.clone() };
+        assert_eq!(
+            resolve_custom_fan_config(&[custom_224]),
+            (224, FanTableEncoding::LevelIndices)
+        );
+        assert_eq!(
+            resolve_custom_fan_config(&[primary]),
+            (255, FanTableEncoding::LevelIndices)
+        );
+    }
+
+    #[test]
+    fn validation_error_uses_one_based_point_numbers() {
+        let mut curve = FanCurve::default();
+        curve.rpm_points[3] = 1000;
+        let msg = curve.validate().unwrap_err().to_string();
+        assert!(
+            msg.contains("point 4") || msg.contains("punctul 4"),
+            "expected 1-based point 4 in '{msg}'"
+        );
     }
 }

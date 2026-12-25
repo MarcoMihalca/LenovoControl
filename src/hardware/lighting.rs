@@ -107,19 +107,36 @@ pub fn read_keyboard_backlight_fast(
     wmi: Option<&WmiClient>,
     cached_method_path: Option<&str>,
 ) -> Option<WhiteKeyboardBacklight> {
+    read_keyboard_backlight_fast_checked(wmi, cached_method_path).0
+}
+
+/// Same as [`read_keyboard_backlight_fast`], also returning `true` when the cached WMI client
+/// hit a transport error so live-sync callers can drop and reconnect it.
+pub(crate) fn read_keyboard_backlight_fast_checked(
+    wmi: Option<&WmiClient>,
+    cached_method_path: Option<&str>,
+) -> (Option<WhiteKeyboardBacklight>, bool) {
+    let mut transport_err = false;
     if let (Some(client), Some(path)) = (wmi, cached_method_path) {
-        if let Ok(out) = client.exec_method(
+        match client.exec_method(
             CLASS_LIGHTING_METHOD,
             path,
             "Get_Lighting_Current_Status",
             &[("Lighting_ID", WmiValue::U8(0))],
         ) {
-            let raw_level = out.get_u8("Current_Brightness_Level").unwrap_or(1);
-            return WhiteKeyboardBacklight::from_wmi_level(raw_level)
-                .or(Some(WhiteKeyboardBacklight::Off));
+            Ok(out) => {
+                let state = out
+                    .get_u8("Current_Brightness_Level")
+                    .ok()
+                    .and_then(WhiteKeyboardBacklight::from_wmi_level);
+                return (state, false);
+            }
+            Err(err) => {
+                transport_err = err.is_transport_error();
+            }
         }
     }
-    read_keyboard_backlight_driver()
+    (read_keyboard_backlight_driver(), transport_err)
 }
 
 pub fn read_keyboard_backlight(wmi: &WmiClient) -> KeyboardBacklightInfo {
@@ -131,12 +148,14 @@ pub fn read_keyboard_backlight(wmi: &WmiClient) -> KeyboardBacklightInfo {
                 "Get_Lighting_Current_Status",
                 &[("Lighting_ID", WmiValue::U8(0))],
             ) {
-                let raw_level = out.get_u8("Current_Brightness_Level").unwrap_or(1);
+                let state = out
+                    .get_u8("Current_Brightness_Level")
+                    .ok()
+                    .and_then(WhiteKeyboardBacklight::from_wmi_level);
                 return KeyboardBacklightInfo {
                     supported: true,
                     uses_wmi: true,
-                    state: WhiteKeyboardBacklight::from_wmi_level(raw_level)
-                        .or(Some(WhiteKeyboardBacklight::Off)),
+                    state,
                 };
             }
         }
@@ -216,7 +235,7 @@ fn send_keyboard_ioctl(input: u32) -> Option<u32> {
         )
         .is_ok();
         let _ = CloseHandle(handle);
-        if ok {
+        if ok && returned >= 4 {
             Some(u32::from_le_bytes(out_buf))
         } else {
             None
@@ -256,6 +275,9 @@ mod tests {
         assert_eq!(WhiteKeyboardBacklight::from_wmi_level(1), Some(WhiteKeyboardBacklight::Off));
         assert_eq!(WhiteKeyboardBacklight::from_wmi_level(2), Some(WhiteKeyboardBacklight::Low));
         assert_eq!(WhiteKeyboardBacklight::from_wmi_level(3), Some(WhiteKeyboardBacklight::High));
+        assert_eq!(WhiteKeyboardBacklight::from_wmi_level(0), None);
+        assert_eq!(WhiteKeyboardBacklight::from_wmi_level(4), None);
+        assert_eq!(WhiteKeyboardBacklight::from_wmi_level(255), None);
         assert_eq!(WhiteKeyboardBacklight::Off.to_wmi_level(), 1);
         assert_eq!(WhiteKeyboardBacklight::Low.to_wmi_level(), 2);
         assert_eq!(WhiteKeyboardBacklight::High.to_wmi_level(), 3);

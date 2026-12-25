@@ -2,15 +2,16 @@
 
 **A fast, lightweight, open-source Windows control center for Lenovo LOQ, Legion, and IdeaPad Gaming laptops — written in pure Rust.**
 
-LenovoControl replaces heavy background vendor suites with a single lightweight executable (~5 MB) — available as a standard Windows installer or a standalone portable binary — that starts instantly, uses almost zero RAM/CPU, and stays out of your way in the System Tray.
+LenovoControl replaces heavy background vendor suites with a single lightweight executable (~5.8 MB) — available as a standard Windows installer or a standalone portable binary — that starts instantly, uses almost zero RAM/CPU, and stays out of your way in the System Tray.
 
 ![LenovoControl Dashboard](docs/screenshots/dashboard.png)
+<!-- Note: docs/screenshots/*.png predate v0.1.10/v0.1.11 and await refreshed elevated capture. -->
 
 ---
 
 ## Why LenovoControl?
 
-- **Lightweight & Native** — Single ~5 MB native Windows binary, available as a clean installer or a standalone portable `.exe`. No Electron, no .NET runtime, and no telemetry or background bloatware.
+- **Lightweight & Native** — Single ~5.8 MB native Windows binary, available as a clean installer or a standalone portable `.exe`. No Electron, no .NET runtime, and no telemetry or background bloatware.
 - **Instant Power & Thermal Control** — Switch between **Quiet**, **Balanced**, **Performance**, and **Custom** modes with real-time sync to your laptop's `Fn+Q` key and power LED color.
 - **Sleep-Safe Battery Life** — Monitors your dedicated NVIDIA GPU *without* waking it from `D3Cold` sleep, so your battery drains at idle instead of getting chewed up by polling tools.
 - **Private & Telemetry-Free** — Zero telemetry, analytics, or tracking. Only connects to GitHub Releases over HTTPS to check for and download optional updates (verified with SHA-256), and automatically hides your laptop's serial number from diagnostic reports and clipboard exports.
@@ -19,41 +20,48 @@ LenovoControl replaces heavy background vendor suites with a single lightweight 
 
 ## Key Features
 
-### Dashboard & Live Telemetry
+### Dashboard & Live Telemetry (`Ctrl+1`)
 - **One-click Power Modes** (`Quiet`, `Balanced`, `Performance`, `Custom`) plus **Lenovo AI Engine** toggle for Balanced mode (automatically boosts performance in games when plugged in).
-- **Modular Telemetry Cards** with live progress bars and history graphs for **CPU** (usage, temperature, clock, watts), **Integrated GPU**, **Dedicated GPU** (sleep/active state & running apps), **Fans (RPM)**, **Battery & Power**, **RAM**, and **SSD**.
+- **Modular Telemetry Cards** with live progress bars and history graphs for **CPU** (usage, temperature, clock, watts), **Integrated GPU** (utilization, VRAM, temperature, and live power draw in watts via AMD ADLX on supported AMD iGPUs), **Dedicated GPU** (sleep/active state, watts, VRAM, and running apps), **Fans (RPM)**, **Battery & Power**, **RAM**, and **SSD**.
 - **Personalize your layout** — show/hide cards, switch between 1 or 2 graph lines per card, and drag-and-drop cards into your preferred order.
-- **Quick Switches** right on the dashboard for Fan Full Speed, Battery Conservation, Rapid Charge, Overnight Charging, Win Key Lock, Keyboard Backlight, and Display Refresh Rate.
+- **Quick Controls** right on the dashboard for Fan Full Speed (temporarily preserves your current mode's power limits in Custom mode and restores your previous mode when turned off), Battery Conservation, Rapid Charge, Overnight Charging (when supported), Win Key Lock, Keyboard Backlight (`Off / Low / High`), and Display Refresh Rate.
 
-### Interactive Fan Curves & Cool Shutdown
+### Interactive Fan Curves & Cool Shutdown (`Ctrl+2`)
 ![LenovoControl Fan Curves](docs/screenshots/fans.png)
 
 - Inspect the real BIOS fan curves for every power mode or drag the 10-point curve in **Custom Mode**.
 - Built-in **thermal safety floors** prevent accidental overheating at high temperatures (`97–100°C`).
-- **Cool Shutdown** — ramps fans to Full Speed for a chosen cooldown timer (e.g., 3–10 minutes) and automatically shuts Windows down once your laptop has cooled off.
+- **Cool Shutdown** — ramps fans to Full Speed for a chosen cooldown timer (1–60 min, configurable via right-click) and automatically shuts Windows down once your laptop has cooled off.
 
 ### Custom Mode Profiles & Power Limits
 ![LenovoControl Custom Mode Editor](docs/screenshots/custom-mode.png)
 
-- Load your laptop's factory **Quiet**, **Balanced**, or **Performance** BIOS limits as a starting point, then fine-tune CPU/GPU wattage and temperature sliders.
-- Save unlimited named profiles (e.g., *Silent Gaming*, *Max Performance*) storing both power limits and fan curves together.
+- Load your laptop's factory **Quiet**, **Balanced**, **Performance**, or **Default Custom** BIOS limits as a starting point, then fine-tune CPU/GPU wattage and temperature sliders.
+- Save unlimited named profiles (e.g., *Silent Gaming*, *Max Performance*) storing power limits, fan curves, and Full Speed together, with inline **Export / Import** (`.toml`) buttons right inside the editor.
 
-### Hardware, Battery & Display Controls
+### Battery & Power (`Ctrl+3`)
+- **Live Telemetry & Health** — real-time battery percentage, charge/discharge wattage with history graph, voltage, cycle count (when reported by Windows), design vs. full-charge capacity, and health percentage.
+- **Battery Care & USB Power** — switch between Normal (100%), **Conservation Mode (~75–80%)**, and Rapid Charge; toggle **Overnight Charging** (when supported) and **Always-On USB** power delivery.
+- Direct jump link to configure your **On Battery (DC)** automation rule.
+
+### Hardware & Display (`Ctrl+4`)
 ![LenovoControl Hardware & Display](docs/screenshots/hardware.png)
 
-- **Battery Care** — Switch between Normal (100%), **Conservation Mode (~75–80%)**, Rapid Charge, and Overnight Charging.
-- **Hardware Switches** — Toggle `Fn Lock`, `Win Key Lock`, `Touchpad Lock`, `Always-On USB`, LCD **Overdrive**, and White Keyboard Backlight (`Off / Low / High`).
-- **Display & GPU Mode** — Change screen refresh rate in one click, switch between **Hybrid**, **Hybrid-iGPU Only**, **Hybrid-Auto**, and **dGPU Only (MUX)**, see which apps are keeping your NVIDIA GPU awake, and stop or restart the dGPU cleanly.
+- **Input Locks & Smart Fn Lock** — toggle `Fn Lock`, **Smart Fn Lock** (temporarily disables Fn Lock while holding `Ctrl`, `Shift`, or `Alt`), `Win Key Lock`, and `Touchpad Lock`.
+- **Display & Keyboard Lighting** — change screen refresh rate in one click, toggle LCD **Overdrive**, and control White Keyboard Backlight (`Off / Low / High`).
+- **GPU Mode (Hybrid / MUX)** — switch between **Hybrid**, **Hybrid-iGPU Only**, **Hybrid-Auto**, and **dGPU Only (MUX)**, see which apps are keeping your NVIDIA GPU awake, and stop or restart the dGPU cleanly.
 
-### AC / Battery Automation, System Tray & Languages
-- Automatically switch power mode, screen refresh rate, Overdrive, and keyboard backlight whenever you plug in or unplug your charger (and optionally on startup).
+### AC / Battery Automation, System Tray & Languages (`Ctrl+5`)
+- Automatically switch power mode, screen refresh rate, Overdrive, and keyboard backlight whenever you plug in or unplug your charger — runs reliably even while minimized in the **System Tray**, with optional apply-on-startup and automatic fallback from AC-only modes on battery.
 - Start minimized in the **System Tray** via Windows Task Scheduler (no repetitive UAC prompt at login) with a live temperature/battery/fan tooltip and full right-click quick menu.
 - **Instant Bilingual UI (English & Romanian)** — Defaults to **English**, with a one-click `EN | RO` switcher in the sidebar and in the **Settings** tab (updates the interface and System Tray menu live without restarting).
 
-### Settings, Updates & Services
+### Settings, Updates & Services (`Ctrl+6`)
 - **Verified In-App Self-Updater** — Check for, download, and install new releases from GitHub directly in the **Settings** tab (script-free, SHA-256-verified, and only restarts when you click **Restart & Update**).
+- **Startup, Behavior & Uninstall** — Configure Task Scheduler autostart, startup power mode override, language, and (when installed via Setup) trigger the clean uninstaller directly from the app.
 - **TOML Config & Profile Backup** — Export and import your full configuration or share Custom Mode profiles (fan curves and power limits) using native Windows file dialogs.
 - **Lenovo Services Manager** — Disable or re-enable conflicting OEM background services (Lenovo Vantage, System Interface Foundation / `ImControllerService`, Fn & Hotkeys, and Legion Zone) without uninstalling them or touching the required `EnergyDrv` power driver.
+- **Hardware & BIOS Diagnostics** — Collapsible read-only capability and `--probe` report panel with one-click clipboard copy (serial numbers and personal paths automatically stripped).
 
 ---
 
@@ -139,7 +147,7 @@ The standalone executable will be generated at `target\release\lenovo-control.ex
 
 - **Zero telemetry & minimal network activity** — LenovoControl collects zero telemetry, analytics, or tracking data. It only connects to GitHub Releases over HTTPS to check for and download optional updates (verified with SHA-256).
 - **No leaked serial numbers** — Device serial numbers are masked by default in the System Specs popup and automatically stripped from `--probe` and clipboard exports.
-- **Hardened local operations** — Refuses symbolic-link and junction redirection for config, logs, exports/imports, and updates (while allowing Microsoft OneDrive cloud-sync tags), protects critical Windows system processes from accidental termination, and compiles release binaries with remapped source paths (`--remap-path-prefix`).
+- **Hardened local operations** — Refuses symbolic-link and junction redirection for config, logs, exports/imports, and updates (while allowing Microsoft OneDrive cloud-sync tags), protects critical Windows system processes from accidental termination, and compiles official CI release binaries (`.github/workflows/release.yml`) with remapped source paths (`--remap-path-prefix`).
 
 ---
 

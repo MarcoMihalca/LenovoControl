@@ -19,13 +19,11 @@ use egui::{
     Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Pos2, Rect, RichText, Sense, Stroke,
     Ui, Vec2, ViewportCommand,
 };
-use parking_lot::RwLock;
-use windows::Win32::Foundation::COLORREF;
+use parking_lot::{Mutex, RwLock};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, HBRUSH};
-use windows::Win32::UI::WindowsAndMessaging::{
-    SetClassLongPtrW, ShowWindow, GCLP_HBRBACKGROUND, SW_HIDE,
-};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetClassLongPtrW, GCLP_HBRBACKGROUND, WM_NULL};
 
 use crate::automation::ai_engine::{self, AiEngineHandle};
 use crate::automation::autostart::{self, AutostartMode};
@@ -42,11 +40,12 @@ use crate::hardware::services::{self, ManagedServiceId, ServiceStatus};
 use crate::hardware::specs::SystemSpecs;
 use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::{relaunch_as_admin, FullHardwareSnapshot, HardwareController};
-use crate::i18n::{is_ro, set_language, tr, Language};
+use crate::i18n::{is_ro, set_language, tr, tr_plural, Language};
 use crate::tray::{
     cancel_cool_shutdown, cloak_window_for_hidden_startup, find_main_window_hwnd,
-    is_window_iconic, is_window_shown_on_os, spawn_tray_thread, start_cool_shutdown,
-    uncloak_window_for_show, CoolShutdownState, TraySpawnConfig, TrayUiNotification,
+    hide_window_cloaked, is_window_iconic, is_window_shown_on_os, request_repaint_if_active,
+    show_window_on_gui_thread, spawn_tray_thread, start_cool_shutdown, uncloak_window_for_show,
+    CoolShutdownState, TrayCommand, TraySpawnConfig, TrayUiNotification,
 };
 use crate::ui::automation_tab::{render_automation_tab, AutomationUiAction};
 use crate::ui::battery_tab::{render_battery_tab, BatteryUiAction};
@@ -78,12 +77,77 @@ struct NvmlPauseGuard {
 
 impl NvmlPauseGuard {
     fn acquire(counter: Arc<AtomicUsize>, force_refresh: Arc<AtomicBool>) -> Self {
+        let guard = Self::acquire_deferred(counter, force_refresh);
+        guard.wait_idle();
+        guard
+    }
+
+    fn acquire_deferred(counter: Arc<AtomicUsize>, force_refresh: Arc<AtomicBool>) -> Self {
         counter.fetch_add(1, Ordering::AcqRel);
         force_refresh.store(true, Ordering::Release);
         Self {
             counter,
             force_refresh,
         }
+    }
+
+    fn wait_idle(&self) {
+        if !crate::hardware::telemetry::wait_for_nvml_idle(Duration::from_secs(3)) {
+            tracing::warn!("Timed out waiting for telemetry NVML poll to release handle");
+        }
+    }
+}
+
+/// Translates common low-level WMI/IOCTL/AC/Admin errors into plain EN/RO user guidance
+/// while keeping the raw technical error logged for Diagnostics.
+fn friendly_hw_error(raw: &str) -> String {
+    let low = raw.to_ascii_lowercase();
+    let mapped = if low.contains("requires ac") || low.contains("necesită alimentare") {
+        Some(tr(
+            "Plug in the AC charger to use this control.",
+            "Conectează încărcătorul AC pentru a folosi acest control.",
+        ))
+    } else if low.contains("access is denied")
+        || low.contains("0x80070005")
+        || low.contains("e_accessdenied")
+        || low.contains("administrator")
+    {
+        Some(tr(
+            "Administrator privileges are required. Use Restart as Admin above.",
+            "Sunt necesare drepturi de Administrator. Folosește Repornește ca Admin de sus.",
+        ))
+    } else if low.contains("energydrv")
+        || low.contains("acpivpc")
+        || low.contains("error_file_not_found")
+        || low.contains("0x80070002")
+    {
+        Some(tr(
+            "Lenovo Energy Management driver (EnergyDrv) was not found. Reinstall Lenovo Energy Management and restart.",
+            "Driverul Lenovo Energy Management (EnergyDrv) nu a fost găsit. Reinstalează Lenovo Energy Management și repornește.",
+        ))
+    } else if low.contains("busy") || low.contains("in use") || low.contains("0x80070020") {
+        Some(tr(
+            "Hardware interface is busy. Close conflicting apps (e.g. Vantage / Toolkit) and try again.",
+            "Interfața hardware este ocupată. Închide aplicațiile concurente (ex. Vantage / Toolkit) și reîncearcă.",
+        ))
+    } else if low.contains("unsupported rate") || low.contains("refresh rate") && low.contains("not supported") {
+        Some(tr(
+            "This refresh rate is not supported by the active display mode.",
+            "Această rată de refresh nu este suportată de modul curent al ecranului.",
+        ))
+    } else if low.contains("wmi") || low.contains("0x800410") || low.contains("rpc") {
+        Some(tr(
+            "Firmware interface did not respond. Refresh hardware state or check Diagnostics in Settings.",
+            "Interfața firmware nu a răspuns. Reîmprospătează starea hardware sau verifică Diagnostic în Setări.",
+        ))
+    } else {
+        None
+    };
+    if let Some(msg) = mapped {
+        tracing::warn!("Raw hardware error: {raw}");
+        msg.to_string()
+    } else {
+        raw.to_string()
     }
 }
 
@@ -137,6 +201,8 @@ pub struct LenovoControlApp {
     hw: Arc<HardwareController>,
     snap: FullHardwareSnapshot,
     telemetry: Arc<RwLock<TelemetryStore>>,
+    cached_telemetry: TelemetryStore,
+    cached_telemetry_gen: u64,
     telemetry_interval_ms: Arc<AtomicU64>,
     dgpu_force_refresh: Arc<AtomicBool>,
     dgpu_nvml_paused: Arc<AtomicUsize>,
@@ -151,6 +217,9 @@ pub struct LenovoControlApp {
     shared_automation_cfg: Arc<RwLock<AutomationConfig>>,
     shared_automation_caps: Arc<RwLock<AutomationCapabilities>>,
     tray_rx: Receiver<TrayUiNotification>,
+    tray_cmd_tx: Sender<TrayCommand>,
+    tray_wake_hwnd: Arc<Mutex<isize>>,
+    tray_thread: Option<std::thread::JoinHandle<()>>,
     refresh_tx: Sender<FullHardwareSnapshot>,
     refresh_rx: Receiver<FullHardwareSnapshot>,
     refresh_in_flight: Arc<AtomicBool>,
@@ -173,7 +242,6 @@ pub struct LenovoControlApp {
     services_rx: Receiver<ServicesEvent>,
     diag_expanded: bool,
     dark_surface_applied: bool,
-    pending_start_minimized: bool,
     shared_power_mode: Arc<RwLock<Option<PowerMode>>>,
     cool_shutdown_state: Arc<RwLock<Option<CoolShutdownState>>>,
     cool_shutdown_default_mins: Arc<AtomicU64>,
@@ -186,10 +254,12 @@ pub struct LenovoControlApp {
     display_on: Arc<AtomicBool>,
     system_suspended: Arc<AtomicBool>,
     allow_close: bool,
+    quit_requested_at: Option<Instant>,
     viewed_fan_mode: PowerMode,
     fan_curve: FanCurve,
     new_preset_name: String,
     draft_limits: BTreeMap<u32, u32>,
+    last_applied_custom_limits: Vec<(u32, u32)>,
     full_speed_prev_mode: Option<PowerMode>,
     full_speed_saved_custom_limits: Vec<(PowerLimitSpec, u32)>,
     diagnostic_text: String,
@@ -197,6 +267,9 @@ pub struct LenovoControlApp {
     show_custom_editor: bool,
     customize_dashboard: bool,
     show_specs_modal: bool,
+    prev_any_modal: bool,
+    modal_needs_initial_focus: bool,
+    last_modal_trigger_id: Option<egui::Id>,
     reveal_serial: bool,
     compat_banner_dismissed: bool,
     scroll_to_dc_rule: bool,
@@ -314,6 +387,9 @@ impl LenovoControlApp {
             smart_fn_lock::spawn_smart_fn_lock(config.smart_fn_lock, Arc::clone(&stop_flag));
         window_visible.store(!start_minimized, Ordering::SeqCst);
         let (tray_tx, tray_rx) = unbounded();
+        let (tray_cmd_tx, tray_cmd_rx) = unbounded();
+        let tray_wake_hwnd = Arc::new(Mutex::new(0isize));
+        let resume_gen = Arc::new(AtomicU64::new(0));
         let (refresh_tx, refresh_rx) = unbounded();
         let refresh_in_flight = Arc::new(AtomicBool::new(false));
         let (specs_tx, specs_rx) = unbounded();
@@ -327,8 +403,11 @@ impl LenovoControlApp {
         {
             let tx_upd = update_tx.clone();
             let ctx_upd = cc.egui_ctx.clone();
+            let vis_upd = Arc::clone(&window_visible);
+            let disp_upd = Arc::clone(&display_on);
+            let susp_upd = Arc::clone(&system_suspended);
             let stop_upd = Arc::clone(&stop_flag);
-            let _ = std::thread::Builder::new()
+            if let Err(err) = std::thread::Builder::new()
                 .name("lenovo-update-check-startup".into())
                 .spawn(move || {
                     for _ in 0..8 {
@@ -339,9 +418,12 @@ impl LenovoControlApp {
                     }
                     if let Ok(Some(info)) = updater::check_latest_release() {
                         let _ = tx_upd.send((0, UpdateState::Available(info), false));
-                        ctx_upd.request_repaint();
+                        request_repaint_if_active(&ctx_upd, &vis_upd, &disp_upd, &susp_upd);
                     }
-                });
+                })
+            {
+                tracing::warn!("Failed to spawn startup update check thread: {err}");
+            }
         }
         let dgpu_restarting = Arc::new(AtomicBool::new(false));
         let gpu_mode_switching = Arc::new(AtomicBool::new(false));
@@ -364,8 +446,11 @@ impl LenovoControlApp {
             let force_refresh_bg = Arc::clone(&dgpu_force_refresh);
             let dgpu_action_bg = dgpu_action_tx.clone();
             let stop_bg = Arc::clone(&stop_flag);
+            let vis_bg = Arc::clone(&window_visible);
+            let disp_bg = Arc::clone(&display_on);
+            let susp_bg = Arc::clone(&system_suspended);
             let ctx_bg = cc.egui_ctx.clone();
-            let _ = std::thread::Builder::new()
+            if let Err(err) = std::thread::Builder::new()
                 .name("lenovo-automation-worker".into())
                 .spawn(move || {
                     while !stop_bg.load(Ordering::Relaxed) {
@@ -392,6 +477,10 @@ impl LenovoControlApp {
                                         Arc::clone(&stop_bg),
                                         dgpu_action_bg.clone(),
                                         ctx_bg.clone(),
+                                        Arc::clone(&vis_bg),
+                                        Arc::clone(&disp_bg),
+                                        Arc::clone(&susp_bg),
+                                        None,
                                         false,
                                     );
                                 } else {
@@ -440,7 +529,7 @@ impl LenovoControlApp {
                                     summary,
                                     fallback_mode,
                                 });
-                                ctx_bg.request_repaint();
+                                request_repaint_if_active(&ctx_bg, &vis_bg, &disp_bg, &susp_bg);
                             }
                             Ok(HardwareEvent::PowerModeChanged(mode)) => {
                                 *power_mode_bg.write() = Some(mode);
@@ -448,20 +537,23 @@ impl LenovoControlApp {
                                 let _ = ui_evt_tx.send(UiHardwareNotification::Raw(
                                     HardwareEvent::PowerModeChanged(mode),
                                 ));
-                                ctx_bg.request_repaint();
+                                request_repaint_if_active(&ctx_bg, &vis_bg, &disp_bg, &susp_bg);
                             }
                             Ok(other) => {
                                 let _ = ui_evt_tx.send(UiHardwareNotification::Raw(other));
-                                ctx_bg.request_repaint();
+                                request_repaint_if_active(&ctx_bg, &vis_bg, &disp_bg, &susp_bg);
                             }
                             Err(RecvTimeoutError::Timeout) => {}
                             Err(RecvTimeoutError::Disconnected) => break,
                         }
                     }
-                });
+                })
+            {
+                tracing::warn!("Failed to spawn automation worker thread: {err}");
+            }
         }
 
-        let _tray_thread = spawn_tray_thread(TraySpawnConfig {
+        let tray_thread = match spawn_tray_thread(TraySpawnConfig {
             ctx: cc.egui_ctx.clone(),
             hw: Arc::clone(&hw),
             telemetry: Arc::clone(&telemetry),
@@ -472,15 +564,26 @@ impl LenovoControlApp {
             window_visible: Arc::clone(&window_visible),
             display_on: Arc::clone(&display_on),
             system_suspended: Arc::clone(&system_suspended),
+            resume_gen: Arc::clone(&resume_gen),
             dgpu_force_refresh: Arc::clone(&dgpu_force_refresh),
             stop_flag: Arc::clone(&stop_flag),
+            tray_wake_hwnd: Arc::clone(&tray_wake_hwnd),
+            cmd_rx: tray_cmd_rx,
             ui_tx: tray_tx,
             ai_wake: ai_engine.wake_sender(),
-        });
+        }) {
+            Ok(h) => Some(h),
+            Err(err) => {
+                tracing::warn!("Failed to spawn system tray thread: {err}");
+                None
+            }
+        };
 
         let mut draft_limits = BTreeMap::new();
+        let mut last_applied_custom_limits = Vec::with_capacity(snap.power_limits.len());
         for spec in &snap.power_limits {
             draft_limits.insert(spec.id, spec.current_value);
+            last_applied_custom_limits.push((spec.id, spec.current_value));
         }
 
         let viewed_fan_mode = snap.gamezone_state.power_mode.unwrap_or(PowerMode::Balanced);
@@ -511,6 +614,10 @@ impl LenovoControlApp {
                 Arc::clone(&stop_flag),
                 dgpu_action_tx.clone(),
                 cc.egui_ctx.clone(),
+                Arc::clone(&window_visible),
+                Arc::clone(&display_on),
+                Arc::clone(&system_suspended),
+                None,
                 false,
             );
         }
@@ -522,6 +629,8 @@ impl LenovoControlApp {
             hw,
             snap,
             telemetry,
+            cached_telemetry: TelemetryStore::default(),
+            cached_telemetry_gen: u64::MAX,
             telemetry_interval_ms,
             dgpu_force_refresh,
             dgpu_nvml_paused,
@@ -536,6 +645,9 @@ impl LenovoControlApp {
             shared_automation_cfg,
             shared_automation_caps,
             tray_rx,
+            tray_cmd_tx,
+            tray_wake_hwnd,
+            tray_thread,
             refresh_tx,
             refresh_rx,
             refresh_in_flight,
@@ -558,7 +670,6 @@ impl LenovoControlApp {
             services_rx,
             diag_expanded: false,
             dark_surface_applied: false,
-            pending_start_minimized: start_minimized,
             shared_power_mode,
             cool_shutdown_state,
             cool_shutdown_default_mins,
@@ -571,10 +682,12 @@ impl LenovoControlApp {
             display_on,
             system_suspended,
             allow_close: false,
+            quit_requested_at: None,
             viewed_fan_mode,
             fan_curve,
             new_preset_name: String::new(),
             draft_limits,
+            last_applied_custom_limits,
             full_speed_prev_mode: None,
             full_speed_saved_custom_limits: Vec::new(),
             diagnostic_text: String::new(),
@@ -582,6 +695,9 @@ impl LenovoControlApp {
             show_custom_editor: false,
             customize_dashboard: false,
             show_specs_modal: false,
+            prev_any_modal: false,
+            modal_needs_initial_focus: false,
+            last_modal_trigger_id: None,
             reveal_serial: false,
             compat_banner_dismissed: false,
             scroll_to_dc_rule: false,
@@ -631,6 +747,39 @@ impl LenovoControlApp {
         self.notify(msg, false);
     }
 
+    fn on_mode_transitioned(&mut self, mode: PowerMode, full_speed: bool) {
+        self.full_speed_prev_mode = None;
+        self.full_speed_saved_custom_limits.clear();
+        self.snap.gamezone_state.power_mode = Some(mode);
+        self.snap.gamezone_state.fan_full_speed = full_speed;
+        if !full_speed {
+            self.snap.gamezone_state.fan_cooling_boost = false;
+        }
+        self.viewed_fan_mode = mode;
+        *self.shared_power_mode.write() = Some(mode);
+        self.ai_engine.notify_state_changed();
+    }
+
+    fn is_custom_editor_dirty(&self) -> bool {
+        self.last_applied_custom_limits.iter().any(|(id, applied)| {
+            self.draft_limits
+                .get(id)
+                .is_some_and(|draft| draft != applied)
+        })
+    }
+
+    fn update_last_applied_limit(&mut self, id: u32, actual: u32) {
+        if let Some((_, slot)) = self
+            .last_applied_custom_limits
+            .iter_mut()
+            .find(|(lid, _)| *lid == id)
+        {
+            *slot = actual;
+        } else {
+            self.last_applied_custom_limits.push((id, actual));
+        }
+    }
+
     fn trigger_cool_shutdown_for(&mut self, minutes: u64) {
         let mins = minutes.clamp(1, 60);
         self.config.ui.cool_shutdown_minutes = mins;
@@ -643,17 +792,22 @@ impl LenovoControlApp {
             mins,
         );
         if !is_err {
-            self.snap.gamezone_state.fan_full_speed = true;
-            self.snap.gamezone_state.power_mode = Some(PowerMode::Custom);
-            self.viewed_fan_mode = PowerMode::Custom;
+            let mode = self
+                .shared_power_mode
+                .read()
+                .unwrap_or(PowerMode::Custom);
+            self.on_mode_transitioned(mode, true);
         }
         self.notify(msg, is_err);
     }
 
     fn stop_cool_shutdown(&mut self) {
-        let msg = cancel_cool_shutdown(&self.hw, &self.cool_shutdown_state);
-        self.snap.gamezone_state.fan_full_speed = false;
-        self.notify(msg, false);
+        let (msg, is_err) = cancel_cool_shutdown(&self.hw, &self.cool_shutdown_state);
+        if !is_err {
+            self.snap.gamezone_state.fan_full_speed = false;
+            self.snap.gamezone_state.fan_cooling_boost = false;
+        }
+        self.notify(msg, is_err);
     }
 
     fn kill_all_dgpu_apps(&mut self) {
@@ -744,13 +898,15 @@ impl LenovoControlApp {
         let force_ref = Arc::clone(&self.dgpu_force_refresh);
         let nvml_paused = Arc::clone(&self.dgpu_nvml_paused);
         let tx = self.dgpu_action_tx.clone();
+        let vis = Arc::clone(&self.window_visible);
+        let disp = Arc::clone(&self.display_on);
+        let susp = Arc::clone(&self.system_suspended);
         let ctx = ctx.clone();
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("lenovo-dgpu-restart".into())
             .spawn(move || {
-                // Release LenovoControl's own NVML handle cleanly before SetupAPI disable/enable
+                // Wait deterministically for telemetry NVML poll to drop its handle before SetupAPI disable/enable
                 let _pause = NvmlPauseGuard::acquire(nvml_paused, Arc::clone(&force_ref));
-                std::thread::sleep(Duration::from_millis(250));
 
                 let res = crate::hardware::dgpu::restart_nvidia_dgpu();
 
@@ -763,8 +919,17 @@ impl LenovoControlApp {
                         let _ = tx.send((err, true));
                     }
                 }
-                ctx.request_repaint();
-            });
+                request_repaint_if_active(&ctx, &vis, &disp, &susp);
+            })
+        {
+            self.dgpu_restarting.store(false, Ordering::Release);
+            let msg = if is_ro() {
+                format!("Nu s-a putut porni repornirea dGPU: {err}")
+            } else {
+                format!("Could not start dGPU restart: {err}")
+            };
+            self.notify(msg, true);
+        }
     }
 
     /// Switches between Hybrid / Hybrid-iGPU Only / Hybrid-Auto with full Lenovo Legion Toolkit
@@ -790,16 +955,18 @@ impl LenovoControlApp {
         let stop_flag = Arc::clone(&self.stop_flag);
         let toast_tx = self.dgpu_action_tx.clone();
         let mode_tx = self.gpu_mode_tx.clone();
+        let vis = Arc::clone(&self.window_visible);
+        let disp = Arc::clone(&self.display_on);
+        let susp = Arc::clone(&self.system_suspended);
         let ctx = ctx.clone();
 
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("lenovo-gpu-mode-switch".into())
             .spawn(move || {
-                // Pause telemetry NVML and drop any open handle BEFORE calling Lenovo BIOS WMI
+                // Pause telemetry NVML and wait deterministically for handle drop BEFORE Lenovo BIOS WMI
                 // so LenovoControl itself never vetoes Windows ACPI PCIe hot-eject!
-                let _pause =
+                let pause =
                     NvmlPauseGuard::acquire(Arc::clone(&nvml_paused), Arc::clone(&force_ref));
-                std::thread::sleep(Duration::from_millis(300));
 
                 let set_res = hw.set_gpu_mode(target);
                 switching.store(false, Ordering::Release);
@@ -821,7 +988,7 @@ impl LenovoControlApp {
                                 )
                             };
                             let _ = toast_tx.send((msg, false));
-                            // Spawn eject loop (which acquires its own NvmlPauseGuard before _pause drops)
+                            // Hand off our active NvmlPauseGuard so there is zero gap before eject retries
                             spawn_ensure_dgpu_ejected(
                                 hw,
                                 eject_gen,
@@ -832,6 +999,10 @@ impl LenovoControlApp {
                                 stop_flag,
                                 toast_tx,
                                 ctx.clone(),
+                                Arc::clone(&vis),
+                                Arc::clone(&disp),
+                                Arc::clone(&susp),
+                                Some(pause),
                                 true,
                             );
                         } else {
@@ -857,16 +1028,26 @@ impl LenovoControlApp {
                         }
                     }
                     Err(err) => {
+                        let friendly = friendly_hw_error(&err.to_string());
                         let msg = if is_ro() {
-                            format!("Eroare Mod GPU: {err}")
+                            format!("Eroare Mod GPU: {friendly}")
                         } else {
-                            format!("GPU Mode error: {err}")
+                            format!("GPU Mode error: {friendly}")
                         };
                         let _ = toast_tx.send((msg, true));
                     }
                 }
-                ctx.request_repaint();
-            });
+                request_repaint_if_active(&ctx, &vis, &disp, &susp);
+            })
+        {
+            self.gpu_mode_switching.store(false, Ordering::Release);
+            let msg = if is_ro() {
+                format!("Nu s-a putut porni schimbarea modului GPU: {err}")
+            } else {
+                format!("Could not start GPU mode switch: {err}")
+            };
+            self.notify(msg, true);
+        }
     }
 
     fn notify(&mut self, msg: impl Into<String>, is_err: bool) {
@@ -875,6 +1056,10 @@ impl LenovoControlApp {
             tracing::warn!("{m}");
         } else {
             tracing::info!("{m}");
+        }
+        // Skip queueing UI toasts while hidden in tray so stale messages never flash on reopen.
+        if !self.window_visible.load(Ordering::Relaxed) {
+            return;
         }
         let duration = if is_err {
             Duration::from_secs(8)
@@ -894,7 +1079,7 @@ impl LenovoControlApp {
     /// Loads real BIOS defaults for `Quiet`, `Balanced`, `Performance`, or `Default Custom`
     /// (both power/thermal limits from `LENOVO_CAPABILITY_DATA_01` and the 10-step fan curve
     /// from `LENOVO_FAN_TABLE_DATA`) into the Custom Mode draft editors.
-    fn load_bios_mode_into_custom(&mut self, mode: PowerMode) {
+    fn load_bios_mode_into_custom(&mut self, mode: PowerMode, from_fans: bool) {
         let mode_map = self.snap.bios_mode_presets.for_mode(mode);
         let mut loaded_limits = 0usize;
         for spec in &self.snap.power_limits {
@@ -915,26 +1100,31 @@ impl LenovoControlApp {
         self.fan_curve.sanitize_all();
         self.config.active_preset = None;
 
+        let apply_btn = if from_fans {
+            tr("'Apply Curve'", "'Aplică Curba în Custom Mode'")
+        } else {
+            tr("'Apply'", "'Aplică'")
+        };
         if mode == PowerMode::Custom {
             let msg = if is_ro() {
                 format!(
-                    "Încărcat Default Custom BIOS ({loaded_limits} limite + curbă ventilatoare) — apasă 'Aplică' sau salvează ca profil."
+                    "Încărcat Default Custom BIOS ({loaded_limits} limite + curbă ventilatoare) — apasă {apply_btn} sau salvează ca profil."
                 )
             } else {
                 format!(
-                    "Loaded BIOS Default Custom ({loaded_limits} limits + fan curve) — click 'Apply' or save as a profile."
+                    "Loaded BIOS Default Custom ({loaded_limits} limits + fan curve) — click {apply_btn} or save as a profile."
                 )
             };
             self.notify(msg, false);
         } else {
             let msg = if is_ro() {
                 format!(
-                    "Încărcat preset BIOS '{}' ({loaded_limits} limite + curbă ventilatoare) în Custom Mode — apasă 'Aplică' sau salvează ca profil.",
+                    "Încărcat preset BIOS '{}' ({loaded_limits} limite + curbă ventilatoare) în Custom Mode — apasă {apply_btn} sau salvează ca profil.",
                     mode.label()
                 )
             } else {
                 format!(
-                    "Loaded BIOS '{}' preset ({loaded_limits} limits + fan curve) into Custom Mode — click 'Apply' or save as a profile.",
+                    "Loaded BIOS '{}' preset ({loaded_limits} limits + fan curve) into Custom Mode — click {apply_btn} or save as a profile.",
                     mode.label()
                 )
             };
@@ -1134,10 +1324,12 @@ impl LenovoControlApp {
                         .power_limits
                         .iter()
                         .map(|spec| {
+                            // Restore last *applied* Custom limits (never unsaved draft_limits).
                             let val = self
-                                .draft_limits
-                                .get(&spec.id)
-                                .copied()
+                                .last_applied_custom_limits
+                                .iter()
+                                .find(|(id, _)| *id == spec.id)
+                                .map(|(_, v)| *v)
                                 .unwrap_or(spec.current_value);
                             (spec.clone(), val)
                         })
@@ -1160,10 +1352,7 @@ impl LenovoControlApp {
                     }
                     if res.full_speed {
                         if let Some(pm) = res.power_mode {
-                            self.snap.gamezone_state.power_mode = Some(pm);
-                            *self.shared_power_mode.write() = Some(pm);
-                            self.ai_engine.notify_state_changed();
-                            self.viewed_fan_mode = pm;
+                            self.on_mode_transitioned(pm, true);
                         }
                         if let Some(prev) = non_custom_mode {
                             if res.power_mode == Some(PowerMode::Custom) {
@@ -1171,12 +1360,12 @@ impl LenovoControlApp {
                                 self.full_speed_saved_custom_limits = saved_custom;
                                 let msg = if is_ro() {
                                     format!(
-                                        "Full Speed pornit (limite {} păstrate în modul Custom)",
+                                        "Full Speed pornit: mod Custom temporar cu limitele {} păstrate (revin automat la oprire).",
                                         prev.label()
                                     )
                                 } else {
                                     format!(
-                                        "Full Speed enabled ({} limits preserved in Custom mode)",
+                                        "Full Speed enabled: temporary Custom Mode with {} limits preserved (restored when disabled).",
                                         prev.label()
                                     )
                                 };
@@ -1186,14 +1375,23 @@ impl LenovoControlApp {
                         }
                         self.notify(tr("Full Speed enabled", "Full Speed pornit"), false);
                     } else {
-                        self.notify(tr("Full Speed disabled", "Full Speed oprit"), false);
+                        self.full_speed_prev_mode = None;
+                        self.full_speed_saved_custom_limits.clear();
+                        self.notify(
+                            tr(
+                                "BIOS did not confirm Full Speed (requires AC power and hardware support).",
+                                "BIOS nu a confirmat activarea Full Speed (necesită alimentare AC și suport hardware).",
+                            ),
+                            true,
+                        );
                     }
                 }
                 Err(e) => {
+                    let friendly = friendly_hw_error(&e.to_string());
                     let msg = if is_ro() {
-                        format!("Eroare Full Speed: {e}")
+                        format!("Eroare Full Speed: {friendly}")
                     } else {
-                        format!("Full Speed error: {e}")
+                        format!("Full Speed error: {friendly}")
                     };
                     self.notify(msg, true);
                 }
@@ -1214,12 +1412,12 @@ impl LenovoControlApp {
                         if let Some(s) = self.snap.power_limits.iter_mut().find(|s| s.id == *id) {
                             s.current_value = *actual;
                         }
+                        if res.power_mode == Some(PowerMode::Custom) {
+                            self.update_last_applied_limit(*id, *actual);
+                        }
                     }
                     if let Some(pm) = res.power_mode {
-                        self.snap.gamezone_state.power_mode = Some(pm);
-                        *self.shared_power_mode.write() = Some(pm);
-                        self.ai_engine.notify_state_changed();
-                        self.viewed_fan_mode = pm;
+                        self.on_mode_transitioned(pm, res.full_speed);
                     }
                     if let Some(prev) = restore_mode {
                         if res.power_mode == Some(prev) {
@@ -1237,10 +1435,11 @@ impl LenovoControlApp {
                 Err(e) => {
                     self.full_speed_prev_mode = restore_mode;
                     self.full_speed_saved_custom_limits = restore_custom;
+                    let friendly = friendly_hw_error(&e.to_string());
                     let msg = if is_ro() {
-                        format!("Eroare Full Speed: {e}")
+                        format!("Eroare Full Speed: {friendly}")
                     } else {
-                        format!("Full Speed error: {e}")
+                        format!("Full Speed error: {friendly}")
                     };
                     self.notify(msg, true);
                 }
@@ -1254,8 +1453,6 @@ impl LenovoControlApp {
         apply_fans: bool,
         fan_full_speed: Option<bool>,
     ) {
-        self.full_speed_prev_mode = None;
-        self.full_speed_saved_custom_limits.clear();
         let ladder = self.snap.bios_default_curve.rpm_points;
         let curve_ref = apply_fans.then_some(&self.fan_curve);
         match self
@@ -1266,10 +1463,8 @@ impl LenovoControlApp {
                 let applied_limits = res.applied_limits;
                 let final_fs = res.fan_full_speed;
                 let warnings = res.warnings;
-                self.snap.gamezone_state.power_mode = Some(PowerMode::Custom);
-                *self.shared_power_mode.write() = Some(PowerMode::Custom);
-                self.ai_engine.notify_state_changed();
-                self.viewed_fan_mode = PowerMode::Custom;
+                let next_fs = final_fs.unwrap_or(self.snap.gamezone_state.fan_full_speed);
+                self.on_mode_transitioned(PowerMode::Custom, next_fs);
 
                 let ok_count = applied_limits.len();
                 for (id, actual) in applied_limits {
@@ -1277,15 +1472,14 @@ impl LenovoControlApp {
                         s.current_value = actual;
                     }
                     self.draft_limits.insert(id, actual);
+                    self.update_last_applied_limit(id, actual);
                 }
-                if apply_fans {
+                let fan_curve_warned = warnings.iter().any(|w| {
+                    let low = w.to_ascii_lowercase();
+                    low.contains("curb") || low.contains("fan curve") || low.contains("fan table")
+                });
+                if apply_fans && !fan_curve_warned {
                     self.snap.active_fan_curve = self.fan_curve.clone();
-                }
-                if let Some(fs) = final_fs {
-                    self.snap.gamezone_state.fan_full_speed = fs;
-                    if !fs {
-                        self.snap.gamezone_state.fan_cooling_boost = false;
-                    }
                 }
 
                 let summary = match (ok_count > 0, apply_fans) {
@@ -1323,10 +1517,11 @@ impl LenovoControlApp {
                 }
             }
             Err(e) => {
+                let friendly = friendly_hw_error(&e.to_string());
                 let msg = if is_ro() {
-                    format!("Eroare aplicare profil Custom: {e}")
+                    format!("Eroare aplicare profil Custom: {friendly}")
                 } else {
-                    format!("Custom profile apply error: {e}")
+                    format!("Custom profile apply error: {friendly}")
                 };
                 self.notify(msg, true);
             }
@@ -1343,6 +1538,15 @@ impl LenovoControlApp {
                 self.viewed_fan_mode = m;
             }
         }
+        let is_custom = self.snap.gamezone_state.power_mode == Some(PowerMode::Custom);
+        if is_custom || self.last_applied_custom_limits.is_empty() {
+            self.last_applied_custom_limits = self
+                .snap
+                .power_limits
+                .iter()
+                .map(|s| (s.id, s.current_value))
+                .collect();
+        }
         for spec in &self.snap.power_limits {
             // Preserve user draft_limits across background refreshes so switching between
             // Custom Mode Editor and Fans never silently wipes unsaved slider changes.
@@ -1354,58 +1558,94 @@ impl LenovoControlApp {
 
     /// Triggers a non-blocking hardware refresh on a short background thread so reopening the
     /// window from System Tray paints the dark frame immediately (<2ms) without freezing/flickering.
-    fn request_async_refresh(&self, ctx: &egui::Context) {
+    fn request_async_refresh(&mut self, ctx: &egui::Context) {
         if self.refresh_in_flight.swap(true, Ordering::AcqRel) {
             return;
         }
         let hw = Arc::clone(&self.hw);
         let tx = self.refresh_tx.clone();
         let flag = Arc::clone(&self.refresh_in_flight);
+        let vis = Arc::clone(&self.window_visible);
+        let disp = Arc::clone(&self.display_on);
+        let susp = Arc::clone(&self.system_suspended);
         let ctx = ctx.clone();
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("lenovo-hw-refresh".into())
             .spawn(move || {
                 let snap = hw.refresh_all();
                 let _ = tx.send(snap);
                 flag.store(false, Ordering::Release);
-                ctx.request_repaint();
-            });
+                request_repaint_if_active(&ctx, &vis, &disp, &susp);
+            })
+        {
+            self.refresh_in_flight.store(false, Ordering::Release);
+            let msg = if is_ro() {
+                format!("Nu s-a putut porni reîmprospătarea hardware: {err}")
+            } else {
+                format!("Could not start hardware refresh: {err}")
+            };
+            self.notify(msg, true);
+        }
     }
 
-    fn request_async_specs(&self, ctx: &egui::Context) {
+    fn request_async_specs(&mut self, ctx: &egui::Context) {
         if self.specs_loading.swap(true, Ordering::AcqRel) {
             return;
         }
         let hw = Arc::clone(&self.hw);
         let tx = self.specs_tx.clone();
         let flag = Arc::clone(&self.specs_loading);
+        let vis = Arc::clone(&self.window_visible);
+        let disp = Arc::clone(&self.display_on);
+        let susp = Arc::clone(&self.system_suspended);
         let ctx = ctx.clone();
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("lenovo-specs-load".into())
             .spawn(move || {
                 let specs = hw.read_system_specs();
                 let _ = tx.send(specs);
                 flag.store(false, Ordering::Release);
-                ctx.request_repaint();
-            });
+                request_repaint_if_active(&ctx, &vis, &disp, &susp);
+            })
+        {
+            self.specs_loading.store(false, Ordering::Release);
+            let msg = if is_ro() {
+                format!("Nu s-a putut porni citirea specificațiilor: {err}")
+            } else {
+                format!("Could not start system specs load: {err}")
+            };
+            self.notify(msg, true);
+        }
     }
 
-    fn request_async_diagnostic(&self, ctx: &egui::Context) {
+    fn request_async_diagnostic(&mut self, ctx: &egui::Context) {
         if self.diag_loading.swap(true, Ordering::AcqRel) {
             return;
         }
         let hw = Arc::clone(&self.hw);
         let tx = self.diag_tx.clone();
         let flag = Arc::clone(&self.diag_loading);
+        let vis = Arc::clone(&self.window_visible);
+        let disp = Arc::clone(&self.display_on);
+        let susp = Arc::clone(&self.system_suspended);
         let ctx = ctx.clone();
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("lenovo-diag-probe".into())
             .spawn(move || {
                 let report = hw.build_probe_report();
                 let _ = tx.send(report);
                 flag.store(false, Ordering::Release);
-                ctx.request_repaint();
-            });
+                request_repaint_if_active(&ctx, &vis, &disp, &susp);
+            })
+        {
+            self.diag_loading.store(false, Ordering::Release);
+            let msg = if is_ro() {
+                format!("Nu s-a putut porni raportul de diagnostic: {err}")
+            } else {
+                format!("Could not start diagnostic probe: {err}")
+            };
+            self.notify(msg, true);
+        }
     }
 
     fn request_async_services(&mut self, ctx: &egui::Context) {
@@ -1415,14 +1655,27 @@ impl LenovoControlApp {
         self.services_state.loading = true;
         self.services_state.error = None;
         let tx = self.services_tx.clone();
+        let vis = Arc::clone(&self.window_visible);
+        let disp = Arc::clone(&self.display_on);
+        let susp = Arc::clone(&self.system_suspended);
         let ctx_c = ctx.clone();
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("lenovo-services-query".into())
             .spawn(move || {
                 let res = services::query_all_services();
                 let _ = tx.send(ServicesEvent::Refreshed(res));
-                ctx_c.request_repaint();
-            });
+                request_repaint_if_active(&ctx_c, &vis, &disp, &susp);
+            })
+        {
+            self.services_state.loading = false;
+            self.services_state.error = Some(err.to_string());
+            let msg = if is_ro() {
+                format!("Nu s-a putut porni interogarea serviciilor: {err}")
+            } else {
+                format!("Could not start services query: {err}")
+            };
+            self.notify(msg, true);
+        }
     }
 
     fn toggle_managed_service(&mut self, id: ManagedServiceId, enable: bool, ctx: &egui::Context) {
@@ -1431,8 +1684,11 @@ impl LenovoControlApp {
         }
         self.services_state.busy.insert(id);
         let tx = self.services_tx.clone();
+        let vis = Arc::clone(&self.window_visible);
+        let disp = Arc::clone(&self.display_on);
+        let susp = Arc::clone(&self.system_suspended);
         let ctx_c = ctx.clone();
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("lenovo-services-toggle".into())
             .spawn(move || {
                 let result = if enable {
@@ -1441,8 +1697,12 @@ impl LenovoControlApp {
                     services::disable_and_stop(id)
                 };
                 let _ = tx.send(ServicesEvent::Toggled { id, result });
-                ctx_c.request_repaint();
-            });
+                request_repaint_if_active(&ctx_c, &vis, &disp, &susp);
+            })
+        {
+            self.services_state.busy.remove(&id);
+            self.notify(format!("{}: {err}", id.display_name()), true);
+        }
     }
 
     fn start_update_check(&mut self, ctx: &egui::Context) {
@@ -1456,8 +1716,11 @@ impl LenovoControlApp {
         let gen = self.update_gen;
         self.update_state = UpdateState::Checking;
         let tx = self.update_tx.clone();
+        let vis = Arc::clone(&self.window_visible);
+        let disp = Arc::clone(&self.display_on);
+        let susp = Arc::clone(&self.system_suspended);
         let ctx_c = ctx.clone();
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("lenovo-update-check-manual".into())
             .spawn(move || {
                 let state = match updater::check_latest_release() {
@@ -1471,8 +1734,23 @@ impl LenovoControlApp {
                     },
                 };
                 let _ = tx.send((gen, state, true));
-                ctx_c.request_repaint();
-            });
+                request_repaint_if_active(&ctx_c, &vis, &disp, &susp);
+            })
+        {
+            let message = err.to_string();
+            self.update_state = UpdateState::Error {
+                message: message.clone(),
+                fallback_url: Some(
+                    "https://github.com/MarcoMihalca/LenovoControl/releases/latest".into(),
+                ),
+            };
+            let msg = if is_ro() {
+                format!("Nu s-a putut porni verificarea actualizărilor: {message}")
+            } else {
+                format!("Could not start update check: {message}")
+            };
+            self.notify(msg, true);
+        }
     }
 
     fn start_update_download(&mut self, info: ReleaseInfo, ctx: &egui::Context) {
@@ -1490,29 +1768,45 @@ impl LenovoControlApp {
         self.update_gen = self.update_gen.wrapping_add(1).max(1);
         let gen = self.update_gen;
         self.update_banner_dismissed = false;
+        let info_fallback = info.clone();
         self.update_state = UpdateState::Downloading {
             info: info.clone(),
             downloaded: 0,
             total: None,
         };
         let tx = self.update_tx.clone();
+        let vis = Arc::clone(&self.window_visible);
+        let disp = Arc::clone(&self.display_on);
+        let susp = Arc::clone(&self.system_suspended);
         let ctx_c = ctx.clone();
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("lenovo-update-download".into())
             .spawn(move || {
                 let tx_prog = tx.clone();
                 let ctx_prog = ctx_c.clone();
+                let vis_prog = Arc::clone(&vis);
+                let disp_prog = Arc::clone(&disp);
+                let susp_prog = Arc::clone(&susp);
                 let final_state = updater::download_and_verify_release(&info, &cancel, move |st| {
                     let _ = tx_prog.send((gen, st, false));
-                    ctx_prog.request_repaint();
+                    request_repaint_if_active(&ctx_prog, &vis_prog, &disp_prog, &susp_prog);
                 });
                 let notify_user = matches!(
                     final_state,
                     UpdateState::ReadyToInstall { .. } | UpdateState::Error { .. }
                 );
                 let _ = tx.send((gen, final_state, notify_user));
-                ctx_c.request_repaint();
-            });
+                request_repaint_if_active(&ctx_c, &vis, &disp, &susp);
+            })
+        {
+            self.update_state = UpdateState::Available(info_fallback);
+            let msg = if is_ro() {
+                format!("Nu s-a putut porni descărcarea actualizării: {err}")
+            } else {
+                format!("Could not start update download: {err}")
+            };
+            self.notify(msg, true);
+        }
     }
 
     fn cancel_update_download(&mut self) {
@@ -1539,7 +1833,9 @@ impl LenovoControlApp {
                 self.update_state = UpdateState::Applying;
                 self.update_cancel.store(true, Ordering::Relaxed);
                 self.allow_close = true;
-                self.stop_flag.store(true, Ordering::Relaxed);
+                self.stop_flag.store(true, Ordering::SeqCst);
+                self.smart_fn_lock.request_stop();
+                self.ai_engine.notify_state_changed();
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
             Err(message) => {
@@ -1658,16 +1954,17 @@ impl LenovoControlApp {
             return;
         };
         match config_io::export_profiles_to_path(presets, &path) {
-            Ok(()) => self.notify(
-                if is_ro() {
-                    format!("Exportate {} profiluri cu succes.", presets.len())
-                } else if presets.len() == 1 {
-                    "Exported 1 profile successfully.".into()
+            Ok(()) => {
+                let count = presets.len();
+                let noun = tr_plural(count, "profile", "profiles", "profil", "profiluri");
+                let verb = tr_plural(count, "Exported", "Exported", "Exportat", "Exportate");
+                let msg = if is_ro() {
+                    format!("{verb} {count} {noun} cu succes.")
                 } else {
-                    format!("Exported {} profiles successfully.", presets.len())
-                },
-                false,
-            ),
+                    format!("{verb} {count} {noun} successfully.")
+                };
+                self.notify(msg, false);
+            }
             Err(e) => self.notify(e, true),
         }
     }
@@ -1686,33 +1983,44 @@ impl LenovoControlApp {
                 let report = config_io::merge_profiles_into(&mut self.config, incoming);
                 let _ = self.config.save();
                 let total = report.added + report.updated;
-                let msg = if is_ro() {
-                    format!(
-                        "Importate {total} profiluri ({} adăugate, {} actualizate).",
-                        report.added, report.updated
-                    )
-                } else {
-                    format!(
-                        "Imported {total} profile(s) ({} added, {} updated).",
-                        report.added, report.updated
-                    )
-                };
+                let noun = tr_plural(total, "profile", "profiles", "profil", "profiluri");
+                let imp_v = tr_plural(total, "Imported", "Imported", "Importat", "Importate");
+                let add_v = tr_plural(report.added, "added", "added", "adăugat", "adăugate");
+                let upd_v = tr_plural(report.updated, "updated", "updated", "actualizat", "actualizate");
+                let msg = format!(
+                    "{imp_v} {total} {noun} ({} {add_v}, {} {upd_v}).",
+                    report.added, report.updated
+                );
                 self.notify(msg, false);
             }
             Err(e) => self.notify(e, true),
         }
     }
 
-    fn hide_to_tray(&mut self) {
+    fn hide_to_tray(&mut self, _ctx: &egui::Context) {
         self.window_visible.store(false, Ordering::SeqCst);
         self.telemetry_interval_ms
             .store(self.config.ui.tray_telemetry_interval_ms, Ordering::Relaxed);
-        // Hide directly on the owning GUI thread via Win32 SW_HIDE (never queues stale
-        // ViewportCommand::Visible(false) that could fire on the next reopen and cause flicker).
-        if let Some(hwnd) = find_main_window_hwnd() {
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
+        self.status_toast = None;
+        if !self.config.ui.tray_hint_shown {
+            self.config.ui.tray_hint_shown = true;
+            if let Err(e) = self.config.save() {
+                tracing::warn!("Could not persist tray_hint_shown: {e}");
             }
+            let _ = self.tray_cmd_tx.try_send(TrayCommand::ShowBalloon {
+                title: "LenovoControl".to_string(),
+                body: tr(
+                    "Still running in the system tray. Click the icon to reopen, or right-click to quit.",
+                    "Rulează în continuare în system tray. Click pe pictogramă pentru a redeschide, sau click dreapta pentru ieșire.",
+                )
+                .to_string(),
+            });
+        }
+        // Keep IsWindowVisible TRUE while cloaked so Windows keeps delivering WM_PAINT and
+        // winit 0.30 / eframe 0.31 cleanly enters ControlFlow::Wait (0% CPU) instead of
+        // spinning forever on RDW_INTERNALPAINT after WM_KILLFOCUS.
+        if let Some(hwnd) = find_main_window_hwnd() {
+            hide_window_cloaked(hwnd);
         }
     }
 
@@ -1880,8 +2188,10 @@ impl LenovoControlApp {
                 } => {
                     self.snap.on_ac = on_ac;
                     if let Some(actual) = fallback_mode {
-                        self.snap.gamezone_state.power_mode = Some(actual);
-                        self.viewed_fan_mode = actual;
+                        self.on_mode_transitioned(actual, false);
+                    } else if !on_ac {
+                        self.full_speed_prev_mode = None;
+                        self.full_speed_saved_custom_limits.clear();
                     }
                     if let Some(summary) = summary {
                         if summary.errors.is_empty() {
@@ -1920,15 +2230,12 @@ impl LenovoControlApp {
                 }
                 UiHardwareNotification::Raw(evt) => match evt {
                     HardwareEvent::PowerModeChanged(mode) => {
-                        self.full_speed_prev_mode = None;
-                        self.full_speed_saved_custom_limits.clear();
-                        if mode != PowerMode::Custom {
-                            self.snap.gamezone_state.fan_full_speed = false;
-                        }
-                        self.snap.gamezone_state.power_mode = Some(mode);
-                        self.viewed_fan_mode = mode;
-                        *self.shared_power_mode.write() = Some(mode);
-                        self.ai_engine.notify_state_changed();
+                        let fs = if mode == PowerMode::Custom {
+                            self.snap.gamezone_state.fan_full_speed
+                        } else {
+                            false
+                        };
+                        self.on_mode_transitioned(mode, fs);
                         let msg = if is_ro() {
                             format!("Fn+Q detectat → {}", mode.label())
                         } else {
@@ -1984,6 +2291,7 @@ impl LenovoControlApp {
         }
 
         // 2. Notifications from the dedicated System Tray thread
+        let mut tray_visibility_changed = false;
         while let Ok(notif) = self.tray_rx.try_recv() {
             match notif {
                 TrayUiNotification::RefreshHardware => self.request_async_refresh(ctx),
@@ -2002,21 +2310,60 @@ impl LenovoControlApp {
                         self.request_async_refresh(ctx);
                     }
                 }
+                TrayUiNotification::ShowRequested => {
+                    self.window_visible.store(true, Ordering::SeqCst);
+                    if let Some(hwnd) = find_main_window_hwnd() {
+                        show_window_on_gui_thread(hwnd);
+                    }
+                    tray_visibility_changed = true;
+                    self.request_async_refresh(ctx);
+                }
+                TrayUiNotification::HideRequested => {
+                    self.hide_to_tray(ctx);
+                    tray_visibility_changed = true;
+                }
+                TrayUiNotification::QuitRequested => {
+                    self.quit_requested_at.get_or_insert_with(Instant::now);
+                    self.stop_flag.store(true, Ordering::SeqCst);
+                    self.update_cancel.store(true, Ordering::Relaxed);
+                    self.smart_fn_lock.request_stop();
+                    self.ai_engine.notify_state_changed();
+                }
+                TrayUiNotification::ToggleFullSpeedRequested => {
+                    let live_full = self
+                        .hw
+                        .get_fan_full_speed()
+                        .unwrap_or(self.snap.gamezone_state.fan_full_speed);
+                    self.toggle_fan_full_speed(!live_full);
+                }
+                TrayUiNotification::PowerModeChanged(mode) => {
+                    let fs = if mode == PowerMode::Custom {
+                        self.snap.gamezone_state.fan_full_speed
+                    } else {
+                        false
+                    };
+                    self.on_mode_transitioned(mode, fs);
+                }
+                TrayUiNotification::CoolShutdownStarted(mode) => {
+                    self.on_mode_transitioned(mode, true);
+                }
                 TrayUiNotification::Toast { message, is_err } => self.notify(message, is_err),
                 TrayUiNotification::VisibilityChanged(visible) => {
-                    if visible {
-                        self.telemetry_interval_ms
-                            .store(self.config.ui.telemetry_interval_ms, Ordering::Relaxed);
+                    tray_visibility_changed = true;
+                    if visible && self.window_visible.load(Ordering::SeqCst) {
                         self.request_async_refresh(ctx);
-                    } else {
-                        self.telemetry_interval_ms
-                            .store(self.config.ui.tray_telemetry_interval_ms, Ordering::Relaxed);
                     }
                 }
             }
         }
-
-        *self.shared_power_mode.write() = self.snap.gamezone_state.power_mode;
+        if tray_visibility_changed {
+            let interval = if self.window_visible.load(Ordering::SeqCst) {
+                self.config.ui.telemetry_interval_ms
+            } else {
+                self.config.ui.tray_telemetry_interval_ms
+            };
+            self.telemetry_interval_ms.store(interval, Ordering::Relaxed);
+        }
     }
 }
 
@@ -2092,9 +2439,12 @@ fn sidebar_nav_item(ui: &mut Ui, icon: IconKind, label: &str, selected: bool) ->
         );
     }
 
+    let lbl_owned = label.to_owned();
+    response.widget_info(move || {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &lbl_owned)
+    });
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
-
 fn sidebar_action_row(
     ui: &mut Ui,
     icon: IconKind,
@@ -2165,6 +2515,10 @@ fn sidebar_action_row(
         );
     }
 
+    let lbl_owned = label.to_owned();
+    response.widget_info(move || {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &lbl_owned)
+    });
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -2251,6 +2605,10 @@ fn sidebar_lang_pill(ui: &mut Ui, current: Language) -> egui::Response {
         }
     }
 
+    let lang_a11y = format!("{} ({})", tr("Switch language", "Schimbă limba"), current.short_code());
+    response.widget_info(move || {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &lang_a11y)
+    });
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tr(
@@ -2267,14 +2625,19 @@ impl eframe::App for LenovoControlApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.ensure_dark_win32_surface();
 
-        // eframe 0.31 unconditionally calls window.set_visible(true) inside
-        // epi_integration::post_rendering() on Frame 1 right BEFORE flushing viewport commands.
-        // Cloak keeps Frame 1 100% invisible & off-taskbar, and emitting Visible(false) here
-        // guarantees eframe consumes it immediately at the end of Frame 1 and stays hidden in Tray.
-        if self.pending_start_minimized {
-            self.pending_start_minimized = false;
-            self.window_visible.store(false, Ordering::SeqCst);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        self.process_background_events(ctx);
+
+        // Clean tray-requested shutdown: defer ViewportCommand::Close briefly while dGPU SetupAPI
+        // restart is active (bounded at 4s) so we never leave the NVIDIA adapter disabled.
+        if let Some(started) = self.quit_requested_at {
+            if !self.dgpu_restarting.load(Ordering::Acquire)
+                || started.elapsed() >= Duration::from_secs(4)
+            {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
             return;
         }
 
@@ -2284,12 +2647,10 @@ impl eframe::App for LenovoControlApp {
             && self.config.ui.close_to_tray
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.hide_to_tray();
+            self.hide_to_tray(ctx);
         }
 
-        self.process_background_events(ctx);
-
-        // Auto-heal visibility flag if OS restored the window (e.g. single-instance relaunch / Alt+Tab)
+        // Auto-heal visibility flag if OS restored/uncloaked the window (e.g. single-instance relaunch)
         let os_hwnd = find_main_window_hwnd();
         if !self.window_visible.load(Ordering::SeqCst) {
             let os_shown = os_hwnd.is_some_and(is_window_shown_on_os);
@@ -2302,33 +2663,49 @@ impl eframe::App for LenovoControlApp {
                     .store(self.config.ui.telemetry_interval_ms, Ordering::Relaxed);
                 self.request_async_refresh(ctx);
             } else {
-                // Guard against unthrottled eframe/glow redraw loops while hidden in tray
-                // (window.is_minimized() is false for SW_HIDE).
-                std::thread::sleep(Duration::from_millis(50));
                 return;
             }
         }
 
-        // Guard against OpenGL VSync-loss CPU spins when displays are off (Modern Standby),
-        // the system is suspending, or the window is minimized to the taskbar.
-        if !self.display_on.load(Ordering::Relaxed) || self.system_suspended.load(Ordering::Relaxed)
+        // Skip rendering while displays are off (Modern Standby), suspending, or minimized.
+        if !self.display_on.load(Ordering::Relaxed)
+            || self.system_suspended.load(Ordering::Relaxed)
+            || os_hwnd.is_some_and(is_window_iconic)
         {
-            std::thread::sleep(Duration::from_millis(100));
-            return;
-        }
-        if os_hwnd.is_some_and(is_window_iconic) {
-            std::thread::sleep(Duration::from_millis(50));
             return;
         }
 
         ctx.request_repaint_after(Duration::from_millis(500));
 
-        let tel_snapshot = self.telemetry.read().clone();
+        {
+            let guard = self.telemetry.read();
+            if guard.generation != self.cached_telemetry_gen {
+                self.cached_telemetry = guard.clone();
+                self.cached_telemetry_gen = guard.generation;
+            }
+        }
+        let tel_snapshot = self.cached_telemetry.clone();
         let live_on_ac = if tel_snapshot.history.is_empty() {
             self.snap.on_ac
         } else {
             tel_snapshot.latest.battery.on_ac
         };
+
+        // Compute modal state before rendering background panels so Tab focus stays contained
+        // inside any open modal and returns to the triggering control on close.
+        let any_modal_open = self.pending_gpu_reboot_mode.is_some()
+            || self.show_custom_editor
+            || self.show_specs_modal;
+        if any_modal_open && !self.prev_any_modal {
+            self.last_modal_trigger_id = ctx.memory(|m| m.focused());
+            self.modal_needs_initial_focus = true;
+        } else if !any_modal_open && self.prev_any_modal {
+            self.modal_needs_initial_focus = false;
+            if let Some(id) = self.last_modal_trigger_id.take() {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+        }
+        self.prev_any_modal = any_modal_open;
 
         // Left Navigation Rail (right-edge divider only, no 4-sided border)
         let side_resp = egui::SidePanel::left("lenovo_sidebar")
@@ -2340,6 +2717,9 @@ impl eframe::App for LenovoControlApp {
                     .inner_margin(Margin::symmetric(12, 12)),
             )
             .show(ctx, |ui| {
+                if any_modal_open {
+                    ui.disable();
+                }
                 ui.spacing_mut().item_spacing.y = 5.0;
                 // Clickable top-left device header (opens full Hardware Specs popup)
                 let mode_accent = self
@@ -2444,6 +2824,18 @@ impl eframe::App for LenovoControlApp {
                 let header_click = ui
                     .interact(header_frame.response.rect, header_id, Sense::click())
                     .on_hover_text(header_hover);
+                let header_a11y = if self.snap.machine.model_name.trim().is_empty() {
+                    tr("System Specs", "Specificații sistem").to_string()
+                } else {
+                    format!(
+                        "{} — {}",
+                        self.snap.machine.model_name.trim(),
+                        tr("System Specs", "Specificații sistem")
+                    )
+                };
+                header_click.widget_info(move || {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &header_a11y)
+                });
                 if header_click.has_focus() {
                     ui.painter().rect_stroke(
                         header_frame.response.rect.expand(1.5),
@@ -2534,12 +2926,58 @@ impl eframe::App for LenovoControlApp {
                 );
                 let mut active_nav_rect: Option<Rect> = None;
                 for (tab, icon, label, shortcut) in nav_items {
+                    let tip = if tab == Tab::Settings && has_update_dot {
+                        format!(
+                            "{label} ({shortcut}) · {}",
+                            tr("Update available", "Actualizare disponibilă")
+                        )
+                    } else {
+                        format!("{label} ({shortcut})")
+                    };
                     let resp = sidebar_nav_item(ui, icon, label, self.tab == tab)
-                        .on_hover_text(format!("{label} ({shortcut})"));
+                        .on_hover_text(tip);
                     if tab == Tab::Settings && has_update_dot && ui.is_rect_visible(resp.rect) {
-                        ui.painter().circle_filled(
-                            Pos2::new(resp.rect.right() - 12.0, resp.rect.center().y),
-                            3.0,
+                        let pill_lbl = tr("Update", "Nou");
+                        let galley = ui.painter().layout_no_wrap(
+                            pill_lbl.to_owned(),
+                            FontId::new(9.5, font_semibold()),
+                            ACCENT_OK,
+                        );
+                        let pill_w = galley.size().x + 10.0;
+                        let pill_rect = Rect::from_center_size(
+                            Pos2::new(resp.rect.right() - 6.0 - pill_w * 0.5, resp.rect.center().y),
+                            Vec2::new(pill_w, 16.0),
+                        );
+                        ui.painter().rect_filled(
+                            pill_rect,
+                            CornerRadius::same(8),
+                            Color32::from_rgba_unmultiplied(
+                                ACCENT_OK.r(),
+                                ACCENT_OK.g(),
+                                ACCENT_OK.b(),
+                                32,
+                            ),
+                        );
+                        ui.painter().rect_stroke(
+                            pill_rect,
+                            CornerRadius::same(8),
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    ACCENT_OK.r(),
+                                    ACCENT_OK.g(),
+                                    ACCENT_OK.b(),
+                                    145,
+                                ),
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().galley(
+                            Pos2::new(
+                                pill_rect.center().x - galley.size().x * 0.5,
+                                optical_galley_y(&galley, pill_rect.center().y),
+                            ),
+                            galley,
                             ACCENT_OK,
                         );
                     }
@@ -2588,7 +3026,7 @@ impl eframe::App for LenovoControlApp {
                     )
                     .clicked()
                     {
-                        self.hide_to_tray();
+                        self.hide_to_tray(ctx);
                     }
                     ui.add_space(2.0);
                     if sidebar_action_row(
@@ -2713,6 +3151,9 @@ impl eframe::App for LenovoControlApp {
                     .inner_margin(Margin::symmetric(20, 16)),
             )
             .show(ctx, |ui| {
+                if any_modal_open {
+                    ui.disable();
+                }
                 // Non-elevated UAC warning banner
                 if !self.snap.is_elevated {
                     Frame::new()
@@ -2763,7 +3204,9 @@ impl eframe::App for LenovoControlApp {
                                             && relaunch_as_admin()
                                         {
                                             self.allow_close = true;
-                                            self.stop_flag.store(true, Ordering::Relaxed);
+                                            self.stop_flag.store(true, Ordering::SeqCst);
+                                            self.smart_fn_lock.request_stop();
+                                            self.ai_engine.notify_state_changed();
                                             ctx.send_viewport_cmd(ViewportCommand::Close);
                                         }
                                     },
@@ -3182,15 +3625,12 @@ impl eframe::App for LenovoControlApp {
                                     DashboardAction::SetPowerMode(m) => {
                                         match self.hw.set_power_mode(m) {
                                             Ok(actual) => {
-                                                self.full_speed_prev_mode = None;
-                                                self.full_speed_saved_custom_limits.clear();
-                                                if actual != PowerMode::Custom {
-                                                    self.snap.gamezone_state.fan_full_speed = false;
-                                                }
-                                                self.snap.gamezone_state.power_mode = Some(actual);
-                                                self.viewed_fan_mode = actual;
-                                                *self.shared_power_mode.write() = Some(actual);
-                                                self.ai_engine.notify_state_changed();
+                                                let fs = if actual == PowerMode::Custom {
+                                                    self.snap.gamezone_state.fan_full_speed
+                                                } else {
+                                                    false
+                                                };
+                                                self.on_mode_transitioned(actual, fs);
                                                 if actual != m {
                                                     let msg = if is_ro() {
                                                         format!(
@@ -3208,16 +3648,21 @@ impl eframe::App for LenovoControlApp {
                                                     self.notify(msg, true);
                                                 } else {
                                                     self.notify(
-                                                        format!("Power Mode → {}", actual.label()),
+                                                        format!(
+                                                            "{} → {}",
+                                                            tr("Power Mode", "Mod Putere"),
+                                                            actual.label()
+                                                        ),
                                                         false,
                                                     );
                                                 }
                                             }
                                             Err(e) => {
+                                                let friendly = friendly_hw_error(&e.to_string());
                                                 let msg = if is_ro() {
-                                                    format!("Eroare Power Mode: {e}")
+                                                    format!("Eroare Mod Putere: {friendly}")
                                                 } else {
-                                                    format!("Power Mode error: {e}")
+                                                    format!("Power Mode error: {friendly}")
                                                 };
                                                 self.notify(msg, true);
                                             }
@@ -3274,10 +3719,11 @@ impl eframe::App for LenovoControlApp {
                                                 self.notify(msg, false);
                                             }
                                             Err(e) => {
+                                                let friendly = friendly_hw_error(&e.to_string());
                                                 let msg = if is_ro() {
-                                                    format!("Eroare Baterie: {e}")
+                                                    format!("Eroare Baterie: {friendly}")
                                                 } else {
-                                                    format!("Battery error: {e}")
+                                                    format!("Battery error: {friendly}")
                                                 };
                                                 self.notify(msg, true);
                                             }
@@ -3304,10 +3750,11 @@ impl eframe::App for LenovoControlApp {
                                                 );
                                             }
                                             Err(e) => {
+                                                let friendly = friendly_hw_error(&e.to_string());
                                                 let msg = if is_ro() {
-                                                    format!("Eroare Încărcare de Noapte: {e}")
+                                                    format!("Eroare Încărcare de Noapte: {friendly}")
                                                 } else {
-                                                    format!("Overnight Charging error: {e}")
+                                                    format!("Overnight Charging error: {friendly}")
                                                 };
                                                 self.notify(msg, true);
                                             }
@@ -3337,15 +3784,19 @@ impl eframe::App for LenovoControlApp {
                                             Ok(()) => {
                                                 self.snap.display.current_hz = hz;
                                                 self.notify(
-                                                    format!("Refresh Rate → {hz} Hz"),
+                                                    format!(
+                                                        "{} → {hz} Hz",
+                                                        tr("Refresh Rate", "Rată refresh")
+                                                    ),
                                                     false,
                                                 );
                                             }
                                             Err(e) => {
+                                                let friendly = friendly_hw_error(&e.to_string());
                                                 let msg = if is_ro() {
-                                                    format!("Eroare Refresh Rate: {e}")
+                                                    format!("Eroare Rată refresh: {friendly}")
                                                 } else {
-                                                    format!("Refresh Rate error: {e}")
+                                                    format!("Refresh Rate error: {friendly}")
                                                 };
                                                 self.notify(msg, true);
                                             }
@@ -3365,10 +3816,11 @@ impl eframe::App for LenovoControlApp {
                                                 );
                                             }
                                             Err(e) => {
+                                                let friendly = friendly_hw_error(&e.to_string());
                                                 let msg = if is_ro() {
-                                                    format!("Eroare Win Key: {e}")
+                                                    format!("Eroare Win Key: {friendly}")
                                                 } else {
-                                                    format!("Win Key error: {e}")
+                                                    format!("Win Key error: {friendly}")
                                                 };
                                                 self.notify(msg, true);
                                             }
@@ -3392,10 +3844,11 @@ impl eframe::App for LenovoControlApp {
                                                 self.notify(msg, false);
                                             }
                                             Err(e) => {
+                                                let friendly = friendly_hw_error(&e.to_string());
                                                 let msg = if is_ro() {
-                                                    format!("Eroare Iluminare Tastatură: {e}")
+                                                    format!("Eroare Iluminare Tastatură: {friendly}")
                                                 } else {
-                                                    format!("Keyboard Backlight error: {e}")
+                                                    format!("Keyboard Backlight error: {friendly}")
                                                 };
                                                 self.notify(msg, true);
                                             }
@@ -3458,10 +3911,11 @@ impl eframe::App for LenovoControlApp {
                                                 );
                                             }
                                             Err(e) => {
+                                                let friendly = friendly_hw_error(&e.to_string());
                                                 let msg = if is_ro() {
-                                                    format!("Eroare Max Boost: {e}")
+                                                    format!("Eroare Max Boost: {friendly}")
                                                 } else {
-                                                    format!("Max Boost error: {e}")
+                                                    format!("Max Boost error: {friendly}")
                                                 };
                                                 self.notify(msg, true);
                                             }
@@ -3471,12 +3925,7 @@ impl eframe::App for LenovoControlApp {
                                         let ladder = self.snap.bios_default_curve.rpm_points;
                                         match self.hw.apply_custom_fan_curve(&curve, &ladder) {
                                             Ok(()) => {
-                                                self.snap.gamezone_state.power_mode =
-                                                    Some(PowerMode::Custom);
-                                                *self.shared_power_mode.write() =
-                                                    Some(PowerMode::Custom);
-                                                self.ai_engine.notify_state_changed();
-                                                self.snap.gamezone_state.fan_full_speed = false;
+                                                self.on_mode_transitioned(PowerMode::Custom, false);
                                                 self.snap.active_fan_curve = curve;
                                                 self.notify(
                                                     tr(
@@ -3487,24 +3936,21 @@ impl eframe::App for LenovoControlApp {
                                                 );
                                             }
                                             Err(e) => {
+                                                let friendly = friendly_hw_error(&e.to_string());
                                                 let msg = if is_ro() {
-                                                    format!("Eroare aplicare curbă: {e}")
+                                                    format!("Eroare aplicare curbă: {friendly}")
                                                 } else {
-                                                    format!("Fan curve apply error: {e}")
+                                                    format!("Fan curve apply error: {friendly}")
                                                 };
                                                 self.notify(msg, true);
                                             }
                                         }
                                     }
                                     FanUiAction::OpenCustomLimitsEditor => {
-                                        if self.snap.gamezone_state.power_mode
-                                            == Some(PowerMode::Custom)
-                                        {
-                                            self.show_custom_editor = true;
-                                        }
+                                        self.show_custom_editor = true;
                                     }
                                     FanUiAction::LoadBiosModePreset(mode) => {
-                                        self.load_bios_mode_into_custom(mode);
+                                        self.load_bios_mode_into_custom(mode, true);
                                     }
                                     FanUiAction::LoadSavedPreset { name } => {
                                         self.load_saved_custom_preset(&name, false);
@@ -3522,18 +3968,23 @@ impl eframe::App for LenovoControlApp {
                                             .hw
                                             .apply_custom_fan_curve(&self.fan_curve, &ladder)
                                         {
-                                            Ok(()) => self.notify(
-                                                tr(
-                                                    "Fan curve reset to BIOS defaults.",
-                                                    "Curba a fost resetată la valorile implicite BIOS.",
-                                                ),
-                                                false,
-                                            ),
+                                            Ok(()) => {
+                                                self.on_mode_transitioned(PowerMode::Custom, false);
+                                                self.snap.active_fan_curve = self.fan_curve.clone();
+                                                self.notify(
+                                                    tr(
+                                                        "Fan curve reset to BIOS defaults.",
+                                                        "Curba a fost resetată la valorile implicite BIOS.",
+                                                    ),
+                                                    false,
+                                                );
+                                            }
                                             Err(e) => {
+                                                let friendly = friendly_hw_error(&e.to_string());
                                                 let msg = if is_ro() {
-                                                    format!("Reset UI OK (WMI: {e})")
+                                                    format!("Reset UI OK (WMI: {friendly})")
                                                 } else {
-                                                    format!("UI reset OK (WMI: {e})")
+                                                    format!("UI reset OK (WMI: {friendly})")
                                                 };
                                                 self.notify(msg, true);
                                             }
@@ -3566,10 +4017,11 @@ impl eframe::App for LenovoControlApp {
                                                 self.notify(msg, false);
                                             }
                                             Err(e) => {
+                                                let friendly = friendly_hw_error(&e.to_string());
                                                 let msg = if is_ro() {
-                                                    format!("Eroare Baterie: {e}")
+                                                    format!("Eroare Baterie: {friendly}")
                                                 } else {
-                                                    format!("Battery error: {e}")
+                                                    format!("Battery error: {friendly}")
                                                 };
                                                 self.notify(msg, true);
                                             }
@@ -3596,10 +4048,11 @@ impl eframe::App for LenovoControlApp {
                                                 );
                                             }
                                             Err(e) => {
+                                                let friendly = friendly_hw_error(&e.to_string());
                                                 let msg = if is_ro() {
-                                                    format!("Eroare Încărcare de Noapte: {e}")
+                                                    format!("Eroare Încărcare de Noapte: {friendly}")
                                                 } else {
-                                                    format!("Overnight Charging error: {e}")
+                                                    format!("Overnight Charging error: {friendly}")
                                                 };
                                                 self.notify(msg, true);
                                             }
@@ -3615,10 +4068,11 @@ impl eframe::App for LenovoControlApp {
                                                 );
                                             }
                                             Err(e) => {
+                                                let friendly = friendly_hw_error(&e.to_string());
                                                 let msg = if is_ro() {
-                                                    format!("Eroare Always-On USB: {e}")
+                                                    format!("Eroare Always-On USB: {friendly}")
                                                 } else {
-                                                    format!("Always-On USB error: {e}")
+                                                    format!("Always-On USB error: {friendly}")
                                                 };
                                                 self.notify(msg, true);
                                             }
@@ -3627,9 +4081,6 @@ impl eframe::App for LenovoControlApp {
                                     BatteryUiAction::OpenAutomation => {
                                         self.tab = Tab::Automation;
                                         self.scroll_to_dc_rule = true;
-                                        if self.diagnostic_text.is_empty() {
-                                            self.request_async_diagnostic(ctx);
-                                        }
                                     }
                                 }
                             }
@@ -3683,10 +4134,11 @@ impl eframe::App for LenovoControlApp {
                                                 );
                                             }
                                             Err(e) => {
+                                                let friendly = friendly_hw_error(&e.to_string());
                                                 let msg = if is_ro() {
-                                                    format!("Eroare Fn Lock: {e}")
+                                                    format!("Eroare Fn Lock: {friendly}")
                                                 } else {
-                                                    format!("Fn Lock error: {e}")
+                                                    format!("Fn Lock error: {friendly}")
                                                 };
                                                 self.notify(msg, true);
                                             }
@@ -3706,10 +4158,11 @@ impl eframe::App for LenovoControlApp {
                                                 );
                                             }
                                             Err(e) => {
+                                                let friendly = friendly_hw_error(&e.to_string());
                                                 let msg = if is_ro() {
-                                                    format!("Eroare Win Key: {e}")
+                                                    format!("Eroare Win Key: {friendly}")
                                                 } else {
-                                                    format!("Win Key error: {e}")
+                                                    format!("Win Key error: {friendly}")
                                                 };
                                                 self.notify(msg, true);
                                             }
@@ -3729,10 +4182,11 @@ impl eframe::App for LenovoControlApp {
                                                 );
                                             }
                                             Err(e) => {
+                                                let friendly = friendly_hw_error(&e.to_string());
                                                 let msg = if is_ro() {
-                                                    format!("Eroare Touchpad: {e}")
+                                                    format!("Eroare Touchpad: {friendly}")
                                                 } else {
-                                                    format!("Touchpad error: {e}")
+                                                    format!("Touchpad error: {friendly}")
                                                 };
                                                 self.notify(msg, true);
                                             }
@@ -3756,10 +4210,11 @@ impl eframe::App for LenovoControlApp {
                                                 self.notify(msg, false);
                                             }
                                             Err(e) => {
+                                                let friendly = friendly_hw_error(&e.to_string());
                                                 let msg = if is_ro() {
-                                                    format!("Eroare Iluminare Tastatură: {e}")
+                                                    format!("Eroare Iluminare Tastatură: {friendly}")
                                                 } else {
-                                                    format!("Keyboard Backlight error: {e}")
+                                                    format!("Keyboard Backlight error: {friendly}")
                                                 };
                                                 self.notify(msg, true);
                                             }
@@ -3770,15 +4225,19 @@ impl eframe::App for LenovoControlApp {
                                             Ok(()) => {
                                                 self.snap.display.current_hz = hz;
                                                 self.notify(
-                                                    format!("Refresh Rate → {hz} Hz"),
+                                                    format!(
+                                                        "{} → {hz} Hz",
+                                                        tr("Refresh Rate", "Rată refresh")
+                                                    ),
                                                     false,
                                                 );
                                             }
                                             Err(e) => {
+                                                let friendly = friendly_hw_error(&e.to_string());
                                                 let msg = if is_ro() {
-                                                    format!("Eroare Refresh Rate: {e}")
+                                                    format!("Eroare Rată refresh: {friendly}")
                                                 } else {
-                                                    format!("Refresh Rate error: {e}")
+                                                    format!("Refresh Rate error: {friendly}")
                                                 };
                                                 self.notify(msg, true);
                                             }
@@ -3798,10 +4257,11 @@ impl eframe::App for LenovoControlApp {
                                                 );
                                             }
                                             Err(e) => {
+                                                let friendly = friendly_hw_error(&e.to_string());
                                                 let msg = if is_ro() {
-                                                    format!("Eroare Overdrive: {e}")
+                                                    format!("Eroare Overdrive: {friendly}")
                                                 } else {
-                                                    format!("Overdrive error: {e}")
+                                                    format!("Overdrive error: {friendly}")
                                                 };
                                                 self.notify(msg, true);
                                             }
@@ -3842,14 +4302,17 @@ impl eframe::App for LenovoControlApp {
                                 scroll_dc,
                                 &mut actions,
                             );
-                            *self.shared_automation_cfg.write() = self.config.automation.clone();
                             for act in actions {
                                 match act {
                                     AutomationUiAction::SaveConfig => match self.config.save() {
-                                        Ok(_) => self.notify(
-                                            tr("Configuration saved.", "Configurație salvată."),
-                                            false,
-                                        ),
+                                        Ok(_) => {
+                                            *self.shared_automation_cfg.write() =
+                                                self.config.automation.clone();
+                                            self.notify(
+                                                tr("Configuration saved.", "Configurație salvată."),
+                                                false,
+                                            );
+                                        }
                                         Err(e) => {
                                             let msg = if is_ro() {
                                                 format!("Eroare salvare: {e}")
@@ -3963,13 +4426,17 @@ impl eframe::App for LenovoControlApp {
                                             Ok(()) => {
                                                 self.autostart_mode = mode;
                                                 self.notify(
-                                                    format!("Startup Mode → {}", mode.label()),
+                                                    format!(
+                                                        "{} → {}",
+                                                        tr("Startup Mode", "Mod pornire"),
+                                                        mode.label()
+                                                    ),
                                                     false,
                                                 );
                                             }
                                             Err(e) => {
                                                 let msg = if is_ro() {
-                                                    format!("Eroare Startup Mode: {e}")
+                                                    format!("Eroare Mod pornire: {e}")
                                                 } else {
                                                     format!("Startup Mode error: {e}")
                                                 };
@@ -4058,7 +4525,9 @@ impl eframe::App for LenovoControlApp {
                                                     self.update_cancel
                                                         .store(true, Ordering::Relaxed);
                                                     self.allow_close = true;
-                                                    self.stop_flag.store(true, Ordering::Relaxed);
+                                                    self.stop_flag.store(true, Ordering::SeqCst);
+                                                    self.smart_fn_lock.request_stop();
+                                                    self.ai_engine.notify_state_changed();
                                                     ctx.send_viewport_cmd(ViewportCommand::Close);
                                                 }
                                                 Err(e) => self.notify(e, true),
@@ -4071,12 +4540,6 @@ impl eframe::App for LenovoControlApp {
                     }
                     });
             });
-
-        // Power limits & custom profiles are available exclusively in Custom Mode:
-        // auto-close the editor immediately if the laptop switches out of Custom Mode.
-        if self.snap.gamezone_state.power_mode != Some(PowerMode::Custom) {
-            self.show_custom_editor = false;
-        }
 
         // Escape closes any open modal dialog (unless a text input currently holds keyboard focus)
         if (self.pending_gpu_reboot_mode.is_some()
@@ -4091,6 +4554,7 @@ impl eframe::App for LenovoControlApp {
                 self.show_custom_editor = false;
             } else if self.show_specs_modal {
                 self.show_specs_modal = false;
+                self.reveal_serial = false;
             }
         }
 
@@ -4174,12 +4638,14 @@ impl eframe::App for LenovoControlApp {
                     );
                     if any_modal_open
                         && scrim_resp.clicked()
-                        && self.show_specs_modal
                         && self.pending_gpu_reboot_mode.is_none()
-                        && !self.show_custom_editor
                     {
-                        self.show_specs_modal = false;
-                        self.reveal_serial = false;
+                        if self.show_specs_modal {
+                            self.show_specs_modal = false;
+                            self.reveal_serial = false;
+                        } else if self.show_custom_editor && !self.is_custom_editor_dirty() {
+                            self.show_custom_editor = false;
+                        }
                     }
                 });
         }
@@ -4254,19 +4720,29 @@ impl eframe::App for LenovoControlApp {
                                     self.notify(msg, false);
                                 }
                                 Err(e) => {
+                                    let friendly = friendly_hw_error(&e.to_string());
                                     let msg = if is_ro() {
-                                        format!("Eroare Mod GPU: {e}")
+                                        format!("Eroare Mod GPU: {friendly}")
                                     } else {
-                                        format!("GPU Mode error: {e}")
+                                        format!("GPU Mode error: {friendly}")
                                     };
                                     self.notify(msg, true);
                                 }
                             }
                             self.pending_gpu_reboot_mode = None;
                         }
-                        if icon_button(ui, IconKind::Close, tr("Cancel", "Anulează"), None, true)
-                            .clicked()
-                        {
+                        let cancel_resp = icon_button(
+                            ui,
+                            IconKind::Close,
+                            tr("Cancel", "Anulează"),
+                            None,
+                            true,
+                        );
+                        if self.modal_needs_initial_focus {
+                            cancel_resp.request_focus();
+                            self.modal_needs_initial_focus = false;
+                        }
+                        if cancel_resp.clicked() {
                             self.pending_gpu_reboot_mode = None;
                         }
                     });
@@ -4292,6 +4768,14 @@ impl eframe::App for LenovoControlApp {
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .fixed_size(modal_sz)
                 .show(ctx, |ui| {
+                    if self.modal_needs_initial_focus {
+                        ctx.memory_mut(|m| {
+                            if let Some(prev) = m.focused() {
+                                m.surrender_focus(prev);
+                            }
+                        });
+                        self.modal_needs_initial_focus = false;
+                    }
                     render_custom_mode_editor(
                         ui,
                         &self.snap,
@@ -4315,7 +4799,7 @@ impl eframe::App for LenovoControlApp {
                         self.tab = Tab::Fans;
                     }
                     PowerLimitUiAction::LoadBiosModePreset(mode) => {
-                        self.load_bios_mode_into_custom(mode);
+                        self.load_bios_mode_into_custom(mode, false);
                     }
                     PowerLimitUiAction::LoadSavedPreset { name, apply_now } => {
                         self.load_saved_custom_preset(&name, apply_now);
@@ -4345,9 +4829,10 @@ impl eframe::App for LenovoControlApp {
                     PowerLimitUiAction::ApplyLimit { spec, value } => {
                         match self.hw.set_power_limit(&spec, value) {
                             Ok(applied) => {
-                                self.snap.gamezone_state.power_mode = Some(PowerMode::Custom);
-                                *self.shared_power_mode.write() = Some(PowerMode::Custom);
-                                self.ai_engine.notify_state_changed();
+                                self.on_mode_transitioned(
+                                    PowerMode::Custom,
+                                    self.snap.gamezone_state.fan_full_speed,
+                                );
                                 if let Some(s) = self
                                     .snap
                                     .power_limits
@@ -4357,16 +4842,18 @@ impl eframe::App for LenovoControlApp {
                                     s.current_value = applied;
                                 }
                                 self.draft_limits.insert(spec.id, applied);
+                                self.update_last_applied_limit(spec.id, applied);
                                 self.notify(
                                     format!("{} → {}{}", spec.name, applied, spec.unit),
                                     false,
                                 );
                             }
                             Err(e) => {
+                                let friendly = friendly_hw_error(&e.to_string());
                                 let msg = if is_ro() {
-                                    format!("Eroare limită: {e}")
+                                    format!("Eroare limită: {friendly}")
                                 } else {
-                                    format!("Limit error: {e}")
+                                    format!("Limit error: {friendly}")
                                 };
                                 self.notify(msg, true);
                             }
@@ -4438,26 +4925,36 @@ impl eframe::App for LenovoControlApp {
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .fixed_size(specs_sz)
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        draw_icon(ui, IconKind::Hardware, 15.0, ACCENT_QUIET);
-                        ui.label(
-                            RichText::new(tr(
-                                "Read natively from Windows CIM / NVML",
-                                "Citit nativ din Windows CIM / NVML",
-                            ))
-                            .size(12.0)
-                            .color(TEXT_MUTED),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button(
+                    let narrow_specs_hdr = ui.available_width() < 520.0;
+                    if narrow_specs_hdr {
+                        ui.horizontal(|ui| {
+                            draw_icon(ui, IconKind::Hardware, 15.0, ACCENT_QUIET);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tr(
+                                        "Read natively from Windows CIM / NVML",
+                                        "Citit nativ din Windows CIM / NVML",
+                                    ))
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let reload_resp = icon_button(
                                 ui,
                                 IconKind::Refresh,
                                 tr("Reload", "Reîncarcă"),
                                 None,
                                 true,
-                            )
-                            .clicked()
-                            {
+                            );
+                            if self.modal_needs_initial_focus {
+                                reload_resp.request_focus();
+                                self.modal_needs_initial_focus = false;
+                            }
+                            if reload_resp.clicked() {
                                 reload_specs = true;
                             }
                             if icon_button(
@@ -4476,7 +4973,53 @@ impl eframe::App for LenovoControlApp {
                                 copy_specs = true;
                             }
                         });
-                    });
+                    } else {
+                        ui.horizontal(|ui| {
+                            draw_icon(ui, IconKind::Hardware, 15.0, ACCENT_QUIET);
+                            ui.label(
+                                RichText::new(tr(
+                                    "Read natively from Windows CIM / NVML",
+                                    "Citit nativ din Windows CIM / NVML",
+                                ))
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let reload_resp = icon_button(
+                                    ui,
+                                    IconKind::Refresh,
+                                    tr("Reload", "Reîncarcă"),
+                                    None,
+                                    true,
+                                );
+                                if self.modal_needs_initial_focus {
+                                    reload_resp.request_focus();
+                                    self.modal_needs_initial_focus = false;
+                                }
+                                if reload_resp.clicked() {
+                                    reload_specs = true;
+                                }
+                                if icon_button(
+                                    ui,
+                                    IconKind::Copy,
+                                    tr(
+                                        "Copy Specs (no serial)",
+                                        "Copiază Specificații (fără serial)",
+                                    ),
+                                    Some(ACCENT_QUIET),
+                                    self.system_specs.is_some(),
+                                )
+                                .on_hover_text(tr(
+                                    "Copy full specifications summary to clipboard.",
+                                    "Copiază rezumatul complet al specificațiilor în clipboard.",
+                                ))
+                                .clicked()
+                                {
+                                    copy_specs = true;
+                                }
+                            });
+                        });
+                    }
                     ui.add_space(6.0);
                     ui.separator();
                     ui.add_space(6.0);
@@ -5001,7 +5544,19 @@ impl eframe::App for LenovoControlApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        self.stop_flag.store(true, Ordering::SeqCst);
+        self.update_cancel.store(true, Ordering::Relaxed);
+        self.smart_fn_lock.request_stop();
+        self.ai_engine.notify_state_changed();
+        let hwnd_val = *self.tray_wake_hwnd.lock();
+        if hwnd_val != 0 {
+            unsafe {
+                let _ = PostMessageW(HWND(hwnd_val as *mut _), WM_NULL, WPARAM(0), LPARAM(0));
+            }
+        }
+        if let Some(handle) = self.tray_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -5163,17 +5718,28 @@ fn spawn_ensure_dgpu_ejected(
     stop_flag: Arc<AtomicBool>,
     toast_tx: Sender<(String, bool)>,
     ctx: egui::Context,
+    window_visible: Arc<AtomicBool>,
+    display_on: Arc<AtomicBool>,
+    system_suspended: Arc<AtomicBool>,
+    existing_pause: Option<NvmlPauseGuard>,
     report_outcome: bool,
 ) {
-    // Acquire refcounted pause synchronously before returning to caller so there is zero gap
-    let pause_guard = NvmlPauseGuard::acquire(nvml_paused, Arc::clone(&force_refresh));
-    let _ = std::thread::Builder::new()
+    // Acquire refcounted pause synchronously (non-blocking) so no new NVML poll starts in the gap;
+    // the spawned thread waits deterministically for any in-flight handle to drop.
+    let already_waited = existing_pause.is_some();
+    let pause_guard = existing_pause
+        .unwrap_or_else(|| NvmlPauseGuard::acquire_deferred(nvml_paused, Arc::clone(&force_refresh)));
+    if let Err(err) = std::thread::Builder::new()
         .name("lenovo-dgpu-eject".into())
         .spawn(move || {
             let _pause = pause_guard;
-            // Give the telemetry thread a brief beat to drop any open NVML handle first
-            std::thread::sleep(Duration::from_millis(300));
-            if stop_flag.load(Ordering::Relaxed) || eject_gen.load(Ordering::Acquire) != my_gen {
+            if !already_waited {
+                _pause.wait_idle();
+            }
+            if stop_flag.load(Ordering::Relaxed)
+                || system_suspended.load(Ordering::Relaxed)
+                || eject_gen.load(Ordering::Acquire) != my_gen
+            {
                 return;
             }
 
@@ -5189,11 +5755,15 @@ fn spawn_ensure_dgpu_ejected(
                 for retry in 1..=MAX_RETRIES {
                     for _ in 0..25 {
                         if stop_flag.load(Ordering::Relaxed)
+                            || system_suspended.load(Ordering::Relaxed)
                             || eject_gen.load(Ordering::Acquire) != my_gen
                         {
                             return;
                         }
                         std::thread::sleep(Duration::from_millis(200));
+                    }
+                    if system_suspended.load(Ordering::Relaxed) {
+                        return;
                     }
 
                     let live_mode = hw.get_gpu_mode_live().ok().flatten();
@@ -5226,13 +5796,19 @@ fn spawn_ensure_dgpu_ejected(
                     let _ = hw.notify_dgpu_status();
                 }
 
-                if !ejected && !crate::hardware::dgpu::is_dgpu_display_interface_available() {
+                if !ejected
+                    && !system_suspended.load(Ordering::Relaxed)
+                    && !crate::hardware::dgpu::is_dgpu_display_interface_available()
+                {
                     let _ = hw.notify_dgpu_status();
                     ejected = true;
                 }
             }
 
-            if eject_gen.load(Ordering::Acquire) == my_gen && report_outcome {
+            if !system_suspended.load(Ordering::Relaxed)
+                && eject_gen.load(Ordering::Acquire) == my_gen
+                && report_outcome
+            {
                 if ejected {
                     let msg = if is_ro() {
                         format!("dGPU deconectat complet ({active_mode_lbl} · 0 W).")
@@ -5252,9 +5828,12 @@ fn spawn_ensure_dgpu_ejected(
                     };
                     let _ = toast_tx.send((msg, true));
                 }
-                ctx.request_repaint();
+                request_repaint_if_active(&ctx, &window_visible, &display_on, &system_suspended);
             }
-        });
+        })
+    {
+        tracing::warn!("Failed to spawn lenovo-dgpu-eject thread: {err}");
+    }
 }
 
 /// Exact Lenovo Legion Toolkit `AbstractDGPUNotify.NotifyLaterIfNeededAsync` parity:
@@ -5267,7 +5846,7 @@ fn spawn_notify_dgpu_later(
     force_refresh: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
 ) {
-    let _ = std::thread::Builder::new()
+    if let Err(err) = std::thread::Builder::new()
         .name("lenovo-dgpu-notify-later".into())
         .spawn(move || {
             for _ in 0..25 {
@@ -5282,7 +5861,10 @@ fn spawn_notify_dgpu_later(
                 tracing::info!("NotifyLaterIfNeeded -> NotifyDGPUStatus({avail})");
             }
             force_refresh.store(true, Ordering::Release);
-        });
+        })
+    {
+        tracing::warn!("Failed to spawn lenovo-dgpu-notify-later thread: {err}");
+    }
 }
 
 /// Builds the list of `(PowerLimitSpec, value)` pairs needed to mirror a non-Custom BIOS power

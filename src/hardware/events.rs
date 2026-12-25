@@ -1,10 +1,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -18,6 +18,7 @@ use crate::hardware::gamezone::PowerMode;
 use crate::hardware::lighting::{self, WhiteKeyboardBacklight};
 use crate::hardware::telemetry::{is_ui_actively_viewed, read_ac_online};
 use crate::hardware::wmi_client::WmiClient;
+use crate::tray::request_repaint_if_active;
 
 /// Lenovo `\\.\EnergyDrv` (ACPIVPC) hotkey notification IOCTLs (LLT `DriverKeyListener.cs`).
 const IOCTL_KEY_WAIT_HANDLE: u32 = 0x8310_20D8;
@@ -72,6 +73,15 @@ pub fn parse_driver_key_events(mask: u32) -> Vec<HardwareEvent> {
     out
 }
 
+fn sleep_interruptible(dur: Duration, stop: &AtomicBool) {
+    let mut remaining = dur;
+    while !remaining.is_zero() && !stop.load(Ordering::Relaxed) {
+        let slice = remaining.min(Duration::from_millis(200));
+        std::thread::sleep(slice);
+        remaining = remaining.saturating_sub(slice);
+    }
+}
+
 pub fn spawn_event_watchers(
     tx: Sender<HardwareEvent>,
     ctx: egui::Context,
@@ -82,29 +92,63 @@ pub fn spawn_event_watchers(
 ) -> Vec<std::thread::JoinHandle<()>> {
     let mut handles = Vec::new();
 
-    // 1. WMI Fn+Q Smart Fan Mode event listener (passive event sink, 0 polling)
+    // 1. WMI Fn+Q Smart Fan Mode event listener (passive event sink, 0 polling, bounded-backoff reconnect)
     {
         let tx_wmi = tx.clone();
         let ctx_wmi = ctx.clone();
+        let vis_wmi = Arc::clone(&window_visible);
+        let disp_wmi = Arc::clone(&display_on);
+        let susp_wmi = Arc::clone(&system_suspended);
         let stop_wmi = Arc::clone(&stop);
         if let Ok(h) = std::thread::Builder::new()
             .name("lenovo-wmi-events".into())
             .spawn(move || {
-                let Ok(wmi) = WmiClient::connect_root_wmi() else {
-                    tracing::warn!("WMI event listener could not connect to root\\WMI");
-                    return;
-                };
                 let wql = "SELECT * FROM LENOVO_GAMEZONE_SMART_FAN_MODE_EVENT";
-                if let Err(err) = wmi.subscribe_events(wql, &stop_wmi, |row| {
-                    if let Ok(mode_raw) = row.get_u32("mode") {
-                        if let Some(mode) = PowerMode::from_wmi(mode_raw) {
-                            tracing::info!("Fn+Q / WMI event: PowerMode -> {:?}", mode);
-                            let _ = tx_wmi.send(HardwareEvent::PowerModeChanged(mode));
-                            ctx_wmi.request_repaint();
+                let mut backoff = Duration::from_secs(2);
+                while !stop_wmi.load(Ordering::Relaxed) {
+                    let wmi = match WmiClient::connect_root_wmi() {
+                        Ok(c) => c,
+                        Err(err) => {
+                            tracing::warn!(
+                                "WMI event listener could not connect to root\\WMI (retry in {backoff:?}): {err}"
+                            );
+                            sleep_interruptible(backoff, &stop_wmi);
+                            backoff = (backoff * 2).min(Duration::from_secs(30));
+                            continue;
+                        }
+                    };
+                    let started = Instant::now();
+                    match wmi.subscribe_events(wql, &stop_wmi, |row| {
+                        if let Ok(mode_raw) = row.get_u32("mode") {
+                            if let Some(mode) = PowerMode::from_wmi(mode_raw) {
+                                tracing::info!("Fn+Q / WMI event: PowerMode -> {:?}", mode);
+                                let _ = tx_wmi.send(HardwareEvent::PowerModeChanged(mode));
+                                request_repaint_if_active(&ctx_wmi, &vis_wmi, &disp_wmi, &susp_wmi);
+                            }
+                        }
+                    }) {
+                        Ok(()) => {
+                            if stop_wmi.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if started.elapsed() >= Duration::from_secs(5) {
+                                backoff = Duration::from_secs(2);
+                            }
+                            tracing::debug!(
+                                "WMI event watcher ended cleanly; reconnecting in {backoff:?}"
+                            );
+                        }
+                        Err(err) => {
+                            if started.elapsed() >= Duration::from_secs(5) {
+                                backoff = Duration::from_secs(2);
+                            }
+                            tracing::warn!(
+                                "WMI event watcher exited (reconnecting in {backoff:?}): {err}"
+                            );
                         }
                     }
-                }) {
-                    tracing::warn!("WMI event watcher exited: {err}");
+                    sleep_interruptible(backoff, &stop_wmi);
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
                 }
             })
         {
@@ -112,28 +156,60 @@ pub fn spawn_event_watchers(
         }
     }
 
-    // 2. WMI LENOVO_UTILITY_EVENT listener (instant Fn+Space backlight, Fn+Esc FnLock, Fn+R)
+    // 2. WMI LENOVO_UTILITY_EVENT listener (instant Fn+Space backlight, Fn+Esc FnLock, Fn+R, bounded-backoff reconnect)
     {
         let tx_util = tx.clone();
         let ctx_util = ctx.clone();
+        let vis_util = Arc::clone(&window_visible);
+        let disp_util = Arc::clone(&display_on);
+        let susp_util = Arc::clone(&system_suspended);
         let stop_util = Arc::clone(&stop);
         if let Ok(h) = std::thread::Builder::new()
             .name("lenovo-utility-events".into())
             .spawn(move || {
-                let Ok(wmi) = WmiClient::connect_root_wmi() else {
-                    return;
-                };
                 let wql = "SELECT * FROM LENOVO_UTILITY_EVENT";
-                if let Err(err) = wmi.subscribe_events(wql, &stop_util, |row| {
-                    if let Ok(val) = row.get_u32("PressTypeDataVal") {
-                        if let Some(ev) = parse_utility_event(val) {
-                            tracing::info!("LENOVO_UTILITY_EVENT ({val}) -> {:?}", ev);
-                            let _ = tx_util.send(ev);
-                            ctx_util.request_repaint();
+                let mut backoff = Duration::from_secs(2);
+                while !stop_util.load(Ordering::Relaxed) {
+                    let wmi = match WmiClient::connect_root_wmi() {
+                        Ok(c) => c,
+                        Err(err) => {
+                            tracing::debug!(
+                                "LENOVO_UTILITY_EVENT could not connect (retry in {backoff:?}): {err}"
+                            );
+                            sleep_interruptible(backoff, &stop_util);
+                            backoff = (backoff * 2).min(Duration::from_secs(30));
+                            continue;
+                        }
+                    };
+                    let started = Instant::now();
+                    match wmi.subscribe_events(wql, &stop_util, |row| {
+                        if let Ok(val) = row.get_u32("PressTypeDataVal") {
+                            if let Some(ev) = parse_utility_event(val) {
+                                tracing::info!("LENOVO_UTILITY_EVENT ({val}) -> {:?}", ev);
+                                let _ = tx_util.send(ev);
+                                request_repaint_if_active(&ctx_util, &vis_util, &disp_util, &susp_util);
+                            }
+                        }
+                    }) {
+                        Ok(()) => {
+                            if stop_util.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if started.elapsed() >= Duration::from_secs(5) {
+                                backoff = Duration::from_secs(2);
+                            }
+                        }
+                        Err(err) => {
+                            if started.elapsed() >= Duration::from_secs(5) {
+                                backoff = Duration::from_secs(2);
+                            }
+                            tracing::debug!(
+                                "LENOVO_UTILITY_EVENT watcher exited (reconnecting in {backoff:?}): {err}"
+                            );
                         }
                     }
-                }) {
-                    tracing::debug!("LENOVO_UTILITY_EVENT watcher exited: {err}");
+                    sleep_interruptible(backoff, &stop_util);
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
                 }
             })
         {
@@ -146,11 +222,14 @@ pub fn spawn_event_watchers(
     {
         let tx_drv = tx.clone();
         let ctx_drv = ctx.clone();
+        let vis_drv = Arc::clone(&window_visible);
+        let disp_drv = Arc::clone(&display_on);
+        let susp_drv = Arc::clone(&system_suspended);
         let stop_drv = Arc::clone(&stop);
         if let Ok(h) = std::thread::Builder::new()
             .name("lenovo-driver-keys".into())
             .spawn(move || {
-                run_driver_key_listener(tx_drv, ctx_drv, stop_drv);
+                run_driver_key_listener(tx_drv, ctx_drv, vis_drv, disp_drv, susp_drv, stop_drv);
             })
         {
             handles.push(h);
@@ -161,6 +240,9 @@ pub fn spawn_event_watchers(
     {
         let tx_ac = tx.clone();
         let ctx_ac = ctx.clone();
+        let vis_ac = Arc::clone(&window_visible);
+        let disp_ac = Arc::clone(&display_on);
+        let susp_ac = Arc::clone(&system_suspended);
         let stop_ac = Arc::clone(&stop);
         if let Ok(h) = std::thread::Builder::new()
             .name("lenovo-ac-watcher".into())
@@ -181,7 +263,7 @@ pub fn spawn_event_watchers(
                             let _ = tx_ac.send(HardwareEvent::PowerSourceChanged {
                                 on_ac: confirmed_ac,
                             });
-                            ctx_ac.request_repaint();
+                            request_repaint_if_active(&ctx_ac, &vis_ac, &disp_ac, &susp_ac);
                         }
                     }
                 }
@@ -204,10 +286,17 @@ pub fn spawn_event_watchers(
         if let Ok(h) = std::thread::Builder::new()
             .name("lenovo-live-sync".into())
             .spawn(move || {
-                let wmi = WmiClient::connect_root_wmi().ok();
-                let lighting_path = wmi
+                let mut wmi = WmiClient::connect_root_wmi().ok();
+                let mut wmi_backoff = Duration::from_secs(5);
+                let mut next_wmi_retry: Option<Instant> = if wmi.is_none() {
+                    Some(Instant::now() + wmi_backoff)
+                } else {
+                    None
+                };
+                let mut lighting_path = wmi
                     .as_ref()
                     .and_then(lighting::resolve_lighting_method_path);
+                let mut last_lighting_probe = Instant::now();
 
                 let mut last_energy: Option<EnergyDrvState> = None;
                 let mut last_display: Option<DisplayInfo> = None;
@@ -231,10 +320,42 @@ pub fn spawn_event_watchers(
                         continue;
                     }
 
+                    if wmi.is_none() && next_wmi_retry.is_none_or(|t| Instant::now() >= t) {
+                        match WmiClient::connect_root_wmi() {
+                            Ok(client) => {
+                                lighting_path = lighting::resolve_lighting_method_path(&client);
+                                last_lighting_probe = Instant::now();
+                                wmi = Some(client);
+                                wmi_backoff = Duration::from_secs(5);
+                                next_wmi_retry = None;
+                            }
+                            Err(_) => {
+                                wmi_backoff = (wmi_backoff * 2).min(Duration::from_secs(30));
+                                next_wmi_retry = Some(Instant::now() + wmi_backoff);
+                            }
+                        }
+                    } else if wmi.is_some()
+                        && lighting_path.is_none()
+                        && last_lighting_probe.elapsed() >= Duration::from_secs(30)
+                    {
+                        last_lighting_probe = Instant::now();
+                        lighting_path = wmi
+                            .as_ref()
+                            .and_then(lighting::resolve_lighting_method_path);
+                    }
+
                     let cur_energy = energy_drv::read_energy_state().ok();
                     let cur_display = display::get_display_info().ok();
-                    let cur_keyboard =
-                        lighting::read_keyboard_backlight_fast(wmi.as_ref(), lighting_path.as_deref());
+                    let (cur_keyboard, transport_err) = lighting::read_keyboard_backlight_fast_checked(
+                        wmi.as_ref(),
+                        lighting_path.as_deref(),
+                    );
+                    if transport_err {
+                        tracing::debug!("lenovo-live-sync detected WMI transport error; reconnecting");
+                        wmi = None;
+                        lighting_path = None;
+                        next_wmi_retry = Some(Instant::now() + wmi_backoff);
+                    }
 
                     let energy_changed = cur_energy.is_some() && cur_energy != last_energy;
                     let display_changed = cur_display.is_some() && cur_display != last_display;
@@ -270,6 +391,9 @@ pub fn spawn_event_watchers(
 fn run_driver_key_listener(
     tx: Sender<HardwareEvent>,
     ctx: egui::Context,
+    window_visible: Arc<AtomicBool>,
+    display_on: Arc<AtomicBool>,
+    system_suspended: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) {
     let wide: Vec<u16> = r"\\.\EnergyDrv"
@@ -332,13 +456,16 @@ fn run_driver_key_listener(
             None,
         );
 
+        let mut consecutive_wait_errors = 0u32;
         while !stop.load(Ordering::Relaxed) {
             let wait = WaitForSingleObject(event, 400);
             if wait == WAIT_OBJECT_0 {
+                consecutive_wait_errors = 0;
                 // Reset before reading IOCTL_KEY_VALUE so rapid hotkey events arriving during the
                 // IOCTL re-signal the event instead of being cleared and lost.
                 let _ = ResetEvent(event);
                 let mut val_buf = [0u8; 4];
+                returned = 0;
                 let ok = DeviceIoControl(
                     drv,
                     IOCTL_KEY_VALUE,
@@ -351,7 +478,7 @@ fn run_driver_key_listener(
                 )
                 .is_ok();
 
-                if ok {
+                if ok && returned >= 4 {
                     let mask = u32::from_le_bytes(val_buf);
                     let events = parse_driver_key_events(mask);
                     if !events.is_empty() {
@@ -359,9 +486,26 @@ fn run_driver_key_listener(
                         for ev in events {
                             let _ = tx.send(ev);
                         }
-                        ctx.request_repaint();
+                        request_repaint_if_active(&ctx, &window_visible, &display_on, &system_suspended);
                     }
                 }
+            } else if wait == WAIT_TIMEOUT {
+                consecutive_wait_errors = 0;
+            } else if wait == WAIT_FAILED || wait == WAIT_ABANDONED {
+                consecutive_wait_errors = consecutive_wait_errors.saturating_add(1);
+                tracing::warn!(
+                    "EnergyDrv WaitForSingleObject returned 0x{:X} (attempt {consecutive_wait_errors}); backing off",
+                    wait.0
+                );
+                let backoff = Duration::from_millis(250 * u64::from(consecutive_wait_errors.min(8)));
+                sleep_interruptible(backoff, &stop);
+                if consecutive_wait_errors >= 5 {
+                    tracing::warn!("EnergyDrv hotkey listener exiting cleanly after repeated wait failures");
+                    break;
+                }
+            } else {
+                // Unexpected wait return code: avoid tight spin loop.
+                sleep_interruptible(Duration::from_millis(250), &stop);
             }
         }
 

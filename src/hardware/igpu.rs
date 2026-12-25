@@ -102,28 +102,48 @@ impl IgpuMonitor {
             let mut ded_c: isize = 0;
             let mut shr_c: isize = 0;
 
-            let _ = PdhAddEnglishCounterW(query, PCWSTR(eng_path.as_ptr()), 0, &mut eng_c);
-            let _ = PdhAddEnglishCounterW(query, PCWSTR(ded_path.as_ptr()), 0, &mut ded_c);
-            let _ = PdhAddEnglishCounterW(query, PCWSTR(shr_path.as_ptr()), 0, &mut shr_c);
-            let _ = PdhCollectQueryData(query);
+            let eng_ok =
+                PdhAddEnglishCounterW(query, PCWSTR(eng_path.as_ptr()), 0, &mut eng_c)
+                    == ERROR_SUCCESS_U32;
+            let ded_ok =
+                PdhAddEnglishCounterW(query, PCWSTR(ded_path.as_ptr()), 0, &mut ded_c)
+                    == ERROR_SUCCESS_U32;
+            let shr_ok =
+                PdhAddEnglishCounterW(query, PCWSTR(shr_path.as_ptr()), 0, &mut shr_c)
+                    == ERROR_SUCCESS_U32;
+            if !eng_ok && !ded_ok && !shr_ok {
+                let _ = PdhCloseQuery(query);
+                query = 0;
+            } else {
+                let _ = PdhCollectQueryData(query);
+            }
 
             if info.vendor_id == 0x1002 && self.adlx.is_none() {
                 self.adlx = AdlxIgpuMonitor::try_open();
             }
             self.adapter = Some(info);
             self.query = query;
-            self.engine_counter = eng_c;
-            self.dedicated_counter = ded_c;
-            self.shared_counter = shr_c;
+            self.engine_counter = if eng_ok { eng_c } else { 0 };
+            self.dedicated_counter = if ded_ok { ded_c } else { 0 };
+            self.shared_counter = if shr_ok { shr_c } else { 0 };
         }
     }
 
     pub fn sample(&mut self, igpu_temp_c: Option<u32>) -> IgpuTelemetry {
-        if self.adapter.is_none()
+        let should_retry_init = (self.adapter.is_none() || self.query == 0)
             && self
                 .last_init_attempt
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
-        {
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
+        if should_retry_init {
+            if self.query != 0 {
+                unsafe {
+                    let _ = PdhCloseQuery(self.query);
+                }
+                self.query = 0;
+                self.engine_counter = 0;
+                self.dedicated_counter = 0;
+                self.shared_counter = 0;
+            }
             self.try_init();
         }
         let Some(ref info) = self.adapter else {
@@ -146,6 +166,14 @@ impl IgpuMonitor {
                     if self.shared_counter != 0 {
                         shr_used_mb = read_counter_large_mb(self.shared_counter);
                     }
+                } else {
+                    // Query handle was invalidated (e.g. GPU driver reset); drop so backoff re-creates it.
+                    let _ = PdhCloseQuery(self.query);
+                    self.query = 0;
+                    self.engine_counter = 0;
+                    self.dedicated_counter = 0;
+                    self.shared_counter = 0;
+                    self.last_init_attempt = Some(Instant::now());
                 }
             }
         }
@@ -428,6 +456,7 @@ struct AdlxGpuMetricsVtbl {
 struct AdlxIgpuMonitor {
     hmod: HMODULE,
     terminate_fn: AdlxTerminateFn,
+    adlx_initialized_by_us: bool,
     perf: *mut AdlxPerfServices,
     gpu: *mut AdlxGpu,
 }
@@ -493,10 +522,13 @@ impl AdlxIgpuMonitor {
                 let _ = FreeLibrary(hmod);
                 return None;
             }
+            let adlx_initialized_by_us = init_rc == ADLX_OK;
 
             let mut gpu_list: *mut AdlxGpuList = ptr::null_mut();
             if ((*(*sys).vtbl).get_gpus)(sys, &mut gpu_list) != ADLX_OK || gpu_list.is_null() {
-                let _ = terminate_fn();
+                if adlx_initialized_by_us {
+                    let _ = terminate_fn();
+                }
                 let _ = FreeLibrary(hmod);
                 return None;
             }
@@ -530,7 +562,9 @@ impl AdlxIgpuMonitor {
             }
 
             if chosen.is_null() {
-                let _ = terminate_fn();
+                if adlx_initialized_by_us {
+                    let _ = terminate_fn();
+                }
                 let _ = FreeLibrary(hmod);
                 return None;
             }
@@ -539,7 +573,9 @@ impl AdlxIgpuMonitor {
             let perf_rc = ((*(*sys).vtbl).get_performance_monitoring_services)(sys, &mut perf);
             if perf_rc != ADLX_OK || perf.is_null() {
                 ((*(*chosen).vtbl).release)(chosen);
-                let _ = terminate_fn();
+                if adlx_initialized_by_us {
+                    let _ = terminate_fn();
+                }
                 let _ = FreeLibrary(hmod);
                 return None;
             }
@@ -547,6 +583,7 @@ impl AdlxIgpuMonitor {
             Some(Self {
                 hmod,
                 terminate_fn,
+                adlx_initialized_by_us,
                 perf,
                 gpu: chosen,
             })
@@ -610,7 +647,10 @@ impl Drop for AdlxIgpuMonitor {
                 ((*(*self.perf).vtbl).release)(self.perf);
                 self.perf = ptr::null_mut();
             }
-            let _ = (self.terminate_fn)();
+            if self.adlx_initialized_by_us {
+                let _ = (self.terminate_fn)();
+                self.adlx_initialized_by_us = false;
+            }
             if !self.hmod.is_invalid() {
                 let _ = FreeLibrary(self.hmod);
                 self.hmod = HMODULE::default();

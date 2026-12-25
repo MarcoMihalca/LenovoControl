@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::hardware::wmi_client::{WmiClient, WmiError, WmiValue};
+use crate::hardware::wmi_client::{
+    filter_wmi_fan_rpm, filter_wmi_flag, filter_wmi_temp_c, WmiClient, WmiError, WmiValue,
+};
 use crate::i18n::tr;
 
 pub const CLASS_GAMEZONE: &str = "LENOVO_GAMEZONE_DATA";
@@ -36,7 +38,7 @@ pub fn read_intelligent_op_list(wmi: &WmiClient) -> Vec<IntelligentOpEntry> {
             }
         }
         if let (Some(name), Some(mode)) = (proc_name, submode) {
-            if mode > 0 {
+            if filter_wmi_flag(mode) {
                 let key = name.to_ascii_lowercase();
                 if seen.insert(key) {
                     out.push(IntelligentOpEntry {
@@ -193,22 +195,72 @@ impl<'a> GameZone<'a> {
             ..Default::default()
         };
 
-        caps.version = self.call_get_u32("GetVersion").unwrap_or(0);
-        caps.smart_fan_supported = self.call_get_u32("IsSupportSmartFan").unwrap_or(0) > 0;
-        caps.smart_fan_support_list = self.call_get_u32("GetSmartFanSupportList").unwrap_or(0);
-        caps.fan_cooling_supported = self.call_get_u32("IsSupportFanCooling").unwrap_or(0) > 0;
-        caps.fan_count = self.call_get_u32("GetFanCount").unwrap_or(2);
-        caps.fan_max_speed = self.call_get_u32("GetFanMaxSpeed").unwrap_or(5200);
-        caps.gsync_supported = self.call_get_u32("IsSupportGSync").unwrap_or(0) > 0;
-        caps.igpu_mode_supported = self.call_get_u32("IsSupportIGPUMode").unwrap_or(0) > 0;
-        caps.overdrive_supported = self.call_get_u32("IsSupportOD").unwrap_or(0) > 0;
-        caps.win_key_supported = self.call_get_u32("IsSupportDisableWinKey").unwrap_or(0) > 0;
-        caps.touchpad_supported = self.call_get_u32("IsSupportDisableTP").unwrap_or(0) > 0;
-        caps.gpu_oc_supported = self.call_get_u32("IsSupportGpuOC").unwrap_or(0) > 0;
-        caps.cpu_oc_supported = self.call_get_u32("IsSupportCpuOC").unwrap_or(0) > 0;
-        caps.bios_oc_supported = self.call_get_u32("IsBIOSSupportOC").unwrap_or(0) > 0;
-        caps.ai_mode_supported = self.call_get_u32("GetIntelligentSubMode").is_ok();
-        caps.keyboard_feature_list = self.call_get_u32("GetKeyboardfeaturelist").unwrap_or(0);
+        caps.version = self
+            .call_get_u32("GetVersion")
+            .ok()
+            .filter(|&v| v != u32::MAX)
+            .unwrap_or(0);
+        caps.smart_fan_supported = self
+            .call_get_u32("IsSupportSmartFan")
+            .map(filter_wmi_flag)
+            .unwrap_or(false);
+        caps.smart_fan_support_list = self
+            .call_get_u32("GetSmartFanSupportList")
+            .ok()
+            .filter(|&v| v != u32::MAX)
+            .unwrap_or(0);
+        caps.fan_cooling_supported = self
+            .call_get_u32("IsSupportFanCooling")
+            .map(filter_wmi_flag)
+            .unwrap_or(false);
+        caps.fan_count = self
+            .call_get_u32("GetFanCount")
+            .ok()
+            .filter(|&v| v != u32::MAX && v <= 16)
+            .unwrap_or(2);
+        caps.fan_max_speed = self
+            .call_get_u32("GetFanMaxSpeed")
+            .ok()
+            .filter(|&v| v > 0 && v <= 15_000)
+            .unwrap_or(5200);
+        caps.gsync_supported = self
+            .call_get_u32("IsSupportGSync")
+            .map(filter_wmi_flag)
+            .unwrap_or(false);
+        caps.igpu_mode_supported = self
+            .call_get_u32("IsSupportIGPUMode")
+            .map(filter_wmi_flag)
+            .unwrap_or(false);
+        caps.overdrive_supported = self
+            .call_get_u32("IsSupportOD")
+            .map(filter_wmi_flag)
+            .unwrap_or(false);
+        caps.win_key_supported = self
+            .call_get_u32("IsSupportDisableWinKey")
+            .map(filter_wmi_flag)
+            .unwrap_or(false);
+        caps.touchpad_supported = self
+            .call_get_u32("IsSupportDisableTP")
+            .map(filter_wmi_flag)
+            .unwrap_or(false);
+        caps.gpu_oc_supported = self
+            .call_get_u32("IsSupportGpuOC")
+            .map(filter_wmi_flag)
+            .unwrap_or(false);
+        caps.cpu_oc_supported = self
+            .call_get_u32("IsSupportCpuOC")
+            .map(filter_wmi_flag)
+            .unwrap_or(false);
+        caps.bios_oc_supported = self
+            .call_get_u32("IsBIOSSupportOC")
+            .map(filter_wmi_flag)
+            .unwrap_or(false);
+        caps.ai_mode_supported = self.get_intelligent_submode().is_ok();
+        caps.keyboard_feature_list = self
+            .call_get_u32("GetKeyboardfeaturelist")
+            .ok()
+            .filter(|&v| v != u32::MAX)
+            .unwrap_or(0);
 
         if let Ok(out) = self
             .wmi
@@ -229,28 +281,59 @@ impl<'a> GameZone<'a> {
     /// Reads GameZone state; skips `GetGPUTemp` when `include_gpu_temp == false` so refreshing
     /// hardware state never wakes a sleeping D3Cold RTX 4060 via EC/ACPI thermal polling.
     pub fn read_state_passive(&self, include_gpu_temp: bool) -> GameZoneState {
-        let raw_mode = self.call_get_u32("GetSmartFanMode").unwrap_or(0);
+        let raw_mode = self
+            .call_get_u32("GetSmartFanMode")
+            .ok()
+            .filter(|&v| v != u32::MAX)
+            .unwrap_or(0);
         let gpu_mode = self.get_gpu_mode();
 
-        let fan_cooling = self.call_get_u32("GetFanCoolingStatus").unwrap_or(0) > 0;
+        let fan_cooling = self
+            .call_get_u32("GetFanCoolingStatus")
+            .map(filter_wmi_flag)
+            .unwrap_or(false);
         GameZoneState {
             power_mode: PowerMode::from_wmi(raw_mode),
             raw_smart_fan_mode: raw_mode,
             fan_full_speed: fan_cooling,
             fan_cooling_boost: fan_cooling,
-            fan1_rpm: self.call_get_u32("GetFan1Speed").unwrap_or(0),
-            fan2_rpm: self.call_get_u32("GetFan2Speed").unwrap_or(0),
-            cpu_temp_c: self.call_get_u32("GetCPUTemp").unwrap_or(0),
+            fan1_rpm: self
+                .call_get_u32("GetFan1Speed")
+                .ok()
+                .and_then(filter_wmi_fan_rpm)
+                .unwrap_or(0),
+            fan2_rpm: self
+                .call_get_u32("GetFan2Speed")
+                .ok()
+                .and_then(filter_wmi_fan_rpm)
+                .unwrap_or(0),
+            cpu_temp_c: self
+                .call_get_u32("GetCPUTemp")
+                .ok()
+                .and_then(filter_wmi_temp_c)
+                .unwrap_or(0),
             gpu_temp_c: if include_gpu_temp {
-                self.call_get_u32("GetGPUTemp").unwrap_or(0)
+                self.call_get_u32("GetGPUTemp")
+                    .ok()
+                    .and_then(filter_wmi_temp_c)
+                    .unwrap_or(0)
             } else {
                 0
             },
             gpu_mode,
-            overdrive: self.call_get_u32("GetODStatus").unwrap_or(0) > 0,
-            win_key_locked: self.call_get_u32("GetWinKeyStatus").unwrap_or(0) > 0,
-            touchpad_locked: self.call_get_u32("GetTPStatus").unwrap_or(0) > 0,
-            intelligent_submode: self.call_get_u32("GetIntelligentSubMode").unwrap_or(0),
+            overdrive: self
+                .call_get_u32("GetODStatus")
+                .map(filter_wmi_flag)
+                .unwrap_or(false),
+            win_key_locked: self
+                .call_get_u32("GetWinKeyStatus")
+                .map(filter_wmi_flag)
+                .unwrap_or(false),
+            touchpad_locked: self
+                .call_get_u32("GetTPStatus")
+                .map(filter_wmi_flag)
+                .unwrap_or(false),
+            intelligent_submode: self.get_intelligent_submode().unwrap_or(0),
         }
     }
 
@@ -263,18 +346,24 @@ impl<'a> GameZone<'a> {
     }
 
     pub fn get_gpu_mode(&self) -> Option<GpuWorkingMode> {
-        let gsync_supported = self.call_get_u32("IsSupportGSync").unwrap_or(0) > 0;
-        let igpu_supported = self.call_get_u32("IsSupportIGPUMode").unwrap_or(0) > 0;
+        let gsync_supported = self
+            .call_get_u32("IsSupportGSync")
+            .map(filter_wmi_flag)
+            .unwrap_or(false);
+        let igpu_supported = self
+            .call_get_u32("IsSupportIGPUMode")
+            .map(filter_wmi_flag)
+            .unwrap_or(false);
         if !gsync_supported && !igpu_supported {
             return None;
         }
         let gsync = if gsync_supported {
-            self.get_gsync_status().ok()
+            self.get_gsync_status().ok().filter(|&v| v != u32::MAX)
         } else {
             None
         };
         let igpu = if igpu_supported {
-            self.get_igpu_mode_status().ok()
+            self.get_igpu_mode_status().ok().filter(|&v| v != u32::MAX)
         } else {
             None
         };
@@ -282,7 +371,13 @@ impl<'a> GameZone<'a> {
     }
 
     pub fn get_touchpad_status(&self) -> Result<bool, WmiError> {
-        Ok(self.call_get_u32("GetTPStatus")? > 0)
+        let raw = self.call_get_u32("GetTPStatus")?;
+        if raw == u32::MAX {
+            return Err(WmiError::TypeMismatch(
+                "GetTPStatus returned ACPI error sentinel".into(),
+            ));
+        }
+        Ok(filter_wmi_flag(raw))
     }
 
     /// Sends Lenovo's ACPI/BIOS dGPU presence handshake (`LENOVO_GAMEZONE_DATA::NotifyDGPUStatus`),
@@ -330,27 +425,67 @@ impl<'a> GameZone<'a> {
     }
 
     pub fn get_fan_cooling_status(&self) -> Result<bool, WmiError> {
-        Ok(self.call_get_u32("GetFanCoolingStatus")? > 0)
+        let raw = self.call_get_u32("GetFanCoolingStatus")?;
+        if raw == u32::MAX {
+            return Err(WmiError::TypeMismatch(
+                "GetFanCoolingStatus returned ACPI error sentinel".into(),
+            ));
+        }
+        Ok(filter_wmi_flag(raw))
     }
 
     pub fn get_intelligent_submode(&self) -> Result<u32, WmiError> {
-        self.call_get_u32("GetIntelligentSubMode")
+        let raw = self.call_get_u32("GetIntelligentSubMode")?;
+        if raw == u32::MAX {
+            return Err(WmiError::TypeMismatch(
+                "GetIntelligentSubMode returned ACPI error sentinel".into(),
+            ));
+        }
+        Ok(raw)
     }
 
     pub fn set_intelligent_submode(&self, submode: u32) -> Result<(), WmiError> {
         self.call_set_u32("SetIntelligentSubMode", submode)
     }
 
-    pub fn get_telemetry_fast(&self, include_gpu_temp: bool) -> (u32, u32, u32, u32) {
-        let cpu_temp = self.call_get_u32("GetCPUTemp").unwrap_or(0);
+    pub fn try_get_telemetry_fast(&self, include_gpu_temp: bool) -> Result<(u32, u32, u32, u32), WmiError> {
+        let mut attempted = 0u32;
+        let mut failed = 0u32;
+        let mut last_err: Option<WmiError> = None;
+        let mut call_sensor = |method: &str| -> Result<Option<u32>, WmiError> {
+            attempted += 1;
+            match self.call_get_u32(method) {
+                Ok(v) => Ok(Some(v)),
+                Err(err) => {
+                    if err.is_transport_error() {
+                        return Err(err);
+                    }
+                    failed += 1;
+                    last_err = Some(err);
+                    Ok(None)
+                }
+            }
+        };
+
+        let cpu_temp = call_sensor("GetCPUTemp")?.and_then(filter_wmi_temp_c).unwrap_or(0);
         let gpu_temp = if include_gpu_temp {
-            self.call_get_u32("GetGPUTemp").unwrap_or(0)
+            call_sensor("GetGPUTemp")?.and_then(filter_wmi_temp_c).unwrap_or(0)
         } else {
             0
         };
-        let fan1 = self.call_get_u32("GetFan1Speed").unwrap_or(0);
-        let fan2 = self.call_get_u32("GetFan2Speed").unwrap_or(0);
-        (cpu_temp, gpu_temp, fan1, fan2)
+        let fan1 = call_sensor("GetFan1Speed")?.and_then(filter_wmi_fan_rpm).unwrap_or(0);
+        let fan2 = call_sensor("GetFan2Speed")?.and_then(filter_wmi_fan_rpm).unwrap_or(0);
+        if attempted > 0 && failed == attempted {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
+        Ok((cpu_temp, gpu_temp, fan1, fan2))
+    }
+
+    pub fn get_telemetry_fast(&self, include_gpu_temp: bool) -> (u32, u32, u32, u32) {
+        self.try_get_telemetry_fast(include_gpu_temp)
+            .unwrap_or((0, 0, 0, 0))
     }
 
     pub fn set_overdrive(&self, enabled: bool) -> Result<(), WmiError> {

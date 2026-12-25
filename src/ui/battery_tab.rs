@@ -4,7 +4,7 @@ use crate::config::AutomationConfig;
 use crate::hardware::energy_drv::{AlwaysOnUsbMode, BatteryChargeMode};
 use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::FullHardwareSnapshot;
-use crate::i18n::{is_ro, tr};
+use crate::i18n::{is_ro, tr, tr_plural};
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
     card_frame, icon_button, labeled_toggle, meter_bar, mono_strong, multi_sparkline, page_header,
@@ -101,11 +101,8 @@ pub fn render_battery_tab(
                 };
                 status_badge(ui, src_lbl, src_col);
                 if let Some(cycles) = bat.cycle_count {
-                    let cycle_lbl = if is_ro() {
-                        format!("{cycles} cicluri")
-                    } else {
-                        format!("{cycles} cycles")
-                    };
+                    let cycle_unit = tr_plural(cycles as usize, "cycle", "cycles", "ciclu", "cicluri");
+                    let cycle_lbl = format!("{cycles} {cycle_unit}");
                     status_badge(ui, &cycle_lbl, TEXT_MUTED);
                 }
             });

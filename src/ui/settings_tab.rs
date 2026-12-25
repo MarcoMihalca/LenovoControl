@@ -9,13 +9,14 @@ use crate::config::AppConfig;
 use crate::hardware::gamezone::PowerMode;
 use crate::hardware::services::{ManagedServiceId, ServiceState, ServiceStatus};
 use crate::hardware::FullHardwareSnapshot;
-use crate::i18n::{is_ro, tr, Language};
+use crate::i18n::{is_ro, tr, tr_plural, Language};
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::motion::{animate_eased, ease_out_cubic, DUR_NORMAL};
 use crate::ui::theme::{
-    card_frame, icon_button, meter_bar, page_header, section_heading, segmented_button,
-    setting_toggle_row, status_badge, strong_text, well_frame, ACCENT_OK, ACCENT_PERFORMANCE,
-    ACCENT_QUIET, ACCENT_WARN, BG_WELL, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+    card_frame, get_pending_confirm, icon_button, meter_bar, page_header, section_heading,
+    segmented_button, set_pending_confirm, setting_toggle_row, status_badge, strong_text,
+    take_escape_cancel, well_frame, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN,
+    BG_WELL, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
 };
 use crate::updater::{ReleaseInfo, UpdateState, CURRENT_VERSION};
 
@@ -124,7 +125,11 @@ pub fn render_settings_tab(
     render_services_card(ui, hw.is_elevated, services, wide, actions);
     ui.add_space(10.0);
 
-    // 5. Hardware & BIOS Diagnostics (collapsed by default)
+    // 5. Keyboard Shortcuts Legend
+    render_shortcuts_card(ui);
+    ui.add_space(10.0);
+
+    // 6. Hardware & BIOS Diagnostics (collapsed by default)
     render_diagnostics_card(ui, hw, diagnostic_text, diag_expanded, actions);
 
     *diag_expanded
@@ -133,7 +138,7 @@ pub fn render_settings_tab(
 fn admin_required_tip() -> &'static str {
     tr(
         "Requires Administrator privileges — use Restart as Admin above.",
-        "Necesită drepturi de Administrator — folosește butonul Restart ca Admin de sus.",
+        "Necesită drepturi de Administrator — folosește butonul Repornește ca Admin de sus.",
     )
 }
 
@@ -282,6 +287,10 @@ fn render_updates_card(
                     Some(ACCENT_QUIET),
                     !checking,
                 )
+                .on_disabled_hover_text(tr(
+                    "Already checking GitHub Releases for updates.",
+                    "Se verifică deja GitHub Releases pentru actualizări.",
+                ))
                 .clicked()
                 {
                     actions.push(SettingsUiAction::CheckForUpdates);
@@ -336,7 +345,11 @@ fn render_updates_card(
                     },
                     None,
                     false,
-                );
+                )
+                .on_disabled_hover_text(tr(
+                    "Update operation in progress — please wait.",
+                    "Operațiune de actualizare în curs — așteaptă.",
+                ));
             }
             UpdateState::ReadyToInstall { info, .. } => {
                 let apply_btn = icon_button(
@@ -539,30 +552,43 @@ fn render_startup_card(
                 .color(TEXT_MUTED),
             );
             ui.add_space(4.0);
-            well_frame().show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    for mode in [
-                        AutostartMode::Disabled,
-                        AutostartMode::Normal,
-                        AutostartMode::Minimized,
-                    ] {
-                        let selected = autostart_mode == mode;
-                        let accent = if mode == AutostartMode::Disabled {
-                            ACCENT_WARN
-                        } else {
-                            ACCENT_QUIET
-                        };
-                        if segmented_button(ui, mode.label(), selected, accent).clicked()
-                            && !selected
-                        {
-                            config.ui.start_minimized = mode == AutostartMode::Minimized;
-                            changed = true;
-                            actions.push(SettingsUiAction::SetAutostartMode(mode));
+            ui.add_enabled_ui(hw.is_elevated, |ui| {
+                well_frame().show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        for mode in [
+                            AutostartMode::Disabled,
+                            AutostartMode::Normal,
+                            AutostartMode::Minimized,
+                        ] {
+                            let selected = autostart_mode == mode;
+                            let accent = if mode == AutostartMode::Disabled {
+                                ACCENT_WARN
+                            } else {
+                                ACCENT_QUIET
+                            };
+                            let resp = segmented_button(ui, mode.label(), selected, accent)
+                                .on_disabled_hover_text(admin_required_tip());
+                            if hw.is_elevated && resp.clicked() && !selected {
+                                config.ui.start_minimized = mode == AutostartMode::Minimized;
+                                changed = true;
+                                actions.push(SettingsUiAction::SetAutostartMode(mode));
+                            }
                         }
-                    }
+                    });
                 });
             });
+            if !hw.is_elevated {
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(tr(
+                        "Requires Administrator privileges to modify Task Scheduler.",
+                        "Necesită drepturi de Administrator pentru a modifica Task Scheduler.",
+                    ))
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+                );
+            }
         });
 
         ui.add_space(8.0);
@@ -614,7 +640,12 @@ fn render_startup_card(
                                 *changed = true;
                             }
                         }
-                    });
+                    })
+                    .response
+                    .on_disabled_hover_text(tr(
+                        "Power Mode control is not reported as supported by BIOS.",
+                        "Controlul modului de putere nu este raportat ca suportat de BIOS.",
+                    ));
             });
         };
 
@@ -630,7 +661,7 @@ fn render_startup_card(
                         ui.label(
                             RichText::new(tr(
                                 "Power Mode on app startup",
-                                "Power Mode la pornirea aplicației",
+                                "Mod de Putere la pornirea aplicației",
                             ))
                             .size(12.5)
                             .color(TEXT_PRIMARY),
@@ -653,7 +684,7 @@ fn render_startup_card(
             ui.label(
                 RichText::new(tr(
                     "Power Mode on app startup",
-                    "Power Mode la pornirea aplicației",
+                    "Mod de Putere la pornirea aplicației",
                 ))
                 .size(12.5)
                 .color(TEXT_PRIMARY),
@@ -716,38 +747,22 @@ fn render_startup_card(
             ui.add_space(6.0);
 
             let confirm_id = ui.id().with("settings_uninstall_confirm");
-            let mut pending_ts: Option<Instant> = ui.data(|d| d.get_temp(confirm_id));
-            if let Some(ts) = pending_ts {
-                if ts.elapsed() > Duration::from_secs(4) {
-                    pending_ts = None;
-                }
+            let mut pending = get_pending_confirm::<bool>(ui, confirm_id).unwrap_or(false);
+            if !hw.is_elevated {
+                pending = false;
             }
-            let right_w = 185.0_f32;
-            let label_w = (ui.available_width() - right_w - 16.0).max(160.0);
-            ui.horizontal(|ui| {
-                ui.allocate_ui_with_layout(
-                    Vec2::new(label_w, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_max_width(label_w);
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(
-                            RichText::new(tr("Uninstall LenovoControl", "Dezinstalează LenovoControl"))
-                                .size(12.5)
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.label(
-                            RichText::new(tr(
-                                "Launches the uninstaller (removes autostart and asks before deleting saved settings)",
-                                "Pornește dezinstalatorul (elimină pornirea automată și întreabă înainte de a șterge setările)",
-                            ))
-                            .size(11.0)
-                            .color(TEXT_MUTED),
-                        );
-                    },
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if pending_ts.is_some() {
+            if pending && take_escape_cancel(ui) {
+                pending = false;
+            }
+
+            let uninstall_title = tr("Uninstall LenovoControl", "Dezinstalează LenovoControl");
+            let uninstall_sub = tr(
+                "Launches the uninstaller (removes autostart and asks before deleting saved settings)",
+                "Pornește dezinstalatorul (elimină pornirea automată și întreabă înainte de a șterge setările)",
+            );
+            let render_uninstall_btns =
+                |ui: &mut Ui, pending: &mut bool, actions: &mut Vec<SettingsUiAction>| {
+                    if *pending {
                         let resp = icon_button(
                             ui,
                             IconKind::Warning,
@@ -757,8 +772,13 @@ fn render_startup_card(
                         )
                         .on_disabled_hover_text(admin_required_tip());
                         if hw.is_elevated && resp.clicked() {
-                            pending_ts = None;
+                            *pending = false;
                             actions.push(SettingsUiAction::UninstallApp);
+                        }
+                        if icon_button(ui, IconKind::Close, tr("Cancel", "Anulează"), None, true)
+                            .clicked()
+                        {
+                            *pending = false;
                         }
                     } else {
                         let resp = icon_button(
@@ -770,17 +790,49 @@ fn render_startup_card(
                         )
                         .on_disabled_hover_text(admin_required_tip());
                         if hw.is_elevated && resp.clicked() {
-                            pending_ts = Some(Instant::now());
+                            *pending = true;
                         }
                     }
+                };
+
+            if wide {
+                let right_w = if pending { 310.0_f32 } else { 185.0_f32 };
+                let label_w = (ui.available_width() - right_w - 16.0).max(160.0);
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(label_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_max_width(label_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(
+                                RichText::new(uninstall_title)
+                                    .size(12.5)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(RichText::new(uninstall_sub).size(11.0).color(TEXT_MUTED));
+                        },
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            render_uninstall_btns(ui, &mut pending, actions);
+                        });
+                    });
                 });
-            });
-            if let Some(ts) = pending_ts {
-                ui.data_mut(|d| d.insert_temp(confirm_id, ts));
-                ui.ctx().request_repaint_after(Duration::from_millis(500));
             } else {
-                ui.data_mut(|d| d.remove::<Instant>(confirm_id));
+                ui.label(
+                    RichText::new(uninstall_title)
+                        .size(12.5)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(RichText::new(uninstall_sub).size(11.0).color(TEXT_MUTED));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    render_uninstall_btns(ui, &mut pending, actions);
+                });
             }
+
+            set_pending_confirm(ui, confirm_id, pending.then_some(true));
         }
     });
     changed
@@ -851,18 +903,22 @@ fn render_backup_card(
         }
 
         if let Some(pending) = pending_import {
+            if take_escape_cancel(ui) {
+                actions.push(SettingsUiAction::CancelImportFullConfig);
+            }
             ui.add_space(6.0);
             let n = pending.config.custom_presets.len();
+            let prof_word = tr_plural(n, "profile", "profiles", "profil", "profiluri");
             let prompt = if is_ro() {
                 let legacy_note = if pending.from_legacy { " (format vechi)" } else { "" };
                 format!(
-                    "Înlocuiești configurația curentă cu „{}” ({n} profiluri{legacy_note})?",
+                    "Înlocuiești configurația curentă cu „{}” ({n} {prof_word}{legacy_note})?",
                     pending.filename
                 )
             } else {
                 let legacy_note = if pending.from_legacy { " (legacy config)" } else { "" };
                 format!(
-                    "Replace current config with \"{}\" ({n} profiles{legacy_note})?",
+                    "Replace current config with \"{}\" ({n} {prof_word}{legacy_note})?",
                     pending.filename
                 )
             };
@@ -912,7 +968,6 @@ fn render_backup_card(
                         }
                     });
                 });
-            ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
 
         ui.add_space(8.0);
@@ -1003,6 +1058,10 @@ fn render_services_card(
                     None,
                     !services.loading,
                 )
+                .on_disabled_hover_text(tr(
+                    "Already querying Lenovo services.",
+                    "Se verifică deja serviciile Lenovo.",
+                ))
                 .clicked()
                 {
                     actions.push(SettingsUiAction::RefreshServices);
@@ -1044,13 +1103,13 @@ fn render_services_card(
             return;
         }
 
-        ui.add_space(8.0);
-        for (idx, item) in services.items.iter().enumerate() {
-            if idx > 0 {
-                ui.add_space(5.0);
-                ui.separator();
-                ui.add_space(5.0);
-            }
+        let (not_installed_items, primary_items): (Vec<&ServiceStatus>, Vec<&ServiceStatus>) =
+            services
+                .items
+                .iter()
+                .partition(|s| s.state == ServiceState::NotInstalled);
+
+        let render_service_row = |ui: &mut Ui, item: &ServiceStatus, actions: &mut Vec<SettingsUiAction>| {
             let is_busy = services.busy.contains(&item.id);
             let badge_col = match item.state {
                 ServiceState::Running => ACCENT_OK,
@@ -1067,7 +1126,11 @@ fn render_services_card(
                         tr("Working...", "Se aplică..."),
                         None,
                         false,
-                    );
+                    )
+                    .on_disabled_hover_text(tr(
+                        "Service state change in progress.",
+                        "Schimbarea stării serviciului este în curs.",
+                    ));
                 } else {
                     match item.state {
                         ServiceState::Running => {
@@ -1139,6 +1202,16 @@ fn render_services_card(
                             ui.label(
                                 RichText::new(item.id.hint()).size(11.0).color(TEXT_MUTED),
                             );
+                            if item.state == ServiceState::Unavailable {
+                                if let Some(ref detail) = item.detail {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(detail).size(10.5).color(TEXT_MUTED),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
                         },
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1152,6 +1225,14 @@ fn render_services_card(
                         .color(TEXT_PRIMARY),
                 );
                 ui.label(RichText::new(item.id.hint()).size(11.0).color(TEXT_MUTED));
+                if item.state == ServiceState::Unavailable {
+                    if let Some(ref detail) = item.detail {
+                        ui.add(
+                            egui::Label::new(RichText::new(detail).size(10.5).color(TEXT_MUTED))
+                                .wrap(),
+                        );
+                    }
+                }
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     let badge_resp = ui
@@ -1169,7 +1250,11 @@ fn render_services_card(
                             tr("Working...", "Se aplică..."),
                             None,
                             false,
-                        );
+                        )
+                        .on_disabled_hover_text(tr(
+                            "Service state change in progress.",
+                            "Schimbarea stării serviciului este în curs.",
+                        ));
                     } else {
                         match item.state {
                             ServiceState::Running => {
@@ -1216,7 +1301,137 @@ fn render_services_card(
                     }
                 });
             }
+        };
+
+        ui.add_space(8.0);
+        for (idx, item) in primary_items.iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(5.0);
+                ui.separator();
+                ui.add_space(5.0);
+            }
+            render_service_row(ui, item, actions);
         }
+
+        if !not_installed_items.is_empty() {
+            if !primary_items.is_empty() {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(5.0);
+            }
+            let expand_id = ui.id().with("settings_not_installed_services_expanded");
+            let mut expanded: bool = ui.data(|d| d.get_temp(expand_id)).unwrap_or(false);
+            let n = not_installed_items.len();
+            let unit = tr_plural(
+                n,
+                "OEM service not installed",
+                "OEM services not installed",
+                "serviciu OEM neinstalat",
+                "servicii OEM neinstalate",
+            );
+            let summary_lbl = format!("{n} {unit}");
+            let header_row = ui.horizontal(|ui| {
+                paint_rotating_chevron(
+                    ui,
+                    ui.id().with("settings_not_installed_chevron"),
+                    expanded,
+                    TEXT_MUTED,
+                );
+                ui.label(RichText::new(&summary_lbl).size(11.5).color(TEXT_MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(if expanded {
+                            tr("Hide", "Ascunde")
+                        } else {
+                            tr("Show", "Arată")
+                        })
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                    );
+                });
+            });
+            let click = ui
+                .interact(header_row.response.rect, expand_id.with("btn"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            click.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::CollapsingHeader,
+                    true,
+                    expanded,
+                    summary_lbl.clone(),
+                )
+            });
+            if click.has_focus() {
+                ui.painter().rect_stroke(
+                    header_row.response.rect.expand(2.0),
+                    CornerRadius::same(5),
+                    Stroke::new(1.5_f32, ACCENT_QUIET),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            if click.clicked() {
+                expanded = !expanded;
+            }
+            ui.data_mut(|d| d.insert_temp(expand_id, expanded));
+
+            if expanded {
+                ui.add_space(6.0);
+                for (idx, item) in not_installed_items.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(4.0);
+                    }
+                    render_service_row(ui, item, actions);
+                }
+            }
+        }
+    });
+}
+
+fn render_shortcuts_card(ui: &mut Ui) {
+    card_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            draw_icon(ui, IconKind::Keyboard, 15.0, ACCENT_QUIET);
+            ui.label(strong_text(
+                tr("Keyboard Shortcuts", "Scurtături Tastatură"),
+                13.5,
+                TEXT_PRIMARY,
+            ));
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(14.0, 6.0);
+            for (key, desc) in [
+                ("Ctrl+1..6", tr("Switch tabs", "Schimbă taburile")),
+                ("F5", tr("Refresh hardware", "Reîmprospătează")),
+                (
+                    "Esc",
+                    tr("Close modal / cancel confirm", "Închide modal / anulează"),
+                ),
+                ("Fn+Q", tr("Cycle Power Mode", "Schimbă Power Mode")),
+                (
+                    tr("Arrows", "Săgeți"),
+                    tr("Edit focused fan curve", "Editează curba focusată"),
+                ),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    Frame::new()
+                        .fill(BG_WELL)
+                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(key)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(TEXT_PRIMARY),
+                            );
+                        });
+                    ui.label(RichText::new(desc).size(11.5).color(TEXT_MUTED));
+                });
+            }
+        });
     });
 }
 
@@ -1250,11 +1465,15 @@ fn render_diagnostics_card(
 ) {
     card_frame().show(ui, |ui| {
         let diag_wide = ui.available_width() >= 660.0;
-        let limits_badge = if is_ro() {
-            format!("{} limite BIOS", hw.power_limits.len())
-        } else {
-            format!("{} BIOS limits", hw.power_limits.len())
-        };
+        let n_limits = hw.power_limits.len();
+        let limit_word = tr_plural(
+            n_limits,
+            "BIOS limit",
+            "BIOS limits",
+            "limită BIOS",
+            "limite BIOS",
+        );
+        let limits_badge = format!("{n_limits} {limit_word}");
 
         let header_row = ui.horizontal(|ui| {
             let toggle_resp = ui
@@ -1281,6 +1500,14 @@ fn render_diagnostics_card(
                         Sense::click(),
                     )
                     .on_hover_cursor(CursorIcon::PointingHand);
+                click.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::CollapsingHeader,
+                        true,
+                        true,
+                        tr("Hardware & BIOS Diagnostics", "Diagnostic Hardware & BIOS"),
+                    )
+                });
                 if click.has_focus() {
                     ui.painter().rect_stroke(
                         toggle_resp.rect.expand(2.0),
@@ -1345,6 +1572,14 @@ fn render_diagnostics_card(
                     Sense::click(),
                 )
                 .on_hover_cursor(CursorIcon::PointingHand);
+            full_click.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::CollapsingHeader,
+                    true,
+                    false,
+                    tr("Hardware & BIOS Diagnostics", "Diagnostic Hardware & BIOS"),
+                )
+            });
             if full_click.has_focus() {
                 ui.painter().rect_stroke(
                     header_row.response.rect.expand(2.0),

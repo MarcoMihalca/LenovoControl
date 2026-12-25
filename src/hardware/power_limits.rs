@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 use crate::hardware::gamezone::PowerMode;
-use crate::hardware::wmi_client::{WmiClient, WmiError, WmiValue};
+use crate::hardware::wmi_client::{filter_wmi_flag, filter_wmi_temp_c, WmiClient, WmiError, WmiValue};
 
 pub const CLASS_CAPABILITY_00: &str = "LENOVO_CAPABILITY_DATA_00";
 pub const CLASS_CAPABILITY_01: &str = "LENOVO_CAPABILITY_DATA_01";
@@ -224,8 +224,8 @@ pub fn read_power_limits_and_presets(
     for r in rows {
         let id = r.get_u32("IDs").unwrap_or(0);
         let cap = r.get_u32("Capability").unwrap_or(0);
-        // Bit 0 or non-zero capability indicates feature is supported/writable
-        if id == 0 || cap == 0 {
+        // Bit 0 or non-zero capability indicates feature is supported/writable (reject -1 sentinel)
+        if id == 0 || !filter_wmi_flag(cap) {
             continue;
         }
         // Only expose Custom-mode (0xFF00) or mode-agnostic (0x0000) tunable ranges
@@ -235,7 +235,7 @@ pub fn read_power_limits_and_presets(
         }
         let min = r.get_u32("MinValue").unwrap_or(0);
         let max = r.get_u32("MaxValue").unwrap_or(0);
-        if max <= min {
+        if min == u32::MAX || max == u32::MAX || max <= min {
             continue;
         }
         let step = r.get_u32("Step").unwrap_or(1).max(1);
@@ -309,39 +309,65 @@ pub struct Gen8Sensors {
     pub fan2_rpm: Option<u32>,
 }
 
+/// Normalizes a Gen 8+ `LENOVO_OTHER_METHOD` fan RPM value, rejecting ACPI error sentinels
+/// (`u32::MAX`, `0xFFFF`, or implausible values `> 15_000` RPM).
+pub fn norm_gen8_fan_rpm(raw: u32) -> Option<u32> {
+    if raw == u32::MAX || raw > 15_000 {
+        None
+    } else if raw > 0 && raw < 100 {
+        // Some BIOS revisions return RPM directly (e.g. 2200), others return RPM/100 (e.g. 22)
+        Some(raw * 100)
+    } else {
+        Some(raw)
+    }
+}
+
 /// Reads Gen 8 live sensors (CPU temp, optional GPU temp, Fan 1 RPM, Fan 2 RPM) from `LENOVO_OTHER_METHOD`
 /// using a cached instance path (avoiding repeated `SELECT * FROM LENOVO_OTHER_METHOD` scans).
 /// When `include_gpu_temp == false` (dGPU sleeping in D3Cold or disconnected), skips `CAP_GPU_CURRENT_TEMP`
 /// (`0x0505_0000`) so polling never wakes a sleeping NVIDIA dGPU.
+///
+/// Propagates COM/WMI transport errors immediately, and returns the last error if every attempted
+/// sensor call fails, so callers can invalidate `cached_other_path` and reconnect cleanly.
 pub fn read_gen8_sensors_cached(
     wmi: &WmiClient,
     other_path: &str,
     include_gpu_temp: bool,
 ) -> Result<Gen8Sensors, WmiError> {
-    let norm_rpm = |raw: u32| -> u32 {
-        // Some BIOS revisions return RPM directly (e.g. 2200), others return RPM/100 (e.g. 22)
-        if raw > 0 && raw < 100 {
-            raw * 100
-        } else {
-            raw
+    let mut attempted = 0u32;
+    let mut failed = 0u32;
+    let mut last_err: Option<WmiError> = None;
+
+    let mut query_sensor = |cap_id: u32| -> Result<Option<u32>, WmiError> {
+        attempted += 1;
+        match get_feature_value(wmi, other_path, cap_id) {
+            Ok(v) => Ok(Some(v)),
+            Err(err) => {
+                if err.is_transport_error() {
+                    return Err(err);
+                }
+                failed += 1;
+                last_err = Some(err);
+                Ok(None)
+            }
         }
     };
-    let cpu_temp_c = get_feature_value(wmi, other_path, CAP_CPU_CURRENT_TEMP)
-        .ok()
-        .filter(|&v| v > 0 && v < 150);
+
+    let cpu_temp_c = query_sensor(CAP_CPU_CURRENT_TEMP)?.and_then(filter_wmi_temp_c);
     let gpu_temp_c = if include_gpu_temp {
-        get_feature_value(wmi, other_path, CAP_GPU_CURRENT_TEMP)
-            .ok()
-            .filter(|&v| v > 0 && v < 150)
+        query_sensor(CAP_GPU_CURRENT_TEMP)?.and_then(filter_wmi_temp_c)
     } else {
         None
     };
-    let fan1_rpm = get_feature_value(wmi, other_path, CAP_CPU_CURRENT_FAN_SPEED)
-        .ok()
-        .map(norm_rpm);
-    let fan2_rpm = get_feature_value(wmi, other_path, CAP_GPU_CURRENT_FAN_SPEED)
-        .ok()
-        .map(norm_rpm);
+    let fan1_rpm = query_sensor(CAP_CPU_CURRENT_FAN_SPEED)?.and_then(norm_gen8_fan_rpm);
+    let fan2_rpm = query_sensor(CAP_GPU_CURRENT_FAN_SPEED)?.and_then(norm_gen8_fan_rpm);
+
+    if attempted > 0 && failed == attempted {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+    }
+
     Ok(Gen8Sensors {
         cpu_temp_c,
         gpu_temp_c,
@@ -379,7 +405,13 @@ pub fn set_dgpu_device_status_other(wmi: &WmiClient, available: bool) -> Result<
 
 pub fn get_fan_full_speed_other(wmi: &WmiClient) -> Result<bool, WmiError> {
     let path = wmi.first_instance_path(CLASS_OTHER_METHOD)?;
-    Ok(get_feature_value(wmi, &path, CAP_FAN_FULL_SPEED)? > 0)
+    let raw = get_feature_value(wmi, &path, CAP_FAN_FULL_SPEED)?;
+    if raw == u32::MAX {
+        return Err(WmiError::TypeMismatch(
+            "CAP_FAN_FULL_SPEED returned ACPI error sentinel".into(),
+        ));
+    }
+    Ok(filter_wmi_flag(raw))
 }
 
 pub fn set_fan_full_speed_other(wmi: &WmiClient, enabled: bool) -> Result<(), WmiError> {
@@ -466,5 +498,16 @@ mod tests {
         assert_eq!(presets.quiet.get(&0x0202_FF00), Some(&60));
         assert_eq!(presets.balanced.get(&0x0202_FF00), Some(&85));
         assert_eq!(presets.performance.get(&0x0202_FF00), Some(&115));
+    }
+
+    #[test]
+    fn norm_gen8_fan_rpm_scales_and_rejects_sentinels() {
+        assert_eq!(norm_gen8_fan_rpm(0), Some(0));
+        assert_eq!(norm_gen8_fan_rpm(22), Some(2200));
+        assert_eq!(norm_gen8_fan_rpm(2200), Some(2200));
+        assert_eq!(norm_gen8_fan_rpm(15_000), Some(15_000));
+        assert_eq!(norm_gen8_fan_rpm(15_001), None);
+        assert_eq!(norm_gen8_fan_rpm(0xFFFF), None);
+        assert_eq!(norm_gen8_fan_rpm(u32::MAX), None);
     }
 }

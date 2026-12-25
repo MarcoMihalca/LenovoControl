@@ -126,10 +126,94 @@ pub struct TelemetrySnapshot {
     pub dgpu: GpuTelemetry,
 }
 
+#[derive(Clone, Copy)]
+struct NvmlSyncState {
+    busy: bool,
+    handle_open: bool,
+    drop_requested: bool,
+}
+
+static NVML_IDLE: (std::sync::Mutex<NvmlSyncState>, std::sync::Condvar) = (
+    std::sync::Mutex::new(NvmlSyncState {
+        busy: false,
+        handle_open: false,
+        drop_requested: false,
+    }),
+    std::sync::Condvar::new(),
+);
+
+struct NvmlBusyGuard;
+
+impl NvmlBusyGuard {
+    fn acquire() -> Self {
+        let mut st = NVML_IDLE.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.busy = true;
+        Self
+    }
+}
+
+impl Drop for NvmlBusyGuard {
+    fn drop(&mut self) {
+        let mut st = NVML_IDLE.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.busy = false;
+        NVML_IDLE.1.notify_all();
+    }
+}
+
+fn set_nvml_handle_open(open: bool) {
+    let mut st = NVML_IDLE.0.lock().unwrap_or_else(|e| e.into_inner());
+    st.handle_open = open;
+    if !open {
+        st.drop_requested = false;
+    }
+    NVML_IDLE.1.notify_all();
+}
+
+fn is_nvml_drop_requested() -> bool {
+    NVML_IDLE
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drop_requested
+}
+
+/// Waits deterministically until no `QueryNvml` call is executing AND any cached `Nvml` handle
+/// held by the telemetry thread has been dropped. Returns `true` if idle before `timeout`.
+pub fn wait_for_nvml_idle(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut guard = NVML_IDLE.0.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.busy && !guard.handle_open {
+        return true;
+    }
+    guard.drop_requested = true;
+    NVML_IDLE.1.notify_all();
+    while guard.busy || guard.handle_open {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        let (g, timed_out) = NVML_IDLE
+            .1
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = g;
+        if !guard.busy && !guard.handle_open {
+            return true;
+        }
+        if timed_out.timed_out() && Instant::now() >= deadline {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TelemetryStore {
     pub latest: TelemetrySnapshot,
     pub history: VecDeque<TelemetrySnapshot>,
+    pub generation: u64,
 }
 
 impl TelemetryStore {
@@ -139,6 +223,7 @@ impl TelemetryStore {
             self.history.pop_front();
         }
         self.history.push_back(snap);
+        self.generation = self.generation.wrapping_add(1);
     }
 }
 
@@ -149,7 +234,8 @@ pub fn read_ac_online() -> bool {
             return status.ACLineStatus == 1;
         }
     }
-    true
+    // Fail closed so AC-only modes / automations are never enabled on API failure.
+    false
 }
 
 pub fn read_battery_telemetry() -> BatteryTelemetry {
@@ -333,6 +419,7 @@ pub fn probe_nvml_once() -> GpuTelemetry {
             ..Default::default()
         };
     }
+    let _nvml_busy = NvmlBusyGuard::acquire();
     let Ok(nvml) = Nvml::init() else {
         return GpuTelemetry {
             state: DgpuPowerState::Inactive,
@@ -980,16 +1067,49 @@ pub fn read_drives_space() -> Vec<DriveSpaceInfo> {
 }
 
 fn compute_disk_delta(prev: DiskPerfRaw, curr: DiskPerfRaw) -> (f32, f32, f32) {
-    let dt_100ns = (curr.query_time - prev.query_time).max(1) as f64;
-    let dt_sec = (dt_100ns / 10_000_000.0).max(0.05);
-    let busy_100ns = ((curr.read_time - prev.read_time).max(0)
-        + (curr.write_time - prev.write_time).max(0)) as f64;
-    let util_pct = ((busy_100ns / dt_100ns) * 100.0).clamp(0.0, 100.0) as f32;
-    let read_mb_s =
-        ((curr.bytes_read - prev.bytes_read).max(0) as f64 / (1024.0 * 1024.0) / dt_sec) as f32;
-    let write_mb_s =
-        ((curr.bytes_written - prev.bytes_written).max(0) as f64 / (1024.0 * 1024.0) / dt_sec)
-            as f32;
+    if curr.query_time <= prev.query_time {
+        return (0.0, 0.0, 0.0);
+    }
+    let dt_100ns = (curr.query_time as i128)
+        .saturating_sub(prev.query_time as i128)
+        .max(1) as u64;
+    let dt_sec = (dt_100ns as f64 / 10_000_000.0).max(0.05);
+
+    // Derive busy time from `dt - d_idle` when idle_time is populated so overlapping NVMe
+    // read/write queues are never double-counted above actual wall-clock utilization.
+    let busy_100ns = if (curr.idle_time > 0 || prev.idle_time > 0)
+        && curr.idle_time >= prev.idle_time
+    {
+        let d_idle = (curr.idle_time as i128).saturating_sub(prev.idle_time as i128) as u64;
+        dt_100ns.saturating_sub(d_idle)
+    } else {
+        let d_read = if curr.read_time >= prev.read_time {
+            (curr.read_time as i128).saturating_sub(prev.read_time as i128) as u64
+        } else {
+            0
+        };
+        let d_write = if curr.write_time >= prev.write_time {
+            (curr.write_time as i128).saturating_sub(prev.write_time as i128) as u64
+        } else {
+            0
+        };
+        d_read.saturating_add(d_write)
+    };
+
+    let d_read_bytes = if curr.bytes_read >= prev.bytes_read {
+        (curr.bytes_read as i128).saturating_sub(prev.bytes_read as i128) as u64
+    } else {
+        0
+    };
+    let d_write_bytes = if curr.bytes_written >= prev.bytes_written {
+        (curr.bytes_written as i128).saturating_sub(prev.bytes_written as i128) as u64
+    } else {
+        0
+    };
+
+    let util_pct = ((busy_100ns as f64 / dt_100ns as f64) * 100.0).clamp(0.0, 100.0) as f32;
+    let read_mb_s = (d_read_bytes as f64 / (1024.0 * 1024.0) / dt_sec) as f32;
+    let write_mb_s = (d_write_bytes as f64 / (1024.0 * 1024.0) / dt_sec) as f32;
     (util_pct, read_mb_s, write_mb_s)
 }
 
@@ -1089,8 +1209,18 @@ pub fn spawn_telemetry_thread(
             let mut prev_disk = read_disk_perf_raw(os_drive_idx);
             let mut last_slow_disk_check = Instant::now() - Duration::from_secs(60);
             let mut cached_drives = read_drives_space();
-            let mut cached_disk_temp = read_nvme_temperature_c();
-            let wmi = WmiClient::connect_root_wmi().ok();
+            let mut cached_disk_temp = if display_on.load(Ordering::Relaxed) {
+                read_nvme_temperature_c()
+            } else {
+                None
+            };
+            let mut wmi = WmiClient::connect_root_wmi().ok();
+            let mut wmi_backoff = Duration::from_secs(2);
+            let mut next_wmi_retry: Option<Instant> = if wmi.is_none() {
+                Some(Instant::now() + wmi_backoff)
+            } else {
+                None
+            };
             // Cache LENOVO_OTHER_METHOD & GameZone handles once with 30s backoff when absent
             // so Gen 6/7 or non-Lenovo machines never hammer WMI class enumeration every second.
             let mut cached_other_path = wmi
@@ -1107,14 +1237,25 @@ pub fn spawn_telemetry_thread(
             let mut cpu_power_monitor = CpuPowerMonitor::new();
             let mut pnp_monitor = DgpuPnpMonitor::new();
             let mut nvml: Option<Nvml> = None;
+            let mut nvml_init_backoff = Duration::from_secs(10);
+            let mut nvml_next_init_at: Option<Instant> = None;
             let mut cached_dgpu_name: Option<String> = None;
             let mut cached_igpu_name: Option<String> = None;
             let mut nvml_inactive_cooldown_until: Option<Instant> = None;
+
+            struct NvmlStateResetGuard;
+            impl Drop for NvmlStateResetGuard {
+                fn drop(&mut self) {
+                    set_nvml_handle_open(false);
+                }
+            }
+            let _nvml_exit_guard = NvmlStateResetGuard;
 
             while !stop.load(Ordering::Relaxed) {
                 if system_suspended.load(Ordering::Relaxed) {
                     // Drop NVML while suspended so nothing blocks sleep / D3Cold transitions.
                     nvml = None;
+                    set_nvml_handle_open(false);
                     nvml_inactive_cooldown_until = None;
                     std::thread::sleep(Duration::from_millis(250));
                     continue;
@@ -1160,12 +1301,14 @@ pub fn spawn_telemetry_thread(
                     prev_disk = curr_disk;
                 }
 
-                // Refresh drive free space & NVMe temperature every 5s
+                // Refresh drive free space & NVMe temperature every 5s (skip NVMe probe while display is off)
                 if last_slow_disk_check.elapsed() >= Duration::from_secs(5) {
                     last_slow_disk_check = Instant::now();
                     cached_drives = read_drives_space();
-                    if let Some(t) = read_nvme_temperature_c() {
-                        cached_disk_temp = Some(t);
+                    if is_display_on {
+                        if let Some(t) = read_nvme_temperature_c() {
+                            cached_disk_temp = Some(t);
+                        }
                     }
                 }
                 let total_used_gb: f32 = cached_drives.iter().map(|d| d.used_gb).sum();
@@ -1185,7 +1328,10 @@ pub fn spawn_telemetry_thread(
                 let force_reinit = dgpu_force_refresh.swap(false, Ordering::AcqRel);
                 if force_reinit {
                     nvml = None;
+                    set_nvml_handle_open(false);
                     nvml_inactive_cooldown_until = None;
+                    nvml_init_backoff = Duration::from_secs(10);
+                    nvml_next_init_at = None;
                 }
                 let pnp_info = pnp_monitor.probe(force_reinit);
                 let pnp_power = pnp_info.as_ref().map(|i| i.power);
@@ -1194,14 +1340,38 @@ pub fn spawn_telemetry_thread(
                 // never pokes a transitioning or D3Cold dGPU.
                 let poll_gpu_temp = dgpu_awake_d0 && actively_viewed;
 
-                // 2. Read live Lenovo sensors: prefer cached LENOVO_OTHER_METHOD (Gen 8+), fall back
-                //    to cached LENOVO_GAMEZONE_DATA (Gen 6/7), skipping GPU temp when dGPU sleeps!
-                if cached_other_path.is_none() && last_other_probe.elapsed() >= Duration::from_secs(30) {
+                // 2. Reconnect WMI client with bounded backoff if disconnected or winmgmt restarted.
+                if wmi.is_none() && next_wmi_retry.is_none_or(|t| Instant::now() >= t) {
+                    match WmiClient::connect_root_wmi() {
+                        Ok(client) => {
+                            tracing::info!("Telemetry thread reconnected to root\\WMI");
+                            wmi = Some(client);
+                            wmi_backoff = Duration::from_secs(2);
+                            next_wmi_retry = None;
+                            cached_other_path = None;
+                            cached_gz = None;
+                            last_other_probe = Instant::now() - Duration::from_secs(60);
+                            last_gz_probe = Instant::now() - Duration::from_secs(60);
+                        }
+                        Err(_) => {
+                            wmi_backoff = (wmi_backoff * 2).min(Duration::from_secs(30));
+                            next_wmi_retry = Some(Instant::now() + wmi_backoff);
+                        }
+                    }
+                }
+
+                // Read live Lenovo sensors: prefer cached LENOVO_OTHER_METHOD (Gen 8+), fall back
+                // to cached LENOVO_GAMEZONE_DATA (Gen 6/7), skipping GPU temp when dGPU sleeps!
+                if wmi.is_some()
+                    && cached_other_path.is_none()
+                    && last_other_probe.elapsed() >= Duration::from_secs(30)
+                {
                     last_other_probe = Instant::now();
                     cached_other_path = wmi
                         .as_ref()
                         .and_then(|c| c.first_instance_path(CLASS_OTHER_METHOD).ok());
                 }
+                let mut drop_wmi_client = false;
                 let (cpu_temp, mut gpu_temp, fan1, fan2) = match (wmi.as_ref(), cached_other_path.as_deref()) {
                     (Some(c), Some(path)) => match power_limits::read_gen8_sensors_cached(c, path, poll_gpu_temp) {
                         Ok(s) => (
@@ -1210,9 +1380,13 @@ pub fn spawn_telemetry_thread(
                             s.fan1_rpm.unwrap_or(0),
                             s.fan2_rpm.unwrap_or(0),
                         ),
-                        Err(_) => {
+                        Err(err) => {
+                            tracing::debug!("read_gen8_sensors_cached failed (invalidating cache): {err}");
                             cached_other_path = None;
                             last_other_probe = Instant::now();
+                            if err.is_transport_error() {
+                                drop_wmi_client = true;
+                            }
                             (0, 0, 0, 0)
                         }
                     },
@@ -1221,16 +1395,34 @@ pub fn spawn_telemetry_thread(
                             last_gz_probe = Instant::now();
                             cached_gz = GameZone::open(c).ok();
                         }
-                        cached_gz
-                            .as_ref()
-                            .map(|gz| gz.get_telemetry_fast(poll_gpu_temp))
-                            .unwrap_or((0, 0, 0, 0))
+                        match cached_gz.as_ref() {
+                            Some(gz) => match gz.try_get_telemetry_fast(poll_gpu_temp) {
+                                Ok(vals) => vals,
+                                Err(err) => {
+                                    tracing::debug!("GameZone telemetry failed (invalidating cache): {err}");
+                                    cached_gz = None;
+                                    last_gz_probe = Instant::now();
+                                    if err.is_transport_error() {
+                                        drop_wmi_client = true;
+                                    }
+                                    (0, 0, 0, 0)
+                                }
+                            },
+                            None => (0, 0, 0, 0),
+                        }
                     }
                     _ => (0, 0, 0, 0),
                 };
+                if drop_wmi_client {
+                    wmi = None;
+                    cached_other_path = None;
+                    cached_gz = None;
+                    next_wmi_retry = Some(Instant::now() + wmi_backoff);
+                }
 
-                // 3. Sleep-safe dGPU NVML sampling with automatic handle release & 6s Optimus sleep grace.
-                let nvml_paused = dgpu_nvml_paused.load(Ordering::Acquire) > 0;
+                // 3. Sleep-safe dGPU NVML sampling with RAII busy guard, deterministic handle release
+                //    & 6s Optimus sleep grace.
+                let nvml_paused = dgpu_nvml_paused.load(Ordering::Acquire) > 0 || is_nvml_drop_requested();
                 let in_cooldown = nvml_inactive_cooldown_until
                     .is_some_and(|until| Instant::now() < until);
 
@@ -1243,7 +1435,10 @@ pub fn spawn_telemetry_thread(
                 ) {
                     NvmlPollAction::DropAndPoweredOff { pnp_present } => {
                         nvml = None;
+                        set_nvml_handle_open(false);
                         nvml_inactive_cooldown_until = None;
+                        nvml_init_backoff = Duration::from_secs(10);
+                        nvml_next_init_at = None;
                         GpuTelemetry {
                             active: false,
                             state: DgpuPowerState::PoweredOff,
@@ -1254,6 +1449,7 @@ pub fn spawn_telemetry_thread(
                     }
                     NvmlPollAction::DropAndPassiveInactive => {
                         nvml = None;
+                        set_nvml_handle_open(false);
                         GpuTelemetry {
                             active: false,
                             state: DgpuPowerState::Inactive,
@@ -1264,38 +1460,77 @@ pub fn spawn_telemetry_thread(
                         }
                     }
                     NvmlPollAction::QueryNvml => {
-                        if nvml.is_none() {
-                            nvml = Nvml::init().ok();
-                        }
-                        if let Some(ref nvml_ctx) = nvml {
-                            let mut g = query_nvml_snapshot(nvml_ctx, true);
-                            if g.name.is_some() {
-                                cached_dgpu_name = g.name.clone();
-                            } else {
-                                g.name = cached_dgpu_name.clone();
-                            }
-                            if gpu_temp == 0 {
-                                if let Some(t) = g.temp_c {
-                                    gpu_temp = t;
-                                }
-                            }
-                            // If dGPU is awake with ZERO apps and NO external monitor, drop NVML
-                            // immediately and enforce a 6s sleep-grace window so Optimus enters D3Cold!
-                            if g.state == DgpuPowerState::Inactive {
-                                nvml = None;
-                                nvml_inactive_cooldown_until =
-                                    Some(Instant::now() + Duration::from_secs(6));
-                            } else {
-                                nvml_inactive_cooldown_until = None;
-                            }
-                            g
-                        } else {
+                        let _nvml_busy = NvmlBusyGuard::acquire();
+                        if dgpu_nvml_paused.load(Ordering::Acquire) > 0 || is_nvml_drop_requested() {
+                            nvml = None;
+                            set_nvml_handle_open(false);
                             GpuTelemetry {
                                 active: false,
                                 state: DgpuPowerState::Inactive,
                                 pnp_present: true,
                                 name: cached_dgpu_name.clone(),
+                                temp_c: (gpu_temp > 0).then_some(gpu_temp),
                                 ..Default::default()
+                            }
+                        } else {
+                            if nvml.is_none()
+                                && nvml_next_init_at.is_none_or(|t| Instant::now() >= t)
+                            {
+                                match Nvml::init() {
+                                    Ok(handle) => {
+                                        nvml = Some(handle);
+                                        set_nvml_handle_open(true);
+                                        nvml_init_backoff = Duration::from_secs(10);
+                                        nvml_next_init_at = None;
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            "Nvml::init() failed (backing off {:?}): {err}",
+                                            nvml_init_backoff
+                                        );
+                                        nvml_next_init_at = Some(Instant::now() + nvml_init_backoff);
+                                        nvml_init_backoff =
+                                            (nvml_init_backoff + Duration::from_secs(10))
+                                                .min(Duration::from_secs(30));
+                                    }
+                                }
+                            }
+                            if let Some(ref nvml_ctx) = nvml {
+                                let mut g = query_nvml_snapshot(nvml_ctx, true);
+                                if g.name.is_some() {
+                                    cached_dgpu_name = g.name.clone();
+                                } else {
+                                    g.name = cached_dgpu_name.clone();
+                                }
+                                if gpu_temp == 0 {
+                                    if let Some(t) = g.temp_c {
+                                        gpu_temp = t;
+                                    }
+                                }
+                                // If dGPU is awake with ZERO apps and NO external monitor, OR a pause
+                                // arrived while querying, drop NVML immediately before releasing _nvml_busy!
+                                if g.state == DgpuPowerState::Inactive
+                                    || dgpu_nvml_paused.load(Ordering::Acquire) > 0
+                                    || is_nvml_drop_requested()
+                                {
+                                    nvml = None;
+                                    set_nvml_handle_open(false);
+                                    if g.state == DgpuPowerState::Inactive {
+                                        nvml_inactive_cooldown_until =
+                                            Some(Instant::now() + Duration::from_secs(6));
+                                    }
+                                } else {
+                                    nvml_inactive_cooldown_until = None;
+                                }
+                                g
+                            } else {
+                                GpuTelemetry {
+                                    active: false,
+                                    state: DgpuPowerState::Inactive,
+                                    pnp_present: true,
+                                    name: cached_dgpu_name.clone(),
+                                    ..Default::default()
+                                }
                             }
                         }
                     }
@@ -1351,14 +1586,26 @@ pub fn spawn_telemetry_thread(
                 {
                     if display_on.load(Ordering::Relaxed) != is_display_on
                         || system_suspended.load(Ordering::Relaxed)
+                        || (!is_visible && window_visible.load(Ordering::Relaxed))
                     {
                         break;
                     }
                     let chunk = 200.min(sleep_ms - elapsed);
-                    std::thread::sleep(Duration::from_millis(chunk));
+                    let guard = NVML_IDLE.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.drop_requested || dgpu_nvml_paused.load(Ordering::Acquire) > 0 {
+                        drop(guard);
+                        nvml = None;
+                        set_nvml_handle_open(false);
+                        break;
+                    }
+                    let _ = NVML_IDLE
+                        .1
+                        .wait_timeout(guard, Duration::from_millis(chunk));
                     elapsed += chunk;
                 }
             }
+            drop(nvml);
+            set_nvml_handle_open(false);
         })
         .expect("spawn telemetry thread")
 }
@@ -1495,6 +1742,61 @@ mod tests {
         assert_eq!(util, 0.0);
         assert_eq!(r, 0.0);
         assert_eq!(w, 0.0);
+
+        // Extreme i64 values must saturate cleanly without debug-build overflow panics
+        let extreme_prev = DiskPerfRaw {
+            query_time: i64::MIN,
+            read_time: i64::MIN,
+            write_time: i64::MIN,
+            bytes_read: i64::MIN,
+            bytes_written: i64::MIN,
+            ..Default::default()
+        };
+        let extreme_curr = DiskPerfRaw {
+            query_time: i64::MAX,
+            read_time: i64::MAX,
+            write_time: i64::MAX,
+            bytes_read: i64::MAX,
+            bytes_written: i64::MAX,
+            ..Default::default()
+        };
+        let (u_ext, r_ext, w_ext) = compute_disk_delta(extreme_prev, extreme_curr);
+        assert!(u_ext.is_finite() && (0.0..=100.0).contains(&u_ext));
+        assert!(r_ext.is_finite() && r_ext >= 0.0);
+        assert!(w_ext.is_finite() && w_ext >= 0.0);
+
+        // Overlapping NVMe read+write uses `dt - d_idle` instead of double-counting > 100%
+        let nvme_prev = DiskPerfRaw {
+            query_time: 10_000_000,
+            idle_time: 10_000_000,
+            read_time: 0,
+            write_time: 0,
+            bytes_read: 0,
+            bytes_written: 0,
+            ..Default::default()
+        };
+        let nvme_curr = DiskPerfRaw {
+            query_time: 20_000_000, // 1.0s
+            idle_time: 16_000_000,  // 0.6s idle -> 40% busy
+            read_time: 7_000_000,   // overlapping 0.7s
+            write_time: 7_000_000,  // overlapping 0.7s
+            bytes_read: 10 * 1024 * 1024,
+            bytes_written: 5 * 1024 * 1024,
+            ..Default::default()
+        };
+        let (nvme_util, nvme_r, nvme_w) = compute_disk_delta(nvme_prev, nvme_curr);
+        assert!((nvme_util - 40.0).abs() < 0.01, "expected 40%, got {nvme_util}");
+        assert!((nvme_r - 10.0).abs() < 0.01);
+        assert!((nvme_w - 5.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn wait_for_nvml_idle_returns_true_when_idle_and_generation_increments() {
+        assert!(wait_for_nvml_idle(Duration::from_millis(100)));
+        let mut store = TelemetryStore::default();
+        assert_eq!(store.generation, 0);
+        store.push(TelemetrySnapshot::default());
+        assert_eq!(store.generation, 1);
     }
 
     #[test]

@@ -141,7 +141,19 @@ pub fn query_all_services() -> Result<Vec<ServiceStatus>, String> {
         .collect())
 }
 
+/// Chooses the startup type to apply when enabling a managed service:
+/// - `SERVICE_DISABLED` -> `SERVICE_AUTO_START`
+/// - Any non-disabled startup type (e.g. `SERVICE_DEMAND_START`) -> preserved unchanged.
+pub fn target_enable_start_type(current_start_type: u32) -> u32 {
+    if current_start_type == SERVICE_DISABLED.0 {
+        SERVICE_AUTO_START.0
+    } else {
+        current_start_type
+    }
+}
+
 /// Sets a managed service to `SERVICE_DISABLED` and stops it if it is not already stopped.
+/// Saves the original `dwStartType` beforehand and rolls it back if stopping fails or times out.
 pub fn disable_and_stop(id: ManagedServiceId) -> Result<ServiceStatus, String> {
     let scm = open_scm().map_err(|err| format_scm_open_error(&err))?;
     let access =
@@ -149,11 +161,47 @@ pub fn disable_and_stop(id: ManagedServiceId) -> Result<ServiceStatus, String> {
     let service = open_service(&scm, id, access)
         .map_err(|err| format_service_action_error(id, ServiceAction::Disable, &err))?;
 
-    set_start_type(&service, SERVICE_DISABLED)
+    let original_start_type = query_start_type(&service)
         .map_err(|err| format_service_action_error(id, ServiceAction::Disable, &err))?;
+    let mutated_start_type = original_start_type != SERVICE_DISABLED;
 
-    let current_state = query_current_state(&service)
-        .map_err(|err| format_service_action_error(id, ServiceAction::StopAfterDisable, &err))?;
+    if mutated_start_type {
+        set_start_type(&service, SERVICE_DISABLED)
+            .map_err(|err| format_service_action_error(id, ServiceAction::Disable, &err))?;
+    }
+
+    let rollback = |service: &ScHandleGuard| -> &'static str {
+        if !mutated_start_type {
+            return "";
+        }
+        match set_start_type(service, original_start_type) {
+            Ok(()) => tr(
+                " (original startup type restored)",
+                " (tipul original de pornire a fost restaurat)",
+            ),
+            Err(err) => {
+                tracing::warn!(
+                    "Failed to roll back startup type for {}: {err}",
+                    id.service_name()
+                );
+                tr(
+                    " (WARNING: could not restore original startup type)",
+                    " (ATENȚIE: nu s-a putut restaura tipul original de pornire)",
+                )
+            }
+        }
+    };
+
+    let current_state = match query_current_state(&service) {
+        Ok(st) => st,
+        Err(err) => {
+            let suffix = rollback(&service);
+            return Err(format!(
+                "{}{suffix}",
+                format_service_action_error(id, ServiceAction::StopAfterDisable, &err)
+            ));
+        }
+    };
 
     if current_state != SERVICE_STOPPED.0 {
         let should_poll = if current_state == SERVICE_STOP_PENDING.0 {
@@ -168,26 +216,34 @@ pub fn disable_and_stop(id: ManagedServiceId) -> Result<ServiceStatus, String> {
                     false
                 }
                 Err(err) => {
-                    return Err(format_service_action_error(
-                        id,
-                        ServiceAction::StopAfterDisable,
-                        &err,
+                    let suffix = rollback(&service);
+                    return Err(format!(
+                        "{}{suffix}",
+                        format_service_action_error(id, ServiceAction::StopAfterDisable, &err)
                     ));
                 }
             }
         };
 
         if should_poll {
-            let stopped = wait_for_state(&service, SERVICE_STOPPED.0).map_err(|err| {
-                format_service_action_error(id, ServiceAction::StopAfterDisable, &err)
-            })?;
+            let stopped = match wait_for_state(&service, SERVICE_STOPPED.0) {
+                Ok(v) => v,
+                Err(err) => {
+                    let suffix = rollback(&service);
+                    return Err(format!(
+                        "{}{suffix}",
+                        format_service_action_error(id, ServiceAction::StopAfterDisable, &err)
+                    ));
+                }
+            };
             if !stopped {
+                let suffix = rollback(&service);
                 let name = id.display_name();
                 let msg = tr(
-                    "startup was disabled, but the service did not stop within 5 seconds",
-                    "pornirea a fost dezactivată, dar serviciul nu s-a oprit în 5 secunde",
+                    "service did not stop within 5 seconds",
+                    "serviciul nu s-a oprit în 5 secunde",
                 );
-                return Err(format!("{name}: {msg}."));
+                return Err(format!("{name}: {msg}.{suffix}"));
             }
         }
     }
@@ -196,7 +252,9 @@ pub fn disable_and_stop(id: ManagedServiceId) -> Result<ServiceStatus, String> {
         .map_err(|err| format_service_action_error(id, ServiceAction::Query, &err))
 }
 
-/// Sets a managed service to `SERVICE_AUTO_START` and starts it.
+/// Re-enables a managed service (restoring its saved non-disabled startup type, or using
+/// `SERVICE_AUTO_START` when originally `SERVICE_DISABLED`) and starts it.
+/// Rolls back `dwStartType` if starting fails or times out.
 pub fn enable_and_start(id: ManagedServiceId) -> Result<ServiceStatus, String> {
     let scm = open_scm().map_err(|err| format_scm_open_error(&err))?;
     let access =
@@ -204,32 +262,69 @@ pub fn enable_and_start(id: ManagedServiceId) -> Result<ServiceStatus, String> {
     let service = open_service(&scm, id, access)
         .map_err(|err| format_service_action_error(id, ServiceAction::Enable, &err))?;
 
-    set_start_type(&service, SERVICE_AUTO_START)
+    let original_start_type = query_start_type(&service)
         .map_err(|err| format_service_action_error(id, ServiceAction::Enable, &err))?;
+    let desired_start_type = SERVICE_START_TYPE(target_enable_start_type(original_start_type.0));
+    let mutated_start_type = desired_start_type != original_start_type;
+
+    if mutated_start_type {
+        set_start_type(&service, desired_start_type)
+            .map_err(|err| format_service_action_error(id, ServiceAction::Enable, &err))?;
+    }
+
+    let rollback = |service: &ScHandleGuard| -> &'static str {
+        if !mutated_start_type {
+            return "";
+        }
+        match set_start_type(service, original_start_type) {
+            Ok(()) => tr(
+                " (original startup type restored)",
+                " (tipul original de pornire a fost restaurat)",
+            ),
+            Err(err) => {
+                tracing::warn!(
+                    "Failed to roll back startup type for {}: {err}",
+                    id.service_name()
+                );
+                tr(
+                    " (WARNING: could not restore original startup type)",
+                    " (ATENȚIE: nu s-a putut restaura tipul original de pornire)",
+                )
+            }
+        }
+    };
 
     let should_poll = match unsafe { StartServiceW(service.raw(), None) } {
         Ok(()) => true,
         Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_SERVICE_ALREADY_RUNNING) => false,
         Err(err) => {
-            return Err(format_service_action_error(
-                id,
-                ServiceAction::StartAfterEnable,
-                &err,
+            let suffix = rollback(&service);
+            return Err(format!(
+                "{}{suffix}",
+                format_service_action_error(id, ServiceAction::StartAfterEnable, &err)
             ));
         }
     };
 
     if should_poll {
-        let running = wait_for_state(&service, SERVICE_RUNNING.0).map_err(|err| {
-            format_service_action_error(id, ServiceAction::StartAfterEnable, &err)
-        })?;
+        let running = match wait_for_state(&service, SERVICE_RUNNING.0) {
+            Ok(v) => v,
+            Err(err) => {
+                let suffix = rollback(&service);
+                return Err(format!(
+                    "{}{suffix}",
+                    format_service_action_error(id, ServiceAction::StartAfterEnable, &err)
+                ));
+            }
+        };
         if !running {
+            let suffix = rollback(&service);
             let name = id.display_name();
             let msg = tr(
-                "startup was enabled, but the service did not start within 5 seconds",
-                "pornirea a fost activată, dar serviciul nu a pornit în 5 secunde",
+                "service did not start within 5 seconds",
+                "serviciul nu a pornit în 5 secunde",
             );
-            return Err(format!("{name}: {msg}."));
+            return Err(format!("{name}: {msg}.{suffix}"));
         }
     }
 
@@ -603,5 +698,21 @@ mod tests {
         ] {
             assert!(!state.label().trim().is_empty());
         }
+    }
+
+    #[test]
+    fn target_enable_start_type_preserves_non_disabled_modes() {
+        assert_eq!(
+            target_enable_start_type(SERVICE_DISABLED.0),
+            SERVICE_AUTO_START.0
+        );
+        assert_eq!(
+            target_enable_start_type(SERVICE_DEMAND_START.0),
+            SERVICE_DEMAND_START.0
+        );
+        assert_eq!(
+            target_enable_start_type(SERVICE_AUTO_START.0),
+            SERVICE_AUTO_START.0
+        );
     }
 }

@@ -1,5 +1,3 @@
-use std::time::{Duration, Instant};
-
 use egui::{
     Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Pos2, Rect, RichText, Sense, Stroke,
     Ui, Vec2,
@@ -10,14 +8,15 @@ use crate::hardware::fan::{FanCurve, FanTableEncoding};
 use crate::hardware::gamezone::PowerMode;
 use crate::hardware::telemetry::TelemetryStore;
 use crate::hardware::FullHardwareSnapshot;
-use crate::i18n::{is_ro, tr};
+use crate::i18n::{is_ro, tr, tr_plural};
 use crate::tray::COOL_SHUTDOWN_PRESET_MINS;
 use crate::ui::icons::{draw_icon, paint_icon, IconKind};
 use crate::ui::theme::{
-    card_frame, close_icon_button, icon_button, mode_color, mono_strong, optical_galley_y,
-    page_header, segmented_button, status_badge, strong_text, toggle_switch, well_frame,
-    ACCENT_CUSTOM, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN, BG_CARD, BG_HOVER,
-    BG_WELL, BORDER_STRONG, BORDER_SUBTLE, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY,
+    card_frame, close_icon_button, get_pending_confirm, icon_button, mode_color, mono_strong,
+    optical_galley_y, page_header, segmented_button, set_pending_confirm, status_badge,
+    strong_text, take_escape_cancel, toggle_switch_labeled, well_frame, ACCENT_CUSTOM, ACCENT_OK,
+    ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN, BG_CARD, BG_HOVER, BG_WELL, BORDER_STRONG,
+    BORDER_SUBTLE, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -45,29 +44,25 @@ pub fn cool_shutdown_context_menu(
     });
     ui.separator();
 
+    let custom_id = ui.id().with("cool_shutdown_custom_min");
     for mins in COOL_SHUTDOWN_PRESET_MINS {
         let is_selected = mins == selected_mins;
-        let label = if mins == 1 {
-            tr("1 minute", "1 minut").to_string()
-        } else if is_ro() {
-            format!("{mins} minute")
-        } else {
-            format!("{mins} minutes")
-        };
+        let unit = tr_plural(mins as usize, "minute", "minutes", "minut", "minute");
+        let label = format!("{mins} {unit}");
         let leading = is_selected.then_some((IconKind::Check, ACCENT_QUIET));
         let color = if is_selected {
             ACCENT_QUIET
         } else {
             TEXT_PRIMARY
         };
-        if context_menu_row(ui, &label, leading, color).clicked() {
+        if context_menu_row_highlighted(ui, &label, leading, color, is_selected).clicked() {
+            // Keep popup open, sync custom input, and highlight the chosen preset.
+            ui.data_mut(|d| d.insert_temp(custom_id, mins));
             choice = Some(CoolShutdownMenuChoice::SelectMinutes(mins));
-            ui.close_menu();
         }
     }
 
     ui.separator();
-    let custom_id = ui.id().with("cool_shutdown_custom_min");
     let mut custom_val: u64 = ui.data(|d| d.get_temp(custom_id).unwrap_or(selected_mins));
     ui.horizontal(|ui| {
         ui.label(
@@ -75,19 +70,31 @@ pub fn cool_shutdown_context_menu(
                 .size(11.5)
                 .color(TEXT_MUTED),
         );
-        ui.add(
+        let dv_resp = ui.add(
             egui::DragValue::new(&mut custom_val)
                 .range(1..=60)
                 .speed(0.2)
                 .suffix(" min"),
         );
+        dv_resp.widget_info(|| {
+            let mut info = egui::WidgetInfo::drag_value(true, custom_val as f64);
+            info.label = Some(
+                tr(
+                    "Custom Cool Shutdown delay in minutes",
+                    "Întârziere personalizată Cool Shutdown în minute",
+                )
+                .to_owned(),
+            );
+            info
+        });
         if ui
             .small_button(tr("Set", "Setează"))
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
         {
-            choice = Some(CoolShutdownMenuChoice::SelectMinutes(custom_val.clamp(1, 60)));
-            ui.close_menu();
+            let clamped = custom_val.clamp(1, 60);
+            custom_val = clamped;
+            choice = Some(CoolShutdownMenuChoice::SelectMinutes(clamped));
         }
     });
     ui.data_mut(|d| d.insert_temp(custom_id, custom_val));
@@ -95,21 +102,23 @@ pub fn cool_shutdown_context_menu(
     ui.separator();
     if active {
         let reschedule_lbl = if is_ro() {
-            format!("Reprogramează ({selected_mins} min)")
+            format!("Reprogramează ({selected_mins}m)")
         } else {
-            format!("Reschedule ({selected_mins} min)")
+            format!("Reschedule ({selected_mins}m)")
         };
-        if context_menu_row(
+        if icon_button(
             ui,
+            IconKind::Snowflake,
             &reschedule_lbl,
-            Some((IconKind::Snowflake, ACCENT_QUIET)),
-            ACCENT_QUIET,
+            Some(ACCENT_QUIET),
+            true,
         )
         .clicked()
         {
             choice = Some(CoolShutdownMenuChoice::StartNow(selected_mins));
             ui.close_menu();
         }
+        ui.add_space(4.0);
         if context_menu_row(
             ui,
             tr("Cancel shutdown", "Anulează oprirea"),
@@ -123,18 +132,11 @@ pub fn cool_shutdown_context_menu(
         }
     } else {
         let start_lbl = if is_ro() {
-            format!("Pornește acum ({selected_mins} min)")
+            format!("Pornește ({selected_mins}m)")
         } else {
-            format!("Start now ({selected_mins} min)")
+            format!("Start ({selected_mins}m)")
         };
-        if context_menu_row(
-            ui,
-            &start_lbl,
-            Some((IconKind::Power, ACCENT_QUIET)),
-            ACCENT_QUIET,
-        )
-        .clicked()
-        {
+        if icon_button(ui, IconKind::Power, &start_lbl, Some(ACCENT_QUIET), true).clicked() {
             choice = Some(CoolShutdownMenuChoice::StartNow(selected_mins));
             ui.close_menu();
         }
@@ -149,11 +151,46 @@ fn context_menu_row(
     leading_icon: Option<(IconKind, Color32)>,
     text_color: Color32,
 ) -> egui::Response {
+    context_menu_row_highlighted(ui, label, leading_icon, text_color, false)
+}
+
+fn context_menu_row_highlighted(
+    ui: &mut Ui,
+    label: &str,
+    leading_icon: Option<(IconKind, Color32)>,
+    text_color: Color32,
+    selected: bool,
+) -> egui::Response {
     let desired = Vec2::new(ui.available_width().max(190.0), 26.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        if response.hovered() {
+        if selected {
+            p.rect_filled(
+                rect,
+                CornerRadius::same(5),
+                Color32::from_rgba_unmultiplied(
+                    ACCENT_QUIET.r(),
+                    ACCENT_QUIET.g(),
+                    ACCENT_QUIET.b(),
+                    28,
+                ),
+            );
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(5),
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(
+                        ACCENT_QUIET.r(),
+                        ACCENT_QUIET.g(),
+                        ACCENT_QUIET.b(),
+                        120,
+                    ),
+                ),
+                egui::StrokeKind::Inside,
+            );
+        } else if response.hovered() {
             p.rect_filled(rect, CornerRadius::same(5), BG_HOVER);
         }
         if response.has_focus() {
@@ -181,6 +218,9 @@ fn context_menu_row(
             text_color,
         );
     }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
+    });
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -273,6 +313,21 @@ pub fn render_fans_tab(
         let render_fan_toggles = |ui: &mut Ui, actions: &mut Vec<FanUiAction>| {
             let fs = hw.gamezone_state.fan_full_speed;
             let enabled = fs_supported && (on_ac || fs);
+            let fs_tip = tr(
+                "Sets fans to maximum speed. On supported laptops this temporarily switches to Custom Mode while preserving your power limits.",
+                "Setează ventilatoarele la turație maximă. Pe laptopurile suportate comută temporar în Custom Mode păstrând limitele de putere.",
+            );
+            let fs_disabled_tip = if !fs_supported {
+                tr(
+                    "Unavailable: BIOS does not expose Full Speed control on this laptop.",
+                    "Indisponibil: BIOS-ul nu expune controlul Full Speed pe acest laptop.",
+                )
+            } else {
+                tr(
+                    "Connect the charger (AC) to enable Full Speed.",
+                    "Conectează încărcătorul (AC) pentru a porni Full Speed.",
+                )
+            };
             draw_icon(
                 ui,
                 IconKind::Fan,
@@ -285,17 +340,8 @@ pub fn render_fans_tab(
                     TEXT_DISABLED
                 },
             );
-            let label = if !fs_supported {
-                tr("Full Speed (Unavailable)", "Full Speed (Indisponibil)")
-            } else if fs {
-                "Full Speed (100%)"
-            } else if !on_ac {
-                tr("Full Speed (Requires AC)", "Full Speed (Necesită AC)")
-            } else {
-                "Full Speed"
-            };
             ui.label(strong_text(
-                label,
+                "Full Speed",
                 12.5,
                 if fs {
                     ACCENT_PERFORMANCE
@@ -304,8 +350,29 @@ pub fn render_fans_tab(
                 } else {
                     TEXT_DISABLED
                 },
-            ));
-            if toggle_switch(ui, fs, enabled).clicked() && enabled {
+            ))
+            .on_hover_text(fs_tip);
+            let status_hint = if !fs_supported {
+                Some(tr("Unavailable", "Indisponibil"))
+            } else if fs {
+                Some(tr("Active (100%)", "Activ (100%)"))
+            } else if !on_ac {
+                Some(tr("Requires AC", "Necesită AC"))
+            } else {
+                None
+            };
+            if let Some(hint) = status_hint {
+                ui.label(
+                    RichText::new(format!("({hint})"))
+                        .size(11.0)
+                        .color(if fs { ACCENT_PERFORMANCE } else { TEXT_MUTED }),
+                )
+                .on_hover_text(if enabled { fs_tip } else { fs_disabled_tip });
+            }
+            let fs_sw = toggle_switch_labeled(ui, "Full Speed", fs, enabled)
+                .on_hover_text(fs_tip)
+                .on_disabled_hover_text(fs_disabled_tip);
+            if fs_sw.clicked() && enabled {
                 actions.push(FanUiAction::SetFullSpeed(!fs));
             }
 
@@ -313,8 +380,17 @@ pub fn render_fans_tab(
                 ui.add_space(12.0);
                 let boost = hw.gamezone_state.fan_cooling_boost;
                 let b_enabled = on_ac || boost;
+                let boost_lbl = tr("Max Boost (BIOS)", "Boost Maxim (BIOS)");
+                let boost_tip = tr(
+                    "Hardware maximum cooling / dust-clearing mode provided directly by BIOS",
+                    "Mod hardware de răcire maximă / degajare praf oferit direct de BIOS",
+                );
+                let boost_disabled_tip = tr(
+                    "Connect the charger (AC) to enable Max Boost (BIOS).",
+                    "Conectează încărcătorul (AC) pentru a porni Boost Maxim (BIOS).",
+                );
                 ui.label(
-                    RichText::new("Max Boost (BIOS)")
+                    RichText::new(boost_lbl)
                         .size(12.0)
                         .color(if boost {
                             ACCENT_PERFORMANCE
@@ -323,11 +399,18 @@ pub fn render_fans_tab(
                         } else {
                             TEXT_DISABLED
                         }),
-                );
-                let sw = toggle_switch(ui, boost, b_enabled).on_hover_text(tr(
-                    "Hardware maximum cooling / dust-clearing mode provided directly by BIOS",
-                    "Mod hardware de răcire maximă / degajare praf oferit direct de BIOS",
-                ));
+                )
+                .on_hover_text(boost_tip);
+                if !b_enabled {
+                    ui.label(
+                        RichText::new(format!("({})", tr("Requires AC", "Necesită AC")))
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                }
+                let sw = toggle_switch_labeled(ui, boost_lbl, boost, b_enabled)
+                    .on_hover_text(boost_tip)
+                    .on_disabled_hover_text(boost_disabled_tip);
                 if sw.clicked() && b_enabled {
                     actions.push(FanUiAction::SetFanCoolingBoost(!boost));
                 }
@@ -593,7 +676,7 @@ pub fn render_fans_tab(
                     );
                 }
             } else {
-                status_badge(ui, "BIOS Read-Only", TEXT_MUTED);
+                status_badge(ui, tr("BIOS Read-Only", "BIOS Doar Citire"), TEXT_MUTED);
             }
         });
 
@@ -669,106 +752,130 @@ pub fn render_fans_tab(
         let col_gap = if ui.available_width() < 640.0 { 4.0 } else { 8.0 };
         let cell_w = ((ui.available_width() - 96.0 - 10.0 * col_gap) / 10.0).max(40.0);
 
-        // Numeric table readout of all 10 points (Consolas tabular alignment; editable RPM in Custom Mode)
-        egui::Grid::new("fan_table_grid")
-            .striped(true)
-            .spacing([col_gap, 5.0])
+        // Numeric table readout of all 10 points wrapped in horizontal ScrollArea so 10 columns
+        // never clip on 860x560 or high-DPI viewports.
+        egui::ScrollArea::horizontal()
+            .id_salt("fan_table_hscroll")
+            .auto_shrink([false, true])
             .show(ui, |ui| {
-                ui.label(strong_text(tr("Step", "Treaptă"), 11.5, TEXT_MUTED));
-                for i in 0..10 {
-                    ui.label(
-                        RichText::new(format!("#{:<2}", i + 1))
-                            .monospace()
-                            .size(11.5)
-                            .color(TEXT_MUTED),
-                    );
-                }
-                ui.end_row();
-
-                ui.label(RichText::new("CPU (°C)").size(11.5).color(ACCENT_WARN));
-                for t in cpu_temps {
-                    ui.label(RichText::new(format!("{t:3}°")).monospace().size(11.5));
-                }
-                ui.end_row();
-
-                ui.label(RichText::new("GPU (°C)").size(11.5).color(ACCENT_CUSTOM));
-                for t in gpu_temps {
-                    ui.label(RichText::new(format!("{t:3}°")).monospace().size(11.5));
-                }
-                ui.end_row();
-
-                ui.label(RichText::new("IC / VRM (°C)").size(11.5).color(ACCENT_OK));
-                for t in ic_temps {
-                    ui.label(RichText::new(format!("{t:3}°")).monospace().size(11.5));
-                }
-                ui.end_row();
-
-                ui.label(strong_text(
-                    tr("Target RPM", "Țintă RPM"),
-                    11.5,
-                    curve_accent,
-                ));
-                if let Some(rpms) = ro_rpms {
-                    for rpm in rpms {
-                        ui.label(mono_strong(format!("{rpm:4}"), 11.5, TEXT_PRIMARY));
-                    }
-                } else {
-                    let min_rpm = custom_curve.min_rpm;
-                    let max_rpm = custom_curve.max_rpm.max(1000);
-                    for i in 0..10 {
-                        let raw_id = ui.id().with(("fan_rpm_drag", i));
-                        let mut raw: u16 = ui
-                            .data(|d| d.get_temp(raw_id))
-                            .unwrap_or(custom_curve.rpm_points[i]);
-                        let step_tip = if is_ro() {
-                            format!(
-                                "Treapta #{} (CPU {}°C) — trage sau tastează RPM (pas {} RPM)",
-                                i + 1,
-                                cpu_temps[i],
-                                custom_curve.rpm_step.max(100)
-                            )
-                        } else {
-                            format!(
-                                "Step #{} (CPU {}°C) — drag or type RPM ({} RPM step)",
-                                i + 1,
-                                cpu_temps[i],
-                                custom_curve.rpm_step.max(100)
-                            )
-                        };
-                        let resp = ui
-                            .add_sized(
-                                Vec2::new(cell_w, 20.0),
-                                egui::DragValue::new(&mut raw)
-                                    .range(min_rpm..=max_rpm)
-                                    .speed(10.0),
-                            )
-                            .on_hover_text(step_tip);
-
-                        if resp.dragged() {
-                            ui.data_mut(|d| d.insert_temp(raw_id, raw));
-                            let snapped = custom_curve.snap_rpm(raw);
-                            if snapped != custom_curve.rpm_points[i] {
-                                custom_curve.rpm_points[i] = snapped;
-                                custom_curve.sanitize_after_drag(i);
-                            }
-                        } else if resp.drag_stopped() {
-                            custom_curve.rpm_points[i] = raw;
-                            custom_curve.sanitize_after_drag(i);
-                            ui.data_mut(|d| d.remove::<u16>(raw_id));
-                        } else if resp.lost_focus() {
-                            if !ui.input(|inp| inp.key_pressed(egui::Key::Escape)) {
-                                custom_curve.rpm_points[i] = raw;
-                                custom_curve.sanitize_after_drag(i);
-                            }
-                            ui.data_mut(|d| d.remove::<u16>(raw_id));
-                        } else if resp.has_focus() {
-                            ui.data_mut(|d| d.insert_temp(raw_id, raw));
-                        } else {
-                            ui.data_mut(|d| d.remove::<u16>(raw_id));
+                egui::Grid::new("fan_table_grid")
+                    .striped(true)
+                    .spacing([col_gap, 5.0])
+                    .show(ui, |ui| {
+                        ui.label(strong_text(tr("Step", "Treaptă"), 11.5, TEXT_MUTED));
+                        for i in 0..10 {
+                            ui.label(
+                                RichText::new(format!("#{:<2}", i + 1))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                            );
                         }
-                    }
-                }
-                ui.end_row();
+                        ui.end_row();
+
+                        ui.label(RichText::new("CPU (°C)").size(11.5).color(ACCENT_WARN));
+                        for t in cpu_temps {
+                            ui.label(RichText::new(format!("{t:3}°")).monospace().size(11.5));
+                        }
+                        ui.end_row();
+
+                        ui.label(RichText::new("GPU (°C)").size(11.5).color(ACCENT_CUSTOM));
+                        for t in gpu_temps {
+                            ui.label(RichText::new(format!("{t:3}°")).monospace().size(11.5));
+                        }
+                        ui.end_row();
+
+                        ui.label(RichText::new("IC / VRM (°C)").size(11.5).color(ACCENT_OK));
+                        for t in ic_temps {
+                            ui.label(RichText::new(format!("{t:3}°")).monospace().size(11.5));
+                        }
+                        ui.end_row();
+
+                        ui.label(strong_text(
+                            tr("Target RPM", "Țintă RPM"),
+                            11.5,
+                            curve_accent,
+                        ));
+                        if let Some(rpms) = ro_rpms {
+                            for rpm in rpms {
+                                ui.label(mono_strong(format!("{rpm:4}"), 11.5, TEXT_PRIMARY));
+                            }
+                        } else {
+                            let min_rpm = custom_curve.min_rpm;
+                            let max_rpm = custom_curve.max_rpm.max(1000);
+                            for i in 0..10 {
+                                let raw_id = ui.id().with(("fan_rpm_drag", i));
+                                let mut raw: u16 = ui
+                                    .data(|d| d.get_temp(raw_id))
+                                    .unwrap_or(custom_curve.rpm_points[i]);
+                                let step_tip = if is_ro() {
+                                    format!(
+                                        "Treapta #{} (CPU {}°C) — trage sau tastează RPM (pas {} RPM)",
+                                        i + 1,
+                                        cpu_temps[i],
+                                        custom_curve.rpm_step.max(100)
+                                    )
+                                } else {
+                                    format!(
+                                        "Step #{} (CPU {}°C) — drag or type RPM ({} RPM step)",
+                                        i + 1,
+                                        cpu_temps[i],
+                                        custom_curve.rpm_step.max(100)
+                                    )
+                                };
+                                let a11y_label = if is_ro() {
+                                    format!(
+                                        "Treapta #{} (CPU {}°C), țintă RPM",
+                                        i + 1,
+                                        cpu_temps[i]
+                                    )
+                                } else {
+                                    format!(
+                                        "Step #{} (CPU {}°C), target RPM",
+                                        i + 1,
+                                        cpu_temps[i]
+                                    )
+                                };
+                                let resp = ui
+                                    .add_sized(
+                                        Vec2::new(cell_w, 20.0),
+                                        egui::DragValue::new(&mut raw)
+                                            .range(min_rpm..=max_rpm)
+                                            .speed(10.0),
+                                    )
+                                    .on_hover_text(step_tip);
+                                resp.widget_info(|| {
+                                    let mut info = egui::WidgetInfo::drag_value(true, raw as f64);
+                                    info.label = Some(a11y_label.clone());
+                                    info
+                                });
+
+                                if resp.dragged() {
+                                    ui.data_mut(|d| d.insert_temp(raw_id, raw));
+                                    let snapped = custom_curve.snap_rpm(raw);
+                                    if snapped != custom_curve.rpm_points[i] {
+                                        custom_curve.rpm_points[i] = snapped;
+                                        custom_curve.sanitize_after_drag(i);
+                                    }
+                                } else if resp.drag_stopped() {
+                                    custom_curve.rpm_points[i] = raw;
+                                    custom_curve.sanitize_after_drag(i);
+                                    ui.data_mut(|d| d.remove::<u16>(raw_id));
+                                } else if resp.lost_focus() {
+                                    if !ui.input(|inp| inp.key_pressed(egui::Key::Escape)) {
+                                        custom_curve.rpm_points[i] = raw;
+                                        custom_curve.sanitize_after_drag(i);
+                                    }
+                                    ui.data_mut(|d| d.remove::<u16>(raw_id));
+                                } else if resp.has_focus() {
+                                    ui.data_mut(|d| d.insert_temp(raw_id, raw));
+                                } else {
+                                    ui.data_mut(|d| d.remove::<u16>(raw_id));
+                                }
+                            }
+                        }
+                        ui.end_row();
+                    });
             });
 
         ui.add_space(6.0);
@@ -859,12 +966,22 @@ fn render_custom_mode_footer(
     actions: &mut Vec<FanUiAction>,
 ) {
     let reset_confirm_id = ui.id().with("fans_reset_bios_confirm");
-    let mut reset_pending: Option<Instant> = ui.data(|d| d.get_temp(reset_confirm_id));
-    if let Some(ts) = reset_pending {
-        if ts.elapsed() > Duration::from_secs(4) {
-            reset_pending = None;
-        }
+    let delete_confirm_id = ui.id().with("fans_preset_delete_confirm");
+    let mut reset_pending: bool =
+        get_pending_confirm::<bool>(ui, reset_confirm_id).unwrap_or(false);
+    let mut pending_delete: Option<String> = get_pending_confirm::<String>(ui, delete_confirm_id);
+    if !on_ac {
+        reset_pending = false;
     }
+    if (reset_pending || pending_delete.is_some()) && take_escape_cancel(ui) {
+        reset_pending = false;
+        pending_delete = None;
+    }
+    let ac_disabled_tip = tr(
+        "Connect the charger (AC) to apply or reset the Custom Mode fan curve.",
+        "Conectează încărcătorul (AC) pentru a aplica sau reseta curba Custom Mode.",
+    );
+
     // 1. Primary actions + single compact BIOS base loader strip
     ui.horizontal_wrapped(|ui| {
         if icon_button(
@@ -874,43 +991,50 @@ fn render_custom_mode_footer(
             Some(ACCENT_CUSTOM),
             on_ac,
         )
+        .on_disabled_hover_text(ac_disabled_tip)
         .clicked()
         {
-            reset_pending = None;
+            reset_pending = false;
             actions.push(FanUiAction::ApplyCurve(custom_curve.clone()));
         }
 
-        if reset_pending.is_some() {
+        if reset_pending {
             if icon_button(
                 ui,
                 IconKind::Warning,
-                tr("Confirm Reset BIOS?", "Confirmi Reset BIOS?"),
+                tr("Confirm Reset BIOS?", "Confirmi resetarea BIOS?"),
                 Some(ACCENT_PERFORMANCE),
                 on_ac,
             )
             .on_hover_text(tr(
-                "Click again to reset the Custom fan curve to BIOS defaults.",
-                "Apasă din nou pentru a reseta curba Custom la valorile din fabrică.",
+                "Reset the Custom fan curve to BIOS defaults.",
+                "Resetează curba Custom la valorile din fabrică.",
             ))
+            .on_disabled_hover_text(ac_disabled_tip)
             .clicked()
             {
-                reset_pending = None;
+                reset_pending = false;
                 actions.push(FanUiAction::ResetToBiosDefault);
+            }
+            if icon_button(ui, IconKind::Close, tr("Cancel", "Anulează"), None, true).clicked() {
+                reset_pending = false;
             }
         } else if icon_button(
             ui,
             IconKind::Reset,
-            tr("Reset BIOS", "Reset Default BIOS"),
+            tr("Reset BIOS", "Resetează BIOS"),
             None,
             on_ac,
         )
         .on_hover_text(tr(
-            "Click twice to reset the Custom fan curve to BIOS defaults.",
-            "Apasă de două ori pentru a reseta curba Custom la valorile din fabrică.",
+            "Ask for confirmation before resetting the Custom fan curve to BIOS defaults.",
+            "Cere confirmare înainte de a reseta curba Custom la valorile din fabrică.",
         ))
+        .on_disabled_hover_text(ac_disabled_tip)
         .clicked()
         {
-            reset_pending = Some(Instant::now());
+            reset_pending = true;
+            pending_delete = None;
         }
 
         let _ = active_mode;
@@ -922,20 +1046,14 @@ fn render_custom_mode_footer(
             true,
         )
         .on_hover_text(tr(
-            "Open the power limits, BIOS presets, and saved profiles editor for Custom Mode.",
-            "Deschide editorul de limite putere, preseturi BIOS și profiluri salvate pentru Custom Mode.",
+            "Open the power limits, BIOS presets, and saved profiles editor.",
+            "Deschide editorul de limite putere, preseturi BIOS și profiluri salvate.",
         ))
         .clicked()
         {
             actions.push(FanUiAction::OpenCustomLimitsEditor);
         }
     });
-    if let Some(ts) = reset_pending {
-        ui.data_mut(|d| d.insert_temp(reset_confirm_id, ts));
-        ui.ctx().request_repaint_after(Duration::from_millis(500));
-    } else {
-        ui.data_mut(|d| d.remove::<Instant>(reset_confirm_id));
-    }
 
     ui.add_space(8.0);
 
@@ -947,7 +1065,7 @@ fn render_custom_mode_footer(
             .unwrap_or(PowerMode::Balanced);
         let mode_display = |m: PowerMode| -> String {
             if m == PowerMode::Custom {
-                tr("Default Custom (BIOS)", "Default Custom (BIOS)").to_string()
+                tr("Default Custom (BIOS)", "Custom implicit (BIOS)").to_string()
             } else {
                 format!("{} (BIOS)", m.label())
             }
@@ -1017,16 +1135,9 @@ fn render_custom_mode_footer(
         });
     });
 
-    // 2. Saved Custom Profiles (matching custom_limits.rs chip grammar + 2-click delete confirm)
+    // 2. Saved Custom Profiles (matching custom_limits.rs chip grammar + non-timed confirm)
     if !config.custom_presets.is_empty() {
         ui.add_space(8.0);
-        let confirm_id = ui.id().with("fans_preset_delete_confirm");
-        let mut pending_delete: Option<(String, Instant)> = ui.data(|d| d.get_temp(confirm_id));
-        if let Some((_, ts)) = pending_delete {
-            if ts.elapsed() > Duration::from_secs(4) {
-                pending_delete = None;
-            }
-        }
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
@@ -1041,8 +1152,8 @@ fn render_custom_mode_footer(
                     .as_deref()
                     .is_some_and(|a| a.eq_ignore_ascii_case(&preset.name));
                 let is_confirming = pending_delete
-                    .as_ref()
-                    .is_some_and(|(n, _)| n.eq_ignore_ascii_case(&preset.name));
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&preset.name));
                 let stroke_col = if is_confirming {
                     ACCENT_PERFORMANCE
                 } else if is_active {
@@ -1140,8 +1251,8 @@ fn render_custom_mode_footer(
                                     )
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text(tr(
-                                        "Click again to confirm deletion.",
-                                        "Click din nou pentru a confirma ștergerea.",
+                                        "Permanently delete this profile.",
+                                        "Șterge definitiv acest profil.",
                                     ))
                                     .clicked()
                                 {
@@ -1150,34 +1261,47 @@ fn render_custom_mode_footer(
                                         name: preset.name.clone(),
                                     });
                                 }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(tr("Cancel", "Anulează"))
+                                                .size(11.0)
+                                                .color(TEXT_MUTED),
+                                        )
+                                        .small(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    pending_delete = None;
+                                }
                             } else {
                                 let del_tip = if is_ro() {
                                     format!(
-                                        "Șterge profilul '{}' (click x2 pentru confirmare)",
+                                        "Șterge profilul '{}' (cere confirmare)",
                                         preset.name
                                     )
                                 } else {
                                     format!(
-                                        "Delete profile '{}' (click twice to confirm)",
+                                        "Delete profile '{}' (asks for confirmation)",
                                         preset.name
                                     )
                                 };
                                 if close_icon_button(ui, &del_tip).clicked() {
-                                    pending_delete = Some((preset.name.clone(), Instant::now()));
+                                    pending_delete = Some(preset.name.clone());
+                                    reset_pending = false;
                                 }
                             }
                         });
                     });
             }
         });
-
-        if let Some(ref pd) = pending_delete {
-            ui.data_mut(|d| d.insert_temp(confirm_id, pd.clone()));
-            ui.ctx().request_repaint_after(Duration::from_millis(500));
-        } else {
-            ui.data_mut(|d| d.remove::<(String, Instant)>(confirm_id));
-        }
+    } else {
+        pending_delete = None;
     }
+
+    set_pending_confirm(ui, reset_confirm_id, reset_pending.then_some(true));
+    set_pending_confirm(ui, delete_confirm_id, pending_delete);
 
     // 3. Inline Save strip
     ui.add_space(8.0);
@@ -1208,6 +1332,10 @@ fn render_custom_mode_footer(
                 Some(ACCENT_QUIET),
                 can_save,
             )
+            .on_disabled_hover_text(tr(
+                "Enter a profile name first.",
+                "Introdu mai întâi un nume pentru profil.",
+            ))
             .clicked()
                 || enter_pressed)
                 && can_save
@@ -1362,6 +1490,14 @@ fn draw_fan_curve_plot(
         Stroke::new(1.0_f32, BORDER_SUBTLE),
         egui::StrokeKind::Inside,
     );
+    if editable && response.has_focus() {
+        painter.rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(9),
+            Stroke::new(1.5_f32, ACCENT_QUIET),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     let left_pad = 54.0;
     let right_pad = 24.0;
@@ -1522,16 +1658,23 @@ fn draw_fan_curve_plot(
     // Curve polyline
     painter.add(egui::Shape::line(pts.to_vec(), Stroke::new(2.0_f32, accent)));
 
-    // Handle drag interaction only when editable (Custom Mode)
+    // Handle drag & keyboard arrow-key interaction when editable (Custom Mode)
     let drag_id = ui.id().with("fan_curve_active_idx");
+    let kbd_id = ui.id().with("fan_curve_kbd_idx");
     let mut active_idx: Option<usize> = if editable {
         ui.data(|d| d.get_temp(drag_id))
     } else {
         None
     };
+    let mut kbd_idx: usize = if editable {
+        ui.data(|d| d.get_temp(kbd_id)).unwrap_or(0usize).min(9)
+    } else {
+        0
+    };
 
     if editable {
         if response.drag_started() || response.clicked() {
+            response.request_focus();
             if let Some(pos) = response.interact_pointer_pos() {
                 let mut best = None;
                 let mut best_dist = 28.0_f32;
@@ -1543,7 +1686,13 @@ fn draw_fan_curve_plot(
                     }
                 }
                 active_idx = best;
-                ui.data_mut(|d| d.insert_temp(drag_id, active_idx));
+                if let Some(idx) = best {
+                    kbd_idx = idx;
+                }
+                ui.data_mut(|d| {
+                    d.insert_temp(drag_id, active_idx);
+                    d.insert_temp(kbd_id, kbd_idx);
+                });
             }
         }
 
@@ -1559,6 +1708,77 @@ fn draw_fan_curve_plot(
         if response.drag_stopped() || !response.dragged() {
             ui.data_mut(|d| d.remove::<Option<usize>>(drag_id));
         }
+
+        if response.has_focus() {
+            let mut move_left = false;
+            let mut move_right = false;
+            let mut inc_rpm = false;
+            let mut dec_rpm = false;
+            let mut fast = false;
+            ui.input_mut(|inp| {
+                fast = inp.modifiers.shift;
+                if inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+                    || inp.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft)
+                {
+                    move_left = true;
+                }
+                if inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+                    || inp.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight)
+                {
+                    move_right = true;
+                }
+                if inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+                    || inp.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowUp)
+                {
+                    inc_rpm = true;
+                }
+                if inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                    || inp.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowDown)
+                {
+                    dec_rpm = true;
+                }
+            });
+            if move_left {
+                kbd_idx = kbd_idx.saturating_sub(1);
+            }
+            if move_right {
+                kbd_idx = (kbd_idx + 1).min(9);
+            }
+            let step = curve.rpm_step.max(100) * if fast { 2 } else { 1 };
+            if inc_rpm {
+                let target = curve.rpm_points[kbd_idx]
+                    .saturating_add(step)
+                    .clamp(curve.min_rpm, curve.max_rpm.max(1000));
+                curve.rpm_points[kbd_idx] = target;
+                curve.sanitize_after_drag(kbd_idx);
+            } else if dec_rpm {
+                let target = curve.rpm_points[kbd_idx]
+                    .saturating_sub(step)
+                    .clamp(curve.min_rpm, curve.max_rpm.max(1000));
+                curve.rpm_points[kbd_idx] = target;
+                curve.sanitize_after_drag(kbd_idx);
+            }
+            ui.data_mut(|d| d.insert_temp(kbd_id, kbd_idx));
+        }
+
+        let plot_a11y = if is_ro() {
+            format!(
+                "Editor grafic curbă ventilatoare. Treapta #{} CPU {}°C, {} RPM. Folosește săgețile Stânga/Dreapta pentru treaptă și Sus/Jos pentru RPM.",
+                kbd_idx + 1,
+                curve.cpu_temps[kbd_idx],
+                curve.rpm_points[kbd_idx]
+            )
+        } else {
+            format!(
+                "Fan curve graph editor. Step #{} CPU {}°C, {} RPM. Use Left/Right arrows to select a step and Up/Down arrows to adjust RPM.",
+                kbd_idx + 1,
+                curve.cpu_temps[kbd_idx],
+                curve.rpm_points[kbd_idx]
+            )
+        };
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Other, true, plot_a11y.clone())
+        });
     }
 
     // Hover crosshair & point inspection works in BOTH read-only and editable modes
@@ -1573,11 +1793,13 @@ fn draw_fan_curve_plot(
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
     });
-    let focus_idx = active_idx.or(hovered_idx);
+    let focus_idx = active_idx
+        .or(hovered_idx)
+        .or((editable && response.has_focus()).then_some(kbd_idx));
 
     if let Some(idx) = focus_idx {
         let p = pts[idx];
-        if editable {
+        if editable && (active_idx.is_some() || hovered_idx.is_some()) {
             ui.ctx().set_cursor_icon(if active_idx.is_some() {
                 egui::CursorIcon::Grabbing
             } else {
@@ -1592,7 +1814,7 @@ fn draw_fan_curve_plot(
 
     // Draw control points
     for (i, &p) in pts.iter().enumerate() {
-        let is_active = active_idx == Some(i);
+        let is_active = active_idx == Some(i) || (editable && response.has_focus() && kbd_idx == i);
         let is_hovered = hovered_idx == Some(i);
         let radius = if is_active || is_hovered {
             6.5

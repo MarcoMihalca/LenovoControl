@@ -8,8 +8,8 @@ use crate::i18n::tr;
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
     card_frame, icon_button, page_header, section_heading, setting_toggle_row, status_badge,
-    strong_text, toggle_switch, ACCENT_OK, ACCENT_QUIET, ACCENT_WARN, TEXT_DISABLED, TEXT_MUTED,
-    TEXT_PRIMARY,
+    strong_text, toggle_switch_labeled, ACCENT_OK, ACCENT_QUIET, ACCENT_WARN, TEXT_DISABLED,
+    TEXT_MUTED, TEXT_PRIMARY,
 };
 
 #[derive(Debug, Clone)]
@@ -227,6 +227,17 @@ fn render_rule_card(
             ui.add_space(6.0);
 
             let can_test = global_enabled && rule.enabled;
+            let disabled_tip = if !global_enabled {
+                tr(
+                    "Enable AC / Battery automation above to test this rule.",
+                    "Activează mai întâi automatizările AC / Baterie de sus pentru a testa regula.",
+                )
+            } else {
+                tr(
+                    "Enable this rule first to test it.",
+                    "Activează mai întâi această regulă pentru a o testa.",
+                )
+            };
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let resp = icon_button(
@@ -235,23 +246,12 @@ fn render_rule_card(
                         tr("Test now", "Testează acum"),
                         if can_test { Some(ACCENT_QUIET) } else { None },
                         can_test,
-                    );
-                    let resp = if !global_enabled {
-                        resp.on_disabled_hover_text(tr(
-                            "Enable AC / Battery automation to test this rule.",
-                            "Activează automatizările AC / Baterie pentru a testa regula.",
-                        ))
-                    } else if !rule.enabled {
-                        resp.on_hover_text(tr(
-                            "Enable this rule to test it.",
-                            "Activează această regulă pentru a o testa.",
-                        ))
-                    } else {
-                        resp.on_hover_text(tr(
-                            "Immediately apply the settings in this rule.",
-                            "Aplică imediat setările din această regulă.",
-                        ))
-                    };
+                    )
+                    .on_disabled_hover_text(disabled_tip)
+                    .on_hover_text(tr(
+                        "Immediately apply the settings in this rule.",
+                        "Aplică imediat setările din această regulă.",
+                    ));
                     if can_test && resp.clicked() {
                         actions.push(AutomationUiAction::TestRule { on_ac });
                     }
@@ -284,14 +284,20 @@ fn edit_power_rule(
     let unchanged_lbl = tr("Unchanged", "Neschimbat");
     let unavail_lbl = tr("Unavailable", "Indisponibil");
 
+    let rule_enabled_lbl = tr("Rule enabled", "Regulă activă");
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(tr("Rule enabled", "Regulă activă"))
+            RichText::new(rule_enabled_lbl)
                 .size(12.5)
                 .color(TEXT_PRIMARY),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if toggle_switch(ui, rule.enabled, global_enabled).clicked() && global_enabled {
+            let sw = toggle_switch_labeled(ui, rule_enabled_lbl, rule.enabled, global_enabled)
+                .on_disabled_hover_text(tr(
+                    "Enable AC / Battery automation above to edit this rule.",
+                    "Activează mai întâi automatizările AC / Baterie de sus pentru a edita regula.",
+                ));
+            if sw.clicked() && global_enabled {
                 rule.enabled = !rule.enabled;
                 changed = true;
             }
@@ -316,7 +322,11 @@ fn edit_power_rule(
             &[PowerMode::Quiet, PowerMode::Balanced]
         };
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Power Mode").size(12.0).color(TEXT_MUTED));
+            ui.label(
+                RichText::new(tr("Power Mode", "Mod de Putere"))
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(smart_fan_ok, |ui| {
                     let current_label = if !smart_fan_ok {
@@ -342,6 +352,18 @@ fn edit_power_rule(
                                     changed = true;
                                 }
                             }
+                        })
+                        .response
+                        .on_disabled_hover_text(if !smart_fan_ok {
+                            tr(
+                                "Power Mode control is not reported as supported by BIOS.",
+                                "Controlul modului de putere nu este raportat ca suportat de BIOS.",
+                            )
+                        } else {
+                            tr(
+                                "Enable this rule to edit Power Mode.",
+                                "Activează această regulă pentru a edita Modul de Putere.",
+                            )
                         });
                 });
             });
@@ -349,7 +371,11 @@ fn edit_power_rule(
 
         // Refresh Rate
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Refresh Rate").size(12.0).color(TEXT_MUTED));
+            ui.label(
+                RichText::new(tr("Refresh Rate", "Rată de Refresh"))
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if supported_rates.is_empty() {
                     let resp = ui
@@ -479,6 +505,23 @@ fn edit_power_rule(
         ui.add_space(2.0);
         let toggle_label_w = (card_w - 40.0 - 12.0).max(120.0);
         let fs_fields_enabled = fields_enabled && fs_ok;
+        let fs_rule_lbl = tr("Auto-disable Full Speed", "Oprește Full Speed automat");
+        let fs_disabled_tip = if !fs_ok {
+            tr(
+                "Unavailable: BIOS does not expose Full Speed control on this laptop.",
+                "Indisponibil: BIOS-ul nu expune controlul Full Speed pe acest laptop.",
+            )
+        } else if !global_enabled {
+            tr(
+                "Enable AC / Battery automation above first.",
+                "Activează mai întâi automatizările AC / Baterie de sus.",
+            )
+        } else {
+            tr(
+                "Enable this rule first.",
+                "Activează mai întâi această regulă.",
+            )
+        };
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(
                 Vec2::new(toggle_label_w, 0.0),
@@ -486,19 +529,21 @@ fn edit_power_rule(
                 |ui| {
                     ui.set_max_width(toggle_label_w);
                     ui.label(
-                        RichText::new(tr(
-                            "Auto-disable Full Speed",
-                            "Oprește Full Speed automat",
-                        ))
-                        .size(12.0)
-                        .color(if fs_ok { TEXT_MUTED } else { TEXT_DISABLED }),
+                        RichText::new(fs_rule_lbl)
+                            .size(12.0)
+                            .color(if fs_ok { TEXT_MUTED } else { TEXT_DISABLED }),
                     );
                 },
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if toggle_switch(ui, rule.disable_full_speed, fs_fields_enabled).clicked()
-                    && fs_fields_enabled
-                {
+                let sw = toggle_switch_labeled(
+                    ui,
+                    fs_rule_lbl,
+                    rule.disable_full_speed,
+                    fs_fields_enabled,
+                )
+                .on_disabled_hover_text(fs_disabled_tip);
+                if sw.clicked() && fs_fields_enabled {
                     rule.disable_full_speed = !rule.disable_full_speed;
                     changed = true;
                 }

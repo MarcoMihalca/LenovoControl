@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
 
@@ -7,12 +6,13 @@ use crate::config::AppConfig;
 use crate::hardware::gamezone::PowerMode;
 use crate::hardware::power_limits::PowerLimitSpec;
 use crate::hardware::FullHardwareSnapshot;
-use crate::i18n::{is_ro, tr};
+use crate::i18n::{is_ro, tr, tr_plural};
 use crate::ui::icons::{draw_icon, IconKind};
 use crate::ui::theme::{
-    close_icon_button, icon_button, mode_color, status_badge, strong_text, toggle_switch,
-    well_frame, ACCENT_CUSTOM, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN,
-    TEXT_MUTED, TEXT_PRIMARY,
+    close_icon_button, get_pending_confirm, icon_button, mode_color, set_pending_confirm,
+    status_badge, strong_text, take_escape_cancel, toggle_switch_labeled, well_frame,
+    ACCENT_CUSTOM, ACCENT_OK, ACCENT_PERFORMANCE, ACCENT_QUIET, ACCENT_WARN, TEXT_MUTED,
+    TEXT_PRIMARY,
 };
 
 #[derive(Debug, Clone)]
@@ -46,6 +46,39 @@ pub fn render_custom_mode_editor(
     let fs = hw.gamezone_state.fan_full_speed;
     let fs_supported = hw.capabilities.has_other_method || hw.gamezone_caps.fan_cooling_supported;
     let fs_enabled = fs_supported && (on_ac || fs);
+    let is_custom_mode = hw.gamezone_state.power_mode == Some(PowerMode::Custom);
+    let can_apply = on_ac && is_custom_mode;
+    let apply_disabled_tip = if !on_ac && !is_custom_mode {
+        tr(
+            "Connect the charger (AC) and switch to Custom Mode to apply limits (you can still view, draft, save, export, and import profiles).",
+            "Conectează încărcătorul (AC) și comută în Custom Mode pentru a aplica limitele (poți vedea, pregăti, salva, exporta și importa profiluri).",
+        )
+    } else if !on_ac {
+        tr(
+            "Connect the charger (AC) to apply power limits to hardware.",
+            "Conectează încărcătorul (AC) pentru a aplica limitele de putere pe hardware.",
+        )
+    } else {
+        tr(
+            "Switch to Custom Mode to apply power limits (you can still view, load, draft, save, export, and import profiles).",
+            "Comută în Custom Mode pentru a aplica limitele de putere (poți vedea, încărca, pregăti, salva, exporta și importa profiluri).",
+        )
+    };
+    let fs_tip = tr(
+        "Sets fans to maximum speed. On supported laptops this temporarily switches to Custom Mode while preserving your power limits.",
+        "Setează ventilatoarele la turație maximă. Pe laptopurile suportate comută temporar în Custom Mode păstrând limitele de putere.",
+    );
+    let fs_disabled_tip = if !fs_supported {
+        tr(
+            "Unavailable: BIOS does not expose Full Speed control on this laptop.",
+            "Indisponibil: BIOS-ul nu expune controlul Full Speed pe acest laptop.",
+        )
+    } else {
+        tr(
+            "Connect the charger (AC) to enable Full Speed.",
+            "Conectează încărcătorul (AC) pentru a porni Full Speed.",
+        )
+    };
     let narrow_top = ui.available_width() < 560.0;
 
     // Top bar: Full Speed toggle + optional badges + Fan Curve shortcut (non-wrapping split)
@@ -62,16 +95,29 @@ pub fn render_custom_mode_editor(
                 TEXT_MUTED
             },
         );
+        let fs_label_text = if !fs_supported {
+            tr("Full Speed (Unavailable)", "Full Speed (Indisponibil)")
+        } else if fs {
+            tr("Full Speed (100%)", "Full Speed (100%)")
+        } else {
+            "Full Speed"
+        };
         ui.label(strong_text(
-            if !fs_supported {
-                tr("Full Speed (Unavailable)", "Full Speed (Indisponibil)")
-            } else {
-                "Full Speed"
-            },
+            fs_label_text,
             12.5,
-            if fs_enabled { TEXT_PRIMARY } else { TEXT_MUTED },
-        ));
-        if toggle_switch(ui, fs, fs_enabled).clicked() && fs_enabled {
+            if fs {
+                ACCENT_PERFORMANCE
+            } else if fs_enabled {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            },
+        ))
+        .on_hover_text(fs_tip);
+        let fs_sw = toggle_switch_labeled(ui, "Full Speed", fs, fs_enabled)
+            .on_hover_text(fs_tip)
+            .on_disabled_hover_text(fs_disabled_tip);
+        if fs_sw.clicked() && fs_enabled {
             actions.push(PowerLimitUiAction::SetFullSpeed(!fs));
         }
 
@@ -86,6 +132,12 @@ pub fn render_custom_mode_editor(
             }
             if !on_ac {
                 status_badge(ui, tr("Requires AC", "Necesită AC"), ACCENT_WARN);
+            } else if !is_custom_mode {
+                status_badge(
+                    ui,
+                    tr("Read/Draft (Custom Mode off)", "Previzualizare (fără Custom)"),
+                    ACCENT_WARN,
+                );
             }
         }
 
@@ -104,7 +156,7 @@ pub fn render_custom_mode_editor(
         });
     });
 
-    if narrow_top && (config.active_preset.is_some() || !on_ac) {
+    if narrow_top && (config.active_preset.is_some() || !on_ac || !is_custom_mode) {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if let Some(ref active) = config.active_preset {
@@ -117,23 +169,95 @@ pub fn render_custom_mode_editor(
             }
             if !on_ac {
                 status_badge(ui, tr("Requires AC", "Necesită AC"), ACCENT_WARN);
+            } else if !is_custom_mode {
+                status_badge(
+                    ui,
+                    tr("Read/Draft (Custom Mode off)", "Previzualizare (fără Custom)"),
+                    ACCENT_WARN,
+                );
             }
         });
+    }
+
+    if !can_apply {
+        ui.add_space(6.0);
+        Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(
+                ACCENT_WARN.r(),
+                ACCENT_WARN.g(),
+                ACCENT_WARN.b(),
+                18,
+            ))
+            .stroke(Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(
+                    ACCENT_WARN.r(),
+                    ACCENT_WARN.g(),
+                    ACCENT_WARN.b(),
+                    110,
+                ),
+            ))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    draw_icon(ui, IconKind::Info, 13.5, ACCENT_WARN);
+                    let notice = if !on_ac && !is_custom_mode {
+                        tr(
+                            "Applying limits requires Custom Mode + AC power. You can still inspect, load, draft, save, export, and import profiles.",
+                            "Aplicarea limitelor necesită Custom Mode + alimentare AC. Poți în continuare să inspectezi, încarci, pregătești, salvezi, exporți și imporți profiluri.",
+                        )
+                    } else if !on_ac {
+                        tr(
+                            "Applying limits requires AC power. You can still inspect, load, draft, save, export, and import profiles.",
+                            "Aplicarea limitelor necesită alimentare AC. Poți în continuare să inspectezi, încarci, pregătești, salvezi, exporți și imporți profiluri.",
+                        )
+                    } else {
+                        tr(
+                            "Custom Mode is not active. Applying limits requires Custom Mode + AC, while viewing, loading, exporting, and importing profiles stay usable.",
+                            "Custom Mode nu este activ. Aplicarea limitelor necesită Custom Mode + AC, dar vizualizarea, încărcarea, exportul și importul profilurilor rămân disponibile.",
+                        )
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(notice).size(11.5).color(TEXT_MUTED))
+                            .wrap(),
+                    );
+                });
+            });
     }
 
     ui.add_space(8.0);
     ui.separator();
     ui.add_space(6.0);
 
-    // Reserve exact footer height dynamically so CTA buttons never clip even at 860x560.
+    let reset_confirm_id = ui.id().with("custom_limits_reset_bios_confirm");
+    let delete_confirm_id = ui.id().with("custom_limits_delete_confirm");
+    let mut reset_pending = get_pending_confirm::<bool>(ui, reset_confirm_id).unwrap_or(false);
+    let mut pending_delete = get_pending_confirm::<String>(ui, delete_confirm_id);
+    if !can_apply {
+        reset_pending = false;
+    }
+    if (reset_pending || pending_delete.is_some()) && take_escape_cancel(ui) {
+        reset_pending = false;
+        pending_delete = None;
+    }
+
+    // Reserve footer height dynamically using last frame's measured height so wrapped RO
+    // confirmation buttons never clip at 860x560.
+    let footer_h_id = ui.id().with("custom_limits_footer_h");
+    let footer_settle_id = footer_h_id.with("settle_streak");
+    let default_footer_h = if ui.available_width() < 640.0 {
+        112.0
+    } else {
+        68.0
+    };
     let footer_h = if hw.power_limits.is_empty() {
         0.0
-    } else if ui.available_width() < 640.0 {
-        96.0
     } else {
-        60.0
+        ui.data(|d| d.get_temp::<f32>(footer_h_id))
+            .unwrap_or(default_footer_h)
     };
-    let scroll_h = (ui.available_height() - footer_h).max(160.0);
+    let scroll_h = (ui.available_height() - footer_h).max(140.0);
 
     egui::ScrollArea::vertical()
         .id_salt("custom_mode_editor_scroll")
@@ -141,11 +265,26 @@ pub fn render_custom_mode_editor(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             // Task order (design-spatial §5): Orient (Presets) -> Work (Sliders) -> Save / Confirm
-            render_bios_and_profiles_section(ui, hw, config, on_ac, actions);
+            render_bios_and_profiles_section(
+                ui,
+                hw,
+                config,
+                can_apply,
+                apply_disabled_tip,
+                &mut pending_delete,
+                actions,
+            );
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(6.0);
-            render_power_limit_sliders_section(ui, hw, on_ac, draft_limits, actions);
+            render_power_limit_sliders_section(
+                ui,
+                hw,
+                can_apply,
+                apply_disabled_tip,
+                draft_limits,
+                actions,
+            );
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(8.0);
@@ -153,110 +292,132 @@ pub fn render_custom_mode_editor(
         });
 
     if !hw.power_limits.is_empty() {
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(8.0);
-        let reset_confirm_id = ui.id().with("custom_limits_reset_bios_confirm");
-        let mut reset_pending: Option<Instant> = ui.data(|d| d.get_temp(reset_confirm_id));
-        if let Some(ts) = reset_pending {
-            if ts.elapsed() > Duration::from_secs(4) {
-                reset_pending = None;
-            }
-        }
-        ui.horizontal_wrapped(|ui| {
-            let build_batch = || -> Vec<(PowerLimitSpec, u32)> {
-                hw.power_limits
-                    .iter()
-                    .map(|s| {
-                        let v = draft_limits.get(&s.id).copied().unwrap_or(s.current_value);
-                        (s.clone(), v)
-                    })
-                    .collect()
-            };
+        let footer_resp = ui.vertical(|ui| {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let build_batch = || -> Vec<(PowerLimitSpec, u32)> {
+                    hw.power_limits
+                        .iter()
+                        .map(|s| {
+                            let v = draft_limits.get(&s.id).copied().unwrap_or(s.current_value);
+                            (s.clone(), v)
+                        })
+                        .collect()
+                };
 
-            if icon_button(
-                ui,
-                IconKind::Power,
-                tr(
-                    "Apply Full Profile (Limits + Fans)",
-                    "Aplică Profil Complet (Limite + Ventilatoare)",
-                ),
-                Some(ACCENT_CUSTOM),
-                on_ac,
-            )
-            .on_hover_text(tr(
-                "Apply all limits above and the Custom fan curve simultaneously.",
-                "Aplică simultan toate limitele de mai sus și curba de ventilatoare Custom.",
-            ))
-            .clicked()
-            {
-                reset_pending = None;
-                actions.push(PowerLimitUiAction::ApplyFullProfile(build_batch()));
-            }
-
-            if icon_button(
-                ui,
-                IconKind::Check,
-                tr("Apply Limits Only", "Aplică Doar Limitele"),
-                Some(ACCENT_QUIET),
-                on_ac,
-            )
-            .clicked()
-            {
-                reset_pending = None;
-                actions.push(PowerLimitUiAction::ApplyAll(build_batch()));
-            }
-
-            if reset_pending.is_some() {
                 if icon_button(
                     ui,
-                    IconKind::Warning,
-                    tr("Confirm Reset BIOS?", "Confirmi Reset BIOS?"),
-                    Some(ACCENT_PERFORMANCE),
-                    on_ac,
+                    IconKind::Power,
+                    tr(
+                        "Apply Full Profile (Limits + Fans)",
+                        "Aplică Profil Complet (Limite + Ventilatoare)",
+                    ),
+                    Some(ACCENT_CUSTOM),
+                    can_apply,
                 )
                 .on_hover_text(tr(
-                    "Click again to reset all BIOS power limits to factory defaults.",
-                    "Apasă din nou pentru a reseta toate limitele BIOS la valorile din fabrică.",
+                    "Apply all limits above and the Custom fan curve simultaneously.",
+                    "Aplică simultan toate limitele de mai sus și curba de ventilatoare Custom.",
                 ))
+                .on_disabled_hover_text(apply_disabled_tip)
                 .clicked()
                 {
-                    reset_pending = None;
-                    for s in &hw.power_limits {
-                        draft_limits.insert(s.id, s.default_value);
-                    }
-                    actions.push(PowerLimitUiAction::ResetDefaults);
+                    reset_pending = false;
+                    actions.push(PowerLimitUiAction::ApplyFullProfile(build_batch()));
                 }
-            } else if icon_button(
-                ui,
-                IconKind::Reset,
-                tr("Reset BIOS Defaults", "Reset Default BIOS"),
-                None,
-                on_ac,
-            )
-            .on_hover_text(tr(
-                "Click twice to reset all BIOS power limits to factory defaults.",
-                "Apasă de două ori pentru a reseta toate limitele BIOS la valorile din fabrică.",
-            ))
-            .clicked()
-            {
-                reset_pending = Some(Instant::now());
-            }
+
+                if icon_button(
+                    ui,
+                    IconKind::Check,
+                    tr("Apply Limits Only", "Aplică Doar Limitele"),
+                    Some(ACCENT_QUIET),
+                    can_apply,
+                )
+                .on_hover_text(tr(
+                    "Apply all power limits above without modifying the fan curve.",
+                    "Aplică toate limitele de putere de mai sus fără a modifica curba de ventilatoare.",
+                ))
+                .on_disabled_hover_text(apply_disabled_tip)
+                .clicked()
+                {
+                    reset_pending = false;
+                    actions.push(PowerLimitUiAction::ApplyAll(build_batch()));
+                }
+
+                if reset_pending {
+                    if icon_button(
+                        ui,
+                        IconKind::Warning,
+                        tr("Confirm Reset BIOS?", "Confirmi resetarea BIOS?"),
+                        Some(ACCENT_PERFORMANCE),
+                        can_apply,
+                    )
+                    .on_hover_text(tr(
+                        "Reset all BIOS power limits to factory defaults.",
+                        "Resetează toate limitele BIOS la valorile din fabrică.",
+                    ))
+                    .on_disabled_hover_text(apply_disabled_tip)
+                    .clicked()
+                    {
+                        reset_pending = false;
+                        for s in &hw.power_limits {
+                            draft_limits.insert(s.id, s.default_value);
+                        }
+                        actions.push(PowerLimitUiAction::ResetDefaults);
+                    }
+                    if icon_button(ui, IconKind::Close, tr("Cancel", "Anulează"), None, true)
+                        .clicked()
+                    {
+                        reset_pending = false;
+                    }
+                } else if icon_button(
+                    ui,
+                    IconKind::Reset,
+                    tr("Reset BIOS", "Resetează BIOS"),
+                    None,
+                    can_apply,
+                )
+                .on_hover_text(tr(
+                    "Ask for confirmation before resetting all BIOS power limits to factory defaults.",
+                    "Cere confirmare înainte de a reseta toate limitele BIOS la valorile din fabrică.",
+                ))
+                .on_disabled_hover_text(apply_disabled_tip)
+                .clicked()
+                {
+                    reset_pending = true;
+                }
+            });
         });
-        if let Some(ts) = reset_pending {
-            ui.data_mut(|d| d.insert_temp(reset_confirm_id, ts));
-            ui.ctx().request_repaint_after(Duration::from_millis(500));
+
+        let measured_h = footer_resp.response.rect.height() + 4.0;
+        let prev_h = ui.data(|d| d.get_temp::<f32>(footer_h_id));
+        ui.data_mut(|d| d.insert_temp(footer_h_id, measured_h));
+        if prev_h.is_none_or(|p| (p - measured_h).abs() > 2.0) {
+            let streak: u8 = ui.data(|d| d.get_temp(footer_settle_id).unwrap_or(0));
+            if streak < 3 {
+                ui.data_mut(|d| d.insert_temp(footer_settle_id, streak + 1));
+                ui.ctx().request_repaint();
+            }
         } else {
-            ui.data_mut(|d| d.remove::<Instant>(reset_confirm_id));
+            ui.data_mut(|d| d.insert_temp::<u8>(footer_settle_id, 0));
         }
+    } else {
+        ui.data_mut(|d| d.remove::<f32>(footer_h_id));
     }
+
+    set_pending_confirm(ui, reset_confirm_id, reset_pending.then_some(true));
+    set_pending_confirm(ui, delete_confirm_id, pending_delete);
 }
 
 fn render_bios_and_profiles_section(
     ui: &mut Ui,
     hw: &FullHardwareSnapshot,
     config: &AppConfig,
-    on_ac: bool,
+    can_apply: bool,
+    apply_disabled_tip: &str,
+    pending_delete: &mut Option<String>,
     actions: &mut Vec<PowerLimitUiAction>,
 ) {
     // 1. BIOS Presets (Quiet / Balanced / Performance / Default Custom)
@@ -288,7 +449,7 @@ fn render_bios_and_profiles_section(
         .unwrap_or(PowerMode::Balanced);
     let bios_label = |m: PowerMode| -> String {
         if m == PowerMode::Custom {
-            tr("Default Custom (BIOS)", "Default Custom (BIOS)").to_string()
+            tr("Default Custom (BIOS)", "Custom implicit (BIOS)").to_string()
         } else {
             format!("{} (BIOS)", m.label())
         }
@@ -351,24 +512,16 @@ fn render_bios_and_profiles_section(
             13.0,
             TEXT_PRIMARY,
         ));
-        let count_lbl = if is_ro() {
-            format!("{} salvate", config.custom_presets.len())
-        } else {
-            format!("{} saved", config.custom_presets.len())
-        };
+        let n_saved = config.custom_presets.len();
+        let saved_word = tr_plural(n_saved, "saved", "saved", "salvat", "salvate");
+        let count_lbl = format!("{n_saved} {saved_word}");
         ui.label(RichText::new(count_lbl).size(11.5).color(TEXT_MUTED));
     });
 
     ui.add_space(6.0);
-    let confirm_id = ui.id().with("custom_limits_delete_confirm");
-    let mut pending_delete: Option<(String, Instant)> = ui.data(|d| d.get_temp(confirm_id));
-    if let Some((_, ts)) = pending_delete {
-        if ts.elapsed() > Duration::from_secs(4) {
-            pending_delete = None;
-        }
-    }
 
     if config.custom_presets.is_empty() {
+        *pending_delete = None;
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(tr(
@@ -438,8 +591,8 @@ fn render_bios_and_profiles_section(
         selected_name = selected_preset.name.clone();
 
         let is_confirming = pending_delete
-            .as_ref()
-            .is_some_and(|(n, _)| n.eq_ignore_ascii_case(&selected_name));
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case(&selected_name));
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
@@ -461,7 +614,7 @@ fn render_bios_and_profiles_section(
                             .selectable_value(&mut selected_name, preset.name.clone(), label)
                             .clicked()
                         {
-                            pending_delete = None;
+                            *pending_delete = None;
                         }
                     }
                 });
@@ -480,7 +633,7 @@ fn render_bios_and_profiles_section(
             ))
             .clicked()
             {
-                pending_delete = None;
+                *pending_delete = None;
                 actions.push(PowerLimitUiAction::LoadSavedPreset {
                     name: selected_name.clone(),
                     apply_now: false,
@@ -492,15 +645,16 @@ fn render_bios_and_profiles_section(
                 IconKind::Power,
                 tr("Apply", "Aplică"),
                 Some(ACCENT_CUSTOM),
-                on_ac,
+                can_apply,
             )
             .on_hover_text(tr(
                 "Load and immediately apply in Custom Mode (limits + fans).",
                 "Încarcă și aplică imediat în Custom Mode (limite + ventilatoare).",
             ))
+            .on_disabled_hover_text(apply_disabled_tip)
             .clicked()
             {
-                pending_delete = None;
+                *pending_delete = None;
                 actions.push(PowerLimitUiAction::LoadSavedPreset {
                     name: selected_name.clone(),
                     apply_now: true,
@@ -528,29 +682,41 @@ fn render_bios_and_profiles_section(
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(tr(
-                        "Click again to confirm deletion.",
-                        "Click din nou pentru a confirma ștergerea.",
+                        "Permanently delete the selected profile.",
+                        "Șterge definitiv profilul selectat.",
                     ));
+                if confirm_resp.has_focus() {
+                    ui.painter().rect_stroke(
+                        confirm_resp.rect.expand(1.5),
+                        CornerRadius::same(6),
+                        Stroke::new(1.5_f32, ACCENT_QUIET),
+                        egui::StrokeKind::Middle,
+                    );
+                }
                 if confirm_resp.clicked() {
-                    pending_delete = None;
+                    *pending_delete = None;
                     actions.push(PowerLimitUiAction::DeleteSavedPreset {
                         name: selected_name.clone(),
                     });
                 }
+                if icon_button(ui, IconKind::Close, tr("Cancel", "Anulează"), None, true).clicked()
+                {
+                    *pending_delete = None;
+                }
             } else {
                 let del_tip = if is_ro() {
                     format!(
-                        "Șterge profilul '{}' (click x2 pentru confirmare)",
+                        "Șterge profilul '{}' (cere confirmare)",
                         selected_name
                     )
                 } else {
                     format!(
-                        "Delete profile '{}' (click twice to confirm)",
+                        "Delete profile '{}' (asks for confirmation)",
                         selected_name
                     )
                 };
                 if close_icon_button(ui, &del_tip).clicked() {
-                    pending_delete = Some((selected_name.clone(), Instant::now()));
+                    *pending_delete = Some(selected_name.clone());
                 }
             }
 
@@ -567,7 +733,7 @@ fn render_bios_and_profiles_section(
             ))
             .clicked()
             {
-                pending_delete = None;
+                *pending_delete = None;
                 actions.push(PowerLimitUiAction::ExportSelectedPreset {
                     name: selected_name.clone(),
                 });
@@ -586,17 +752,10 @@ fn render_bios_and_profiles_section(
             ))
             .clicked()
             {
-                pending_delete = None;
+                *pending_delete = None;
                 actions.push(PowerLimitUiAction::ImportPresets);
             }
         });
-    }
-
-    if let Some(ref pd) = pending_delete {
-        ui.data_mut(|d| d.insert_temp(confirm_id, pd.clone()));
-        ui.ctx().request_repaint_after(Duration::from_millis(500));
-    } else {
-        ui.data_mut(|d| d.remove::<(String, Instant)>(confirm_id));
     }
 }
 
@@ -635,6 +794,10 @@ fn render_save_profile_bar(
             .on_hover_text(tr(
                 "Save all current limits + fan curve + Full Speed under the chosen name (updates if it already exists).",
                 "Salvează toate limitele curente + curba de ventilatoare + Full Speed sub numele ales (dacă numele există, îl actualizează).",
+            ))
+            .on_disabled_hover_text(tr(
+                "Enter a profile name first.",
+                "Introdu mai întâi un nume pentru profil.",
             ))
             .clicked()
                 || enter_pressed)
@@ -675,7 +838,8 @@ fn render_save_profile_bar(
 fn render_power_limit_sliders_section(
     ui: &mut Ui,
     hw: &FullHardwareSnapshot,
-    on_ac: bool,
+    can_apply: bool,
+    apply_disabled_tip: &str,
     draft_limits: &mut BTreeMap<u32, u32>,
     actions: &mut Vec<PowerLimitUiAction>,
 ) {
@@ -690,11 +854,9 @@ fn render_power_limit_sliders_section(
             TEXT_PRIMARY,
         ));
         if !hw.power_limits.is_empty() {
-            let count_lbl = if is_ro() {
-                format!("{} parametri", hw.power_limits.len())
-            } else {
-                format!("{} parameters", hw.power_limits.len())
-            };
+            let n = hw.power_limits.len();
+            let param_word = tr_plural(n, "parameter", "parameters", "parametru", "parametri");
+            let count_lbl = format!("{n} {param_word}");
             ui.label(RichText::new(count_lbl).size(11.5).color(TEXT_MUTED));
         }
     });
@@ -833,17 +995,14 @@ fn render_power_limit_sliders_section(
                     ui,
                     IconKind::Check,
                     tr("Apply", "Aplică"),
-                    if dirty { Some(ACCENT_QUIET) } else { None },
-                    on_ac,
-                );
-                let apply_btn = if !on_ac {
-                    apply_btn.on_hover_text(tr(
-                        "AC power is required to apply.",
-                        "Necesită alimentare AC pentru aplicare.",
-                    ))
-                } else {
-                    apply_btn
-                };
+                    if dirty && can_apply {
+                        Some(ACCENT_QUIET)
+                    } else {
+                        None
+                    },
+                    can_apply,
+                )
+                .on_disabled_hover_text(apply_disabled_tip);
                 if apply_btn.clicked() {
                     actions.push(PowerLimitUiAction::ApplyLimit {
                         spec: spec.clone(),

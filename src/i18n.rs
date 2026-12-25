@@ -68,6 +68,29 @@ pub fn tr<'a>(en: &'a str, ro: &'a str) -> &'a str {
     }
 }
 
+/// Zero-allocation bilingual singular/plural string selector.
+/// Uses `one` for `count == 1` and `many` for all other counts (`0`, `2`, `3`, ...).
+#[inline]
+pub fn tr_plural<'a>(
+    count: usize,
+    en_one: &'a str,
+    en_many: &'a str,
+    ro_one: &'a str,
+    ro_many: &'a str,
+) -> &'a str {
+    if is_ro() {
+        if count == 1 {
+            ro_one
+        } else {
+            ro_many
+        }
+    } else if count == 1 {
+        en_one
+    } else {
+        en_many
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,6 +106,39 @@ mod tests {
         assert_eq!(tr("Fans", "Ventilatoare"), "Ventilatoare");
 
         // Restore English default so parallel tests see clean default
+        set_language(Language::English);
+    }
+
+    #[test]
+    fn tr_plural_selects_singular_and_plural_in_both_languages() {
+        set_language(Language::English);
+        assert_eq!(
+            tr_plural(0, "profile", "profiles", "profil", "profiluri"),
+            "profiles"
+        );
+        assert_eq!(
+            tr_plural(1, "profile", "profiles", "profil", "profiluri"),
+            "profile"
+        );
+        assert_eq!(
+            tr_plural(2, "profile", "profiles", "profil", "profiluri"),
+            "profiles"
+        );
+
+        set_language(Language::Romanian);
+        assert_eq!(
+            tr_plural(0, "profile", "profiles", "profil", "profiluri"),
+            "profiluri"
+        );
+        assert_eq!(
+            tr_plural(1, "profile", "profiles", "profil", "profiluri"),
+            "profil"
+        );
+        assert_eq!(
+            tr_plural(2, "profile", "profiles", "profil", "profiluri"),
+            "profiluri"
+        );
+
         set_language(Language::English);
     }
 }

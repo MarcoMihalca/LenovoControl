@@ -7,20 +7,23 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, LPARAM, WPARAM,
 };
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::System::LibraryLoader::SetDllDirectoryW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, MessageBoxW, SetForegroundWindow, ShowWindowAsync, MB_ICONERROR, MB_OK,
-    SW_RESTORE, SW_SHOW,
+    FindWindowW, IsIconic, MessageBoxW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow,
+    ShowWindowAsync, MB_ICONERROR, MB_OK, SW_RESTORE, SW_SHOW,
 };
 
-use lenovo_control::config::{reject_reparse_point, AppConfig};
+use lenovo_control::config::{reject_reparse_point_abs, AppConfig};
 use lenovo_control::hardware::telemetry::{spawn_telemetry_thread, TelemetryStore};
 use lenovo_control::hardware::{build_probe_report, HardwareController};
-use lenovo_control::tray::{generate_icon_rgba, uncloak_window_for_show, MAIN_WINDOW_TITLE};
+use lenovo_control::tray::{
+    generate_icon_rgba, uncloak_window_for_show, MAIN_WINDOW_TITLE, SHOW_EXISTING_MSG_NAME,
+    TRAY_WND_CLASS,
+};
 use lenovo_control::ui::LenovoControlApp;
 use lenovo_control::updater;
 
@@ -37,16 +40,42 @@ impl Drop for SingleInstanceGuard {
 }
 
 fn focus_existing_instance() {
-    let title: Vec<u16> = MAIN_WINDOW_TITLE
+    let tray_class: Vec<u16> = TRAY_WND_CLASS
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let msg_name: Vec<u16> = SHOW_EXISTING_MSG_NAME
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
     unsafe {
+        // Prefer UIPI-permitted registered window message to the existing instance's tray window
+        // so a non-elevated second launch can safely wake an elevated hidden instance.
+        let show_msg = RegisterWindowMessageW(PCWSTR(msg_name.as_ptr()));
+        if show_msg != 0 {
+            if let Ok(tray_hwnd) = FindWindowW(PCWSTR(tray_class.as_ptr()), PCWSTR::null()) {
+                if !tray_hwnd.0.is_null()
+                    && PostMessageW(tray_hwnd, show_msg, WPARAM(0), LPARAM(0)).is_ok()
+                {
+                    return;
+                }
+            }
+        }
+
+        let title: Vec<u16> = MAIN_WINDOW_TITLE
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
-            uncloak_window_for_show(hwnd);
-            let _ = ShowWindowAsync(hwnd, SW_SHOW);
-            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
+            if !hwnd.0.is_null() {
+                uncloak_window_for_show(hwnd);
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindowAsync(hwnd, SW_SHOW);
+                }
+                let _ = SetForegroundWindow(hwnd);
+            }
         }
     }
 }
@@ -75,14 +104,82 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     }
 }
 
-/// Replaces Windows user profile paths (`C:\Users\<name>\` or `C:/Users/<name>/`) with
-/// `C:\Users\<USER>\` so `crash.log` and error dialogs never leak the local username.
-fn scrub_user_paths(text: &str) -> String {
+/// Replaces a known path prefix case-insensitively on UTF-8 char boundaries.
+fn replace_prefix_ci(text: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return text.to_string();
+    }
+    let needle_lower = needle.to_lowercase();
+    let needle_chars: Vec<char> = needle_lower.chars().collect();
     let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        let mut iter = rest.char_indices();
+        let mut matched = true;
+        let mut end_offset = 0usize;
+        for &nc in &needle_chars {
+            match iter.next() {
+                Some((_, ch)) => {
+                    let mut lower_it = ch.to_lowercase();
+                    if lower_it.next() != Some(nc) || lower_it.next().is_some() {
+                        matched = false;
+                        break;
+                    }
+                    end_offset += ch.len_utf8();
+                }
+                None => {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if matched {
+            let next_byte = text.as_bytes().get(i + end_offset).copied();
+            let boundary_ok = matches!(
+                next_byte,
+                None | Some(b'\\' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b':' | b')')
+            );
+            if boundary_ok {
+                out.push_str(replacement);
+                i += end_offset;
+                continue;
+            }
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn scrub_user_paths_with_profile(text: &str, user_profile: Option<&str>, user_name: Option<&str>) -> String {
+    let mut stage = text.to_string();
+    if let Some(profile) = user_profile.map(str::trim).filter(|p| !p.is_empty()) {
+        let profile_bs = profile.replace('/', "\\");
+        let profile_fs = profile.replace('\\', "/");
+        let drive = profile_bs.chars().next().unwrap_or('C');
+        let repl_bs = format!("{drive}:\\Users\\<USER>");
+        let repl_fs = format!("{drive}:/Users/<USER>");
+        stage = replace_prefix_ci(&stage, &profile_bs, &repl_bs);
+        if profile_fs != profile_bs {
+            stage = replace_prefix_ci(&stage, &profile_fs, &repl_fs);
+        }
+    }
+    if let Some(name) = user_name.map(str::trim).filter(|n| n.len() >= 2) {
+        let users_bs = format!("\\Users\\{name}");
+        let users_fs = format!("/Users/{name}");
+        stage = replace_prefix_ci(&stage, &users_bs, "\\Users\\<USER>");
+        stage = replace_prefix_ci(&stage, &users_fs, "/Users/<USER>");
+    }
+
+    let mut out = String::with_capacity(stage.len());
+    let bytes = stage.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        let rest = &text[i..];
+        let rest = &stage[i..];
         let rb = rest.as_bytes();
         if rb.len() >= 9
             && rb[0].is_ascii_alphabetic()
@@ -108,7 +205,9 @@ fn scrub_user_paths(text: &str) -> String {
                 i += 1;
             }
         } else {
-            let ch = rest.chars().next().unwrap();
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -116,14 +215,23 @@ fn scrub_user_paths(text: &str) -> String {
     out
 }
 
+/// Replaces Windows user profile paths (`C:\Users\<name>\` or `C:/Users/<name>/`, including
+/// usernames containing spaces via `%USERPROFILE%` / `%USERNAME%`) with `C:\Users\<USER>\`
+/// so `crash.log` and error dialogs never leak the local username.
+fn scrub_user_paths(text: &str) -> String {
+    let profile = std::env::var("USERPROFILE").ok();
+    let username = std::env::var("USERNAME").ok();
+    scrub_user_paths_with_profile(text, profile.as_deref(), username.as_deref())
+}
+
 fn show_error_dialog(title: &str, msg: &str) {
     let scrubbed = scrub_user_paths(msg);
     if let Ok(cfg_path) = AppConfig::config_path() {
         if let Some(dir) = cfg_path.parent() {
             let crash_path = dir.join("crash.log");
-            if reject_reparse_point(&crash_path).is_ok()
+            if reject_reparse_point_abs(&crash_path).is_ok()
                 && std::fs::create_dir_all(dir).is_ok()
-                && reject_reparse_point(&crash_path).is_ok()
+                && reject_reparse_point_abs(&crash_path).is_ok()
             {
                 let _ = std::fs::write(&crash_path, &scrubbed);
             }
@@ -149,6 +257,20 @@ fn main() -> eframe::Result<()> {
     }
 
     let args: Vec<String> = std::env::args().collect();
+    let is_probe = args.iter().any(|a| a == "--probe");
+    let start_minimized = args.iter().any(|a| a == "--minimized");
+
+    if !is_probe {
+        std::panic::set_hook(Box::new(|info| {
+            show_error_dialog(
+                lenovo_control::i18n::tr(
+                    "LenovoControl — Unexpected Error",
+                    "LenovoControl — Eroare neașteptată",
+                ),
+                &info.to_string(),
+            );
+        }));
+    }
 
     // Handle staged `--apply-update <pid> --target-name <exe_name>` BEFORE taking the
     // single-instance mutex so the exiting parent instance does not block replacement.
@@ -175,21 +297,6 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    let is_probe = args.iter().any(|a| a == "--probe");
-    let start_minimized = args.iter().any(|a| a == "--minimized");
-
-    if !is_probe {
-        std::panic::set_hook(Box::new(|info| {
-            show_error_dialog(
-                lenovo_control::i18n::tr(
-                    "LenovoControl — Unexpected Error",
-                    "LenovoControl — Eroare neașteptată",
-                ),
-                &info.to_string(),
-            );
-        }));
-    }
-
     if is_probe {
         // Attach to parent PowerShell/cmd console in release builds so --probe prints output
         unsafe {
@@ -199,7 +306,7 @@ fn main() -> eframe::Result<()> {
         if let Some(pos) = args.iter().position(|a| a == "--out") {
             if let Some(path) = args.get(pos + 1) {
                 let out_path = Path::new(path);
-                if reject_reparse_point(out_path).is_ok() {
+                if reject_reparse_point_abs(out_path).is_ok() {
                     let _ = std::fs::write(out_path, &report);
                 }
             }
@@ -244,7 +351,7 @@ fn main() -> eframe::Result<()> {
     let dgpu_force_refresh = Arc::new(AtomicBool::new(false));
     let dgpu_nvml_paused = Arc::new(AtomicUsize::new(0));
 
-    let _tel_handle = spawn_telemetry_thread(
+    let tel_handle = spawn_telemetry_thread(
         Arc::clone(&telemetry),
         Arc::clone(&interval_ms),
         Arc::clone(&window_visible),
@@ -293,7 +400,8 @@ fn main() -> eframe::Result<()> {
         }),
     );
 
-    stop_after.store(true, Ordering::Relaxed);
+    stop_after.store(true, Ordering::SeqCst);
+    let _ = tel_handle.join();
     if let Err(ref err) = res {
         show_error_dialog(
             lenovo_control::i18n::tr(
@@ -310,4 +418,23 @@ fn main() -> eframe::Result<()> {
         );
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrub_user_paths_handles_spaces_separators_and_utf8() {
+        let s = r"panic at c:\users\Jane Doe\AppData\Roaming\LenovoControl\config.toml";
+        assert_eq!(
+            scrub_user_paths_with_profile(s, Some(r"C:\Users\Jane Doe"), Some("Jane Doe")),
+            r"panic at C:\Users\<USER>\AppData\Roaming\LenovoControl\config.toml"
+        );
+        let s2 = "err in C:/Users/Jane Doe/file.rs and D:\\Users\\Bob\\x.rs — ăîșțâ";
+        assert_eq!(
+            scrub_user_paths_with_profile(s2, Some(r"C:\Users\Jane Doe"), Some("Jane Doe")),
+            "err in C:/Users/<USER>/file.rs and D:\\Users\\<USER>\\x.rs — ăîșțâ"
+        );
+    }
 }

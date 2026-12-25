@@ -1,11 +1,13 @@
 use std::ffi::c_void;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -25,8 +27,13 @@ use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCES
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use crate::config::{atomic_replace_file, is_reparse_point_error, reject_reparse_point};
+use crate::config::{
+    atomic_replace_file, is_reparse_point_error, reject_reparse_point,
+    verify_open_handle_not_reparse,
+};
 use crate::i18n::{is_ro, tr};
+
+static EXPECTED_STAGED_SHA256: Mutex<Option<String>> = Mutex::new(None);
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -347,6 +354,16 @@ fn map_reparse_or_io_error(err: &std::io::Error) -> String {
             "Acces refuzat la scrierea în folderul aplicației — asigură-te că LenovoControl rulează ca Administrator și că folderul permite scrierea.",
         )
         .into()
+    } else if let Some(code) = err.raw_os_error() {
+        if is_ro() {
+            format!(
+                "Nu s-a putut scrie fișierul de actualizare pe disc (cod eroare {code}) — verifică spațiul liber și încearcă din nou."
+            )
+        } else {
+            format!(
+                "Could not write the update file to disk (error code {code}) — check available disk space and try again."
+            )
+        }
     } else {
         tr(
             "Could not write the update file to disk — check available disk space and try again.",
@@ -356,20 +373,156 @@ fn map_reparse_or_io_error(err: &std::io::Error) -> String {
     }
 }
 
-/// Parses a SemVer string like `"v0.1.7"` or `"0.2.0-beta.1"` into `(major, minor, patch)`.
-pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let core = trimmed.split(['-', '+']).next()?;
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts.next().unwrap_or("0").parse::<u32>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
-    Some((major, minor, patch))
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreReleaseId {
+    Numeric(u64),
+    AlphaNum(String),
 }
 
-/// Returns `true` when `latest` is strictly newer than `current`.
+impl Ord for PreReleaseId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::AlphaNum(_)) => std::cmp::Ordering::Less,
+            (Self::AlphaNum(_), Self::Numeric(_)) => std::cmp::Ordering::Greater,
+            (Self::AlphaNum(a), Self::AlphaNum(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreReleaseId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u32,
+    minor: u32,
+    patch: u32,
+    pre: Vec<PreReleaseId>,
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let core = (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch));
+        if core != std::cmp::Ordering::Equal {
+            return core;
+        }
+        match (self.pre.is_empty(), other.pre.is_empty()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => self.pre.cmp(&other.pre),
+        }
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_numeric_core(part: &str) -> Option<u32> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        return None;
+    }
+    part.parse::<u32>().ok()
+}
+
+fn parse_semver_full(raw: &str) -> Option<SemVer> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_v = match trimmed.as_bytes().first() {
+        Some(b'v' | b'V') => &trimmed[1..],
+        _ => trimmed,
+    };
+    if without_v.is_empty() || matches!(without_v.as_bytes().first(), Some(b'v' | b'V')) {
+        return None;
+    }
+
+    let (before_build, build) = match without_v.split_once('+') {
+        Some((a, b)) => (a, Some(b)),
+        None => (without_v, None),
+    };
+    if let Some(meta) = build {
+        if meta.is_empty() {
+            return None;
+        }
+        for id in meta.split('.') {
+            if id.is_empty()
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+        }
+    }
+
+    let (core, pre_raw) = match before_build.split_once('-') {
+        Some((a, b)) => (a, Some(b)),
+        None => (before_build, None),
+    };
+
+    let mut parts = core.split('.');
+    let major = parse_numeric_core(parts.next()?)?;
+    let minor = parse_numeric_core(parts.next()?)?;
+    let patch = parse_numeric_core(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+
+    let mut pre = Vec::new();
+    if let Some(p_str) = pre_raw {
+        if p_str.is_empty() {
+            return None;
+        }
+        for id in p_str.split('.') {
+            if id.is_empty()
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+            if id.bytes().all(|b| b.is_ascii_digit()) {
+                if id.len() > 1 && id.starts_with('0') {
+                    return None;
+                }
+                pre.push(PreReleaseId::Numeric(id.parse::<u64>().ok()?));
+            } else {
+                pre.push(PreReleaseId::AlphaNum(id.to_string()));
+            }
+        }
+    }
+
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+/// Parses a strict 3-part SemVer string like `"v0.1.7"` or `"0.2.0-beta.1"` into
+/// `(major, minor, patch)`, rejecting multi-`v` prefixes and non-3-part versions.
+pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
+    let parsed = parse_semver_full(raw)?;
+    Some((parsed.major, parsed.minor, parsed.patch))
+}
+
+/// Returns `true` when `latest` is strictly newer than `current` per SemVer 2.0 precedence.
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
-    match (parse_semver(current), parse_semver(latest)) {
+    match (parse_semver_full(current), parse_semver_full(latest)) {
         (Some(cur), Some(lat)) => lat > cur,
         _ => false,
     }
@@ -393,7 +546,7 @@ pub fn is_valid_release_tag(tag: &str) -> bool {
     {
         return false;
     }
-    parse_semver(trimmed).is_some()
+    parse_semver_full(trimmed).is_some()
 }
 
 /// Builds the canonical GitHub Release download path for `asset` under `tag`, rejecting unsafe tags
@@ -467,8 +620,22 @@ pub fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
+fn bytes_to_hex(bytes: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+const RESERVED_WINDOWS_STEMS: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 /// Validates `--target-name` as a plain sibling `.exe` filename (no path separators, drive letters,
-/// NTFS alternate data streams, `..`, NULs, bare `.exe`, or reserved update staging names).
+/// NTFS alternate data streams, `..`, NULs, control chars, bare `.exe`, reserved Windows device
+/// stems, uninstaller binary, or reserved update staging names).
 pub fn validate_target_name(name: &str) -> Option<String> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.len() != name.len() || trimmed.len() <= 4 {
@@ -479,46 +646,306 @@ pub fn validate_target_name(name: &str) -> Option<String> {
         || trimmed.contains(':')
         || trimmed.contains('\0')
         || trimmed.contains("..")
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
     {
         return None;
     }
     if !trimmed.to_ascii_lowercase().ends_with(".exe") {
         return None;
     }
+    let stem = trimmed.split('.').next().unwrap_or("");
+    if stem.is_empty()
+        || RESERVED_WINDOWS_STEMS
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(stem))
+    {
+        return None;
+    }
     if trimmed.eq_ignore_ascii_case(UPDATE_TMP_NAME)
         || trimmed.eq_ignore_ascii_case(UPDATE_STAGED_NAME)
         || trimmed.eq_ignore_ascii_case(UPDATE_APPLY_TMP_NAME)
+        || trimmed.eq_ignore_ascii_case(UNINSTALLER_NAME)
     {
         return None;
     }
     Some(trimmed.to_string())
 }
 
-/// Extracts a top-level JSON string property (sufficient for GitHub's `/releases/latest` JSON).
-fn extract_json_string(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let start = json.find(&needle)? + needle.len();
-    let rest = json[start..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                other => out.push(other),
-            },
-            other => out.push(other),
+struct JsonCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
         }
     }
-    None
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn consume_byte(&mut self, expected: u8) -> Option<()> {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let mut val = 0u16;
+        for _ in 0..4 {
+            let b = *self.bytes.get(self.pos)?;
+            self.pos += 1;
+            let digit = hex_nibble(b)? as u16;
+            val = (val << 4) | digit;
+        }
+        Some(val)
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.consume_byte(b'"')?;
+        let mut out = String::new();
+        while let Some(&b) = self.bytes.get(self.pos) {
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Some(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let unit = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&unit) {
+                                self.consume_byte(b'\\')?;
+                                self.consume_byte(b'u')?;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return None;
+                                }
+                                let code_point = 0x1_0000
+                                    + (((unit as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                out.push(char::from_u32(code_point)?);
+                            } else if (0xDC00..=0xDFFF).contains(&unit) {
+                                return None;
+                            } else {
+                                out.push(char::from_u32(unit as u32)?);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                0x00..=0x1F => return None,
+                0x20..=0x7F => {
+                    out.push(b as char);
+                    self.pos += 1;
+                }
+                _ => {
+                    let rest = std::str::from_utf8(&self.bytes[self.pos..]).ok()?;
+                    let ch = rest.chars().next()?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        None
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        if depth > 64 {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'"' => {
+                let _ = self.parse_string()?;
+                Some(())
+            }
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Some(());
+                }
+                loop {
+                    self.skip_ws();
+                    let _ = self.parse_string()?;
+                    self.skip_ws();
+                    self.consume_byte(b':')?;
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek()? {
+                        b',' => self.pos += 1,
+                        b'}' => {
+                            self.pos += 1;
+                            return Some(());
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Some(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek()? {
+                        b',' => self.pos += 1,
+                        b']' => {
+                            self.pos += 1;
+                            return Some(());
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            b't' => self.consume_literal(b"true"),
+            b'f' => self.consume_literal(b"false"),
+            b'n' => self.consume_literal(b"null"),
+            b'-' | b'0'..=b'9' => self.skip_number(),
+            _ => None,
+        }
+    }
+
+    fn consume_literal(&mut self, lit: &[u8]) -> Option<()> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn skip_number(&mut self) -> Option<()> {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek()? {
+            b'0' => self.pos += 1,
+            b'1'..=b'9' => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        Some(())
+    }
+}
+
+/// Parses a top-level JSON object and extracts the string value for `key`, strictly honoring
+/// object nesting, string escaping (including `\uXXXX` surrogate pairs), duplicate-key rejection,
+/// and full syntax validation.
+fn extract_json_string(json: &str, key: &str) -> Option<String> {
+    let mut cur = JsonCursor::new(json);
+    cur.skip_ws();
+    cur.consume_byte(b'{')?;
+    cur.skip_ws();
+    if cur.peek() == Some(b'}') {
+        cur.pos += 1;
+        cur.skip_ws();
+        return None;
+    }
+
+    let mut found: Option<String> = None;
+    loop {
+        cur.skip_ws();
+        let field_name = cur.parse_string()?;
+        cur.skip_ws();
+        cur.consume_byte(b':')?;
+        cur.skip_ws();
+        if field_name == key {
+            if found.is_some() {
+                return None;
+            }
+            if cur.peek() == Some(b'"') {
+                found = Some(cur.parse_string()?);
+            } else {
+                cur.skip_value(1)?;
+                return None;
+            }
+        } else {
+            cur.skip_value(1)?;
+        }
+        cur.skip_ws();
+        match cur.peek()? {
+            b',' => cur.pos += 1,
+            b'}' => {
+                cur.pos += 1;
+                cur.skip_ws();
+                if cur.pos != cur.bytes.len() {
+                    return None;
+                }
+                return found;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn is_safe_release_url(url: &str) -> bool {
+    url.starts_with(ALLOWED_RELEASE_URL_PREFIX)
+        && !url.contains("..")
+        && !url.contains('\\')
+        && !url.contains('?')
+        && !url.contains('#')
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// Parses GitHub `/releases/latest` JSON and validates the release tag and URL against this repo.
@@ -532,9 +959,11 @@ pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo, String> {
             )
             .to_string()
         })?;
-    let html_url = extract_json_string(json, "html_url")
-        .filter(|u| u.starts_with(ALLOWED_RELEASE_URL_PREFIX))
-        .unwrap_or_else(|| format!("{ALLOWED_RELEASE_URL_PREFIX}tag/{tag_name}"));
+    let canonical_url = format!("{ALLOWED_RELEASE_URL_PREFIX}tag/{tag_name}");
+    let html_url = match extract_json_string(json, "html_url") {
+        Some(u) if u == canonical_url && is_safe_release_url(&u) => u,
+        _ => canonical_url,
+    };
     Ok(ReleaseInfo { tag_name, html_url })
 }
 
@@ -557,7 +986,7 @@ pub fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
 
 /// Opens a validated GitHub release URL in the user's default browser.
 pub fn open_release_url(url: &str) -> bool {
-    if !url.starts_with(ALLOWED_RELEASE_URL_PREFIX) {
+    if !is_safe_release_url(url) {
         return false;
     }
     let verb = to_wide_null("open");
@@ -702,12 +1131,21 @@ where
         let _request = WinHttpGuard(request);
 
         let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-        let _ = WinHttpSetOption(
+        if WinHttpSetOption(
             request,
             WINHTTP_OPTION_REDIRECT_POLICY,
             (&policy as *const u32).cast(),
             std::mem::size_of::<u32>() as u32,
-        );
+        ) == 0
+        {
+            return Err(StreamError::Message(
+                tr(
+                    "Could not enforce HTTPS redirect policy — update aborted.",
+                    "Nu s-a putut aplica politica de securitate HTTPS — actualizare anulată.",
+                )
+                .into(),
+            ));
+        }
 
         if let Some(ref hw) = headers_w {
             let _ = WinHttpAddRequestHeaders(request, hw.as_ptr(), u32::MAX, WINHTTP_ADDREQ_FLAG_ADD);
@@ -742,9 +1180,17 @@ where
             (&mut status_code as *mut u32).cast(),
             &mut status_len,
             &mut idx,
-        ) != 0
-            && status_code != 200
+        ) == 0
         {
+            return Err(StreamError::Message(
+                tr(
+                    "Could not verify HTTP status from GitHub — please try again later.",
+                    "Nu s-a putut verifica codul de stare HTTP de la GitHub — încearcă din nou mai târziu.",
+                )
+                .into(),
+            ));
+        }
+        if status_code != 200 {
             return Err(StreamError::Message(if is_ro() {
                 format!(
                     "GitHub a răspuns cu eroarea HTTP {status_code} — încearcă din nou mai târziu."
@@ -849,6 +1295,8 @@ pub fn download_and_verify_release<F>(
 where
     F: FnMut(UpdateState),
 {
+    *EXPECTED_STAGED_SHA256.lock() = None;
+
     let Some(sums_path) = build_release_asset_path(&info.tag_name, CHECKSUMS_ASSET) else {
         return err_state(
             info,
@@ -1099,15 +1547,108 @@ where
         return err_state(info, map_reparse_or_io_error(&err));
     }
 
+    *EXPECTED_STAGED_SHA256.lock() = Some(bytes_to_hex(&actual_hash));
+
     UpdateState::ReadyToInstall {
         info: info.clone(),
         staged_path,
     }
 }
 
-/// Spawns the verified staged binary with `--apply-update <pid> --target-name <exe_name>`.
-/// Callers must exit cleanly right after this returns `Ok(())`.
+fn open_staged_locked_read(path: &Path) -> std::io::Result<fs::File> {
+    reject_reparse_point(path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+        // Deny write and delete sharing while hashing/executing/copying the verified staged binary.
+        opts.share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    let file = opts.open(path)?;
+    verify_open_handle_not_reparse(&file)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Staged update path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn hash_file_handle(file: &mut fs::File) -> Result<[u8; 32], String> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| map_reparse_or_io_error(&e))?;
+    let mut hasher = Sha256Hasher::new()?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    let mut magic = [0u8; 2];
+    let mut magic_len = 0usize;
+    loop {
+        let n = file.read(&mut buf).map_err(|e| map_reparse_or_io_error(&e))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_BINARY_BYTES {
+            return Err(tr(
+                "Update file exceeds the maximum allowed size.",
+                "Fișierul de actualizare depășește dimensiunea maximă permisă.",
+            )
+            .into());
+        }
+        if magic_len < 2 {
+            let take = (2 - magic_len).min(n);
+            magic[magic_len..magic_len + take].copy_from_slice(&buf[..take]);
+            magic_len += take;
+        }
+        hasher.update(&buf[..n])?;
+    }
+    if total == 0 || magic_len < 2 || &magic != b"MZ" {
+        return Err(tr(
+            "Staged update file is not a valid Windows executable.",
+            "Fișierul de actualizare pregătit nu este un executabil Windows valid.",
+        )
+        .into());
+    }
+    hasher.finish()
+}
+
+fn parse_expected_sha256_arg(args: &[String]) -> Option<&str> {
+    let pos = args.iter().position(|a| a == "--expected-sha256")?;
+    let value = args.get(pos + 1)?;
+    if decode_hex_32(value).is_some() {
+        Some(value.as_str())
+    } else {
+        None
+    }
+}
+
+/// Spawns the verified staged binary with
+/// `--apply-update <pid> --target-name <exe_name> --expected-sha256 <hex>`.
+/// Re-verifies the staged file's SHA-256 while holding a non-write/non-delete-sharing handle
+/// across process creation. Callers must exit cleanly right after this returns `Ok(())`.
 pub fn spawn_apply_update(staged_path: &Path) -> Result<(), String> {
+    let expected_hex = EXPECTED_STAGED_SHA256
+        .lock()
+        .clone()
+        .ok_or_else(|| {
+            tr(
+                "Update verification state is missing — please download the update again.",
+                "Starea de verificare a actualizării lipsește — descarcă actualizarea din nou.",
+            )
+            .to_string()
+        })?;
+    let expected_hash = decode_hex_32(&expected_hex).ok_or_else(|| {
+        tr(
+            "Update verification digest is invalid — please download the update again.",
+            "Hash-ul de verificare a actualizării este invalid — descarcă actualizarea din nou.",
+        )
+        .to_string()
+    })?;
+
     let exe_path = std::env::current_exe().map_err(|_| {
         tr(
             "Could not locate the running executable.",
@@ -1130,7 +1671,16 @@ pub fn spawn_apply_update(staged_path: &Path) -> Result<(), String> {
         )
         .into());
     }
-    reject_reparse_point(&expected_staged).map_err(|e| map_reparse_or_io_error(&e))?;
+    let mut staged_file =
+        open_staged_locked_read(&expected_staged).map_err(|e| map_reparse_or_io_error(&e))?;
+    let actual_hash = hash_file_handle(&mut staged_file)?;
+    if !constant_time_eq(&actual_hash, &expected_hash) {
+        return Err(tr(
+            "Staged update file changed after verification — aborted for safety. Please download the update again.",
+            "Fișierul de actualizare a fost modificat după verificare — operațiune anulată pentru siguranță. Descarcă actualizarea din nou.",
+        )
+        .into());
+    }
 
     let raw_target_name = exe_path
         .file_name()
@@ -1145,16 +1695,24 @@ pub fn spawn_apply_update(staged_path: &Path) -> Result<(), String> {
     })?;
 
     let pid = std::process::id().to_string();
-    Command::new(&expected_staged)
-        .args(["--apply-update", &pid, "--target-name", &target_name])
-        .spawn()
-        .map_err(|e| {
-            if is_ro() {
-                format!("Nu s-a putut porni procesul de actualizare: {e}")
-            } else {
-                format!("Could not launch the update installer process: {e}")
-            }
-        })?;
+    let spawn_res = Command::new(&expected_staged)
+        .args([
+            "--apply-update",
+            &pid,
+            "--target-name",
+            &target_name,
+            "--expected-sha256",
+            &expected_hex,
+        ])
+        .spawn();
+    drop(staged_file);
+    spawn_res.map_err(|e| {
+        if is_ro() {
+            format!("Nu s-a putut porni procesul de actualizare: {e}")
+        } else {
+            format!("Could not launch the update installer process: {e}")
+        }
+    })?;
     Ok(())
 }
 
@@ -1169,7 +1727,11 @@ fn normalize_path_str(p: &Path) -> String {
 
 fn wait_for_parent_exit(parent_pid: u32) -> Result<(), String> {
     if parent_pid == 0 {
-        return Ok(());
+        return Err(tr(
+            "Invalid parent process ID supplied to the updater.",
+            "ID de proces părinte invalid transmis actualizatorului.",
+        )
+        .into());
     }
     unsafe {
         match OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) {
@@ -1222,6 +1784,61 @@ where
     unreachable!()
 }
 
+fn format_rollback_failure_message(
+    backup: &Path,
+    orig_err: &std::io::Error,
+    rollback_err: &std::io::Error,
+) -> String {
+    let backup_name = backup
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("lenovo-control.exe.old");
+    if is_ro() {
+        format!(
+            "Actualizarea a eșuat ({orig_err}) și restaurarea automată a eșuat ({rollback_err}). Backup-ul original se află încă în fișierul '{backup_name}' — redenumește-l manual pentru a restaura aplicația."
+        )
+    } else {
+        format!(
+            "Update swap failed ({orig_err}) and automatic rollback also failed ({rollback_err}). The original executable is still preserved as '{backup_name}' — rename it back manually to restore the app."
+        )
+    }
+}
+
+fn copy_handle_to_new_file(src: &mut fs::File, dst: &Path) -> std::io::Result<()> {
+    src.seek(SeekFrom::Start(0))?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    let mut out = opts.open(dst)?;
+    if let Err(err) = verify_open_handle_not_reparse(&out) {
+        drop(out);
+        let _ = fs::remove_file(dst);
+        return Err(err);
+    }
+    let copy_res = (|| -> std::io::Result<()> {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+        }
+        out.sync_all()
+    })();
+    drop(out);
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(dst);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Replaces `target` with a fresh copy of `staged` via `apply_tmp`, backing up any existing
 /// `target` to `backup` and rolling back if the final replacement fails.
 pub fn swap_executable_files(
@@ -1244,11 +1861,27 @@ fn swap_executable_files_with_retry(
     for candidate in [staged, target, apply_tmp, backup] {
         reject_reparse_point(candidate).map_err(|e| map_reparse_or_io_error(&e))?;
     }
+    let mut staged_file =
+        open_staged_locked_read(staged).map_err(|e| map_reparse_or_io_error(&e))?;
+    swap_from_handle_with_retry(&mut staged_file, target, apply_tmp, backup, attempts, delay)
+}
+
+fn swap_from_handle_with_retry(
+    staged_file: &mut fs::File,
+    target: &Path,
+    apply_tmp: &Path,
+    backup: &Path,
+    attempts: usize,
+    delay: Duration,
+) -> Result<(), String> {
+    for candidate in [target, apply_tmp, backup] {
+        reject_reparse_point(candidate).map_err(|e| map_reparse_or_io_error(&e))?;
+    }
 
     if fs::symlink_metadata(apply_tmp).is_ok() {
         let _ = fs::remove_file(apply_tmp);
     }
-    retry_io(attempts, delay, || fs::copy(staged, apply_tmp).map(|_| ()))
+    retry_io(attempts, delay, || copy_handle_to_new_file(staged_file, apply_tmp))
         .map_err(|e| map_reparse_or_io_error(&e))?;
 
     let had_target = fs::symlink_metadata(target).is_ok();
@@ -1260,10 +1893,15 @@ fn swap_executable_files_with_retry(
     }
 
     if let Err(err) = retry_io(attempts, delay, || atomic_replace_file(apply_tmp, target)) {
-        if had_target && fs::symlink_metadata(backup).is_ok() {
-            let _ = atomic_replace_file(backup, target);
-        }
+        let rollback_err = if had_target && fs::symlink_metadata(backup).is_ok() {
+            atomic_replace_file(backup, target).err()
+        } else {
+            None
+        };
         let _ = fs::remove_file(apply_tmp);
+        if let Some(rb_err) = rollback_err {
+            return Err(format_rollback_failure_message(backup, &err, &rb_err));
+        }
         return Err(map_reparse_or_io_error(&err));
     }
 
@@ -1345,7 +1983,25 @@ fn sync_installer_display_version(install_dir: &Path) {
 
 /// Executes the staged `--apply-update` worker flow. Must be called before acquiring the
 /// single-instance mutex so the exiting parent does not block replacement.
+/// Reads `--expected-sha256 <hex>` from `std::env::args()`, verifies the opened staged binary
+/// handle before copying, and copies from that same verified handle.
 pub fn run_apply_update(parent_pid: u32, target_name: &str) -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    let expected_hex = parse_expected_sha256_arg(&args).ok_or_else(|| {
+        tr(
+            "Missing or invalid --expected-sha256 verification digest.",
+            "Lipsește sau este invalid hash-ul de verificare --expected-sha256.",
+        )
+        .to_string()
+    })?;
+    let expected_hash = decode_hex_32(expected_hex).ok_or_else(|| {
+        tr(
+            "Invalid --expected-sha256 verification digest.",
+            "Hash de verificare --expected-sha256 invalid.",
+        )
+        .to_string()
+    })?;
+
     let safe_name = validate_target_name(target_name).ok_or_else(|| {
         tr(
             "Invalid target executable name supplied to the updater.",
@@ -1389,7 +2045,29 @@ pub fn run_apply_update(parent_pid: u32, target_name: &str) -> Result<(), String
     }
 
     wait_for_parent_exit(parent_pid)?;
-    swap_executable_files(&self_exe, &target, &apply_tmp, &backup)?;
+
+    // Open with FILE_SHARE_READ (denies write/delete), verify SHA-256 on the handle,
+    // and copy directly from that verified handle without reopening by path.
+    let mut staged_file =
+        open_staged_locked_read(&self_exe).map_err(|e| map_reparse_or_io_error(&e))?;
+    let actual_hash = hash_file_handle(&mut staged_file)?;
+    if !constant_time_eq(&actual_hash, &expected_hash) {
+        return Err(tr(
+            "Staged update SHA-256 mismatch — aborted for safety.",
+            "Hash-ul SHA-256 al actualizării nu corespunde — operațiune anulată pentru siguranță.",
+        )
+        .into());
+    }
+
+    swap_from_handle_with_retry(
+        &mut staged_file,
+        &target,
+        &apply_tmp,
+        &backup,
+        SWAP_RETRY_ATTEMPTS,
+        SWAP_RETRY_DELAY,
+    )?;
+    drop(staged_file);
     sync_installer_display_version(dir);
 
     Command::new(&target).spawn().map_err(|e| {
@@ -1486,11 +2164,31 @@ mod tests {
     fn semver_parsing_and_comparison() {
         assert_eq!(parse_semver("v0.1.7"), Some((0, 1, 7)));
         assert_eq!(parse_semver("0.2.0-beta.1"), Some((0, 2, 0)));
+        assert_eq!(parse_semver("0.2.0+build.42"), Some((0, 2, 0)));
+        assert!(parse_semver("vv0.1.12").is_none());
+        assert!(parse_semver("1.2").is_none());
+        assert!(parse_semver("1.2.3.4").is_none());
+        assert!(parse_semver("01.2.3").is_none());
+        assert!(parse_semver("1.2.3-").is_none());
+        assert!(parse_semver("1.2.3+").is_none());
+        assert!(parse_semver("1.2.3-alpha..1").is_none());
+        assert!(parse_semver("1.2.3-01").is_none());
+
         assert!(is_newer_version("0.1.7", "v0.1.8"));
         assert!(is_newer_version("0.1.10", "v0.1.11"));
         assert!(!is_newer_version("0.1.11", "v0.1.11"));
         assert!(!is_newer_version("0.1.11", "v0.1.10"));
         assert!(!is_newer_version("0.1.11", "invalid"));
+
+        // SemVer 2.0 prerelease precedence
+        assert!(is_newer_version("0.1.11", "0.1.12-alpha.1"));
+        assert!(is_newer_version("0.1.12-alpha.1", "0.1.12"));
+        assert!(!is_newer_version("0.1.12", "0.1.12-alpha.1"));
+        assert!(is_newer_version("0.1.12-alpha.1", "0.1.12-alpha.2"));
+        assert!(is_newer_version("0.1.12-alpha.2", "0.1.12-alpha.10"));
+        assert!(is_newer_version("0.1.12-1", "0.1.12-alpha"));
+        assert!(is_newer_version("0.1.12-alpha", "0.1.12-alpha.1"));
+        assert!(!is_newer_version("0.1.12+build.1", "0.1.12+build.2"));
     }
 
     #[test]
@@ -1525,6 +2223,32 @@ mod tests {
             safe.html_url,
             "https://github.com/MarcoMihalca/LenovoControl/releases/tag/v0.2.0"
         );
+
+        let traversal = r#"{"tag_name":"v0.2.0","html_url":"https://github.com/MarcoMihalca/LenovoControl/releases/../../other/repo"}"#;
+        let safe_trav = parse_github_release_json(traversal).unwrap();
+        assert_eq!(
+            safe_trav.html_url,
+            "https://github.com/MarcoMihalca/LenovoControl/releases/tag/v0.2.0"
+        );
+
+        // Nested fields or strings containing "tag_name" must NOT shadow the top-level field
+        let nested = r#"{"body":"mention \"tag_name\":\"v9.9.9\" here","author":{"tag_name":"v8.8.8"},"tag_name":"v\u0030.1.12","assets":[{"html_url":"https://evil.example"}]}"#;
+        let parsed_nested = parse_github_release_json(nested).unwrap();
+        assert_eq!(parsed_nested.tag_name, "v0.1.12");
+        assert_eq!(
+            parsed_nested.html_url,
+            "https://github.com/MarcoMihalca/LenovoControl/releases/tag/v0.1.12"
+        );
+
+        // Duplicate top-level key rejected, surrogate pairs decoded cleanly
+        assert!(extract_json_string(r#"{"tag_name":"v0.1.12","tag_name":"v9.9.9"}"#, "tag_name").is_none());
+        assert_eq!(extract_json_string(r#"{"note":"\uD83D\uDE00"}"#, "note").as_deref(), Some("\u{1F600}"));
+        assert!(is_safe_release_url("https://github.com/MarcoMihalca/LenovoControl/releases/tag/v0.1.12"));
+        assert!(!is_safe_release_url("https://github.com/MarcoMihalca/LenovoControl/releases/../evil"));
+        assert!(!is_safe_release_url("https://github.com/MarcoMihalca/LenovoControl/releases/tag/v0.1.12?a=1"));
+        assert!(!is_safe_release_url("https://github.com/MarcoMihalca/LenovoControl/releases/tag/v0.1.12#x"));
+        assert!(!is_safe_release_url("https://github.com/MarcoMihalca/LenovoControl/releases/tag/v0.1.12\n"));
+        assert!(!is_safe_release_url("https://github.com/MarcoMihalca/LenovoControl/releases\\tag"));
 
         let bad_tag = r#"{"tag_name":"v0.1.12/../../evil"}"#;
         assert!(parse_github_release_json(bad_tag).is_err());
@@ -1591,6 +2315,38 @@ mod tests {
         assert!(validate_target_name("C:lenovo-control.exe").is_none());
         assert!(validate_target_name("lenovo-control.bat").is_none());
         assert!(validate_target_name(" lenovo-control.exe").is_none());
+        assert!(validate_target_name("CON.exe").is_none());
+        assert!(validate_target_name("nul.foo.exe").is_none());
+        assert!(validate_target_name("COM1.exe").is_none());
+        assert!(validate_target_name("LPT9.exe").is_none());
+        assert!(validate_target_name("unins000.exe").is_none());
+    }
+
+    #[test]
+    fn expected_sha256_arg_parent_pid_zero_and_rollback_message() {
+        let valid_hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let args = vec![
+            "lenovo-control.update.exe".to_string(),
+            "--expected-sha256".to_string(),
+            valid_hex.to_string(),
+        ];
+        assert_eq!(parse_expected_sha256_arg(&args), Some(valid_hex));
+        let bad_args = vec![
+            "lenovo-control.update.exe".to_string(),
+            "--expected-sha256".to_string(),
+            "not-hex".to_string(),
+        ];
+        assert_eq!(parse_expected_sha256_arg(&bad_args), None);
+        assert_eq!(parse_expected_sha256_arg(&[]), None);
+
+        assert!(wait_for_parent_exit(0).is_err());
+
+        let msg = format_rollback_failure_message(
+            Path::new(r"C:\Apps\lenovo-control.exe.old"),
+            &std::io::Error::other("swap err"),
+            &std::io::Error::other("rb err"),
+        );
+        assert!(msg.contains("lenovo-control.exe.old"), "msg={msg}");
     }
 
     #[test]

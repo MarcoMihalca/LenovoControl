@@ -21,12 +21,14 @@ use windows::Win32::UI::Shell::{
 };
 
 use crate::config::{
-    atomic_replace_file, is_reparse_point_error, reject_reparse_point, AppConfig, CustomPreset,
+    atomic_replace_file, is_reparse_point_error, open_guarded_read, reject_reparse_point,
+    sanitize_app_config, sanitize_presets, verify_open_handle_not_reparse, AppConfig, CustomPreset,
+    MAX_CONFIG_BYTES, MAX_CUSTOM_PRESETS,
 };
 use crate::i18n::{is_ro, tr};
 
 pub const SCHEMA_VERSION: u32 = 1;
-pub const MAX_IMPORT_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_IMPORT_BYTES: u64 = MAX_CONFIG_BYTES;
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const KIND_CONFIG: &str = "config";
@@ -40,13 +42,6 @@ const RECOGNIZED_CONFIG_KEYS: [&str; 6] = [
     "smart_fn_lock",
 ];
 
-const MIN_COOL_SHUTDOWN_MINUTES: u64 = 1;
-const MAX_COOL_SHUTDOWN_MINUTES: u64 = 60;
-const MIN_TELEMETRY_INTERVAL_MS: u64 = 250;
-const MAX_TELEMETRY_INTERVAL_MS: u64 = 60_000;
-const MIN_TRAY_TELEMETRY_INTERVAL_MS: u64 = 1_000;
-const MAX_TRAY_TELEMETRY_INTERVAL_MS: u64 = 300_000;
-const MAX_FAN_RPM: u16 = 10_000;
 const MAX_FILENAME_STEM_CHARS: usize = 120;
 
 const WINDOWS_RESERVED_NAMES: [&str; 22] = [
@@ -236,8 +231,9 @@ pub fn parse_profiles_toml(raw: &str) -> Result<Vec<CustomPreset>, String> {
 
 /// Merges `incoming` presets into `cfg.custom_presets` via case-insensitive upsert.
 ///
-/// Updates matching presets in place (last-wins after sanitization), appends new presets,
-/// leaves unrelated presets intact, and never modifies `cfg.active_preset`.
+/// Updates matching presets in place (preserving the existing preset's name casing), appends new
+/// presets up to the preset limit, leaves unrelated presets intact, and never modifies
+/// `cfg.active_preset`.
 pub fn merge_profiles_into(
     cfg: &mut AppConfig,
     incoming: Vec<CustomPreset>,
@@ -249,9 +245,11 @@ pub fn merge_profiles_into(
             .iter_mut()
             .find(|p| p.name.eq_ignore_ascii_case(&preset.name))
         {
+            let preserved_name = existing.name.clone();
             *existing = preset;
+            existing.name = preserved_name;
             report.updated += 1;
-        } else {
+        } else if cfg.custom_presets.len() < MAX_CUSTOM_PRESETS {
             cfg.custom_presets.push(preset);
             report.added += 1;
         }
@@ -431,59 +429,8 @@ fn file_too_large_error() -> String {
     }
 }
 
-fn sanitize_preset(mut preset: CustomPreset) -> Option<CustomPreset> {
-    let trimmed = preset.name.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    preset.name = trimmed.to_string();
-    for rpm in &mut preset.fan_rpm {
-        *rpm = (*rpm).min(MAX_FAN_RPM);
-    }
-    Some(preset)
-}
-
-fn sanitize_presets(presets: Vec<CustomPreset>) -> Vec<CustomPreset> {
-    let mut out: Vec<CustomPreset> = Vec::with_capacity(presets.len());
-    for raw in presets {
-        let Some(preset) = sanitize_preset(raw) else {
-            continue;
-        };
-        if let Some(existing) = out
-            .iter_mut()
-            .find(|p| p.name.eq_ignore_ascii_case(&preset.name))
-        {
-            *existing = preset;
-        } else {
-            out.push(preset);
-        }
-    }
-    out
-}
-
-fn sanitize_config(mut cfg: AppConfig) -> AppConfig {
-    cfg.ui.ensure_all_cards();
-    cfg.ui.cool_shutdown_minutes = cfg
-        .ui
-        .cool_shutdown_minutes
-        .clamp(MIN_COOL_SHUTDOWN_MINUTES, MAX_COOL_SHUTDOWN_MINUTES);
-    cfg.ui.telemetry_interval_ms = cfg
-        .ui
-        .telemetry_interval_ms
-        .clamp(MIN_TELEMETRY_INTERVAL_MS, MAX_TELEMETRY_INTERVAL_MS);
-    cfg.ui.tray_telemetry_interval_ms = cfg
-        .ui
-        .tray_telemetry_interval_ms
-        .clamp(MIN_TRAY_TELEMETRY_INTERVAL_MS, MAX_TRAY_TELEMETRY_INTERVAL_MS);
-    cfg.custom_presets = sanitize_presets(cfg.custom_presets);
-    cfg.active_preset = cfg.active_preset.and_then(|active| {
-        let trimmed = active.trim();
-        cfg.custom_presets
-            .iter()
-            .find(|p| p.name.eq_ignore_ascii_case(trimmed))
-            .map(|p| p.name.clone())
-    });
-    cfg
+fn sanitize_config(cfg: AppConfig) -> AppConfig {
+    sanitize_app_config(cfg)
 }
 
 fn map_io_error(err: &std::io::Error, writing: bool) -> String {
@@ -588,11 +535,20 @@ fn write_guarded_atomic(path: &Path, content: &str) -> Result<(), String> {
 
     let tmp_path = make_temp_sibling_path(path);
     reject_reparse_point(&tmp_path).map_err(|e| map_io_error(&e, true))?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .map_err(|e| map_io_error(&e, true))?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    let mut file = opts.open(&tmp_path).map_err(|e| map_io_error(&e, true))?;
+    if let Err(err) = verify_open_handle_not_reparse(&file) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(map_io_error(&err, true));
+    }
     let write_res = write_and_sync(&mut file, content.as_bytes());
     drop(file);
     if let Err(err) = write_res {
@@ -614,8 +570,8 @@ fn read_guarded_toml(path: &Path) -> Result<String, String> {
         )
         .to_string());
     }
-    reject_reparse_point(path).map_err(|e| map_io_error(&e, false))?;
-    let meta = fs::symlink_metadata(path).map_err(|e| map_io_error(&e, false))?;
+    let file = open_guarded_read(path).map_err(|e| map_io_error(&e, false))?;
+    let meta = file.metadata().map_err(|e| map_io_error(&e, false))?;
     if !meta.is_file() {
         return Err(tr(
             "The selected path is not a regular file.",
@@ -626,8 +582,6 @@ fn read_guarded_toml(path: &Path) -> Result<String, String> {
     if meta.len() > MAX_IMPORT_BYTES {
         return Err(file_too_large_error());
     }
-
-    let file = fs::File::open(path).map_err(|e| map_io_error(&e, false))?;
     let mut limited = file.take(MAX_IMPORT_BYTES.saturating_add(1));
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     limited
@@ -933,7 +887,7 @@ mod tests {
         );
         assert_eq!(cfg.active_preset.as_deref(), Some("Balanced Cool"));
         assert_eq!(cfg.custom_presets.len(), 4);
-        assert_eq!(cfg.custom_presets[0].name, "silent custom");
+        assert_eq!(cfg.custom_presets[0].name, "Silent Custom");
         assert_eq!(cfg.custom_presets[0].fan_rpm, [10_000; 10]);
         assert!(cfg.custom_presets[0].fan_full_speed);
         assert_eq!(cfg.custom_presets[1], original_balanced);
@@ -1232,5 +1186,70 @@ fan_rpm = [65535, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000]
         let long_name = format!("{}:tail", "a".repeat(119));
         let sanitized_long = sanitize_filename_stem(&long_name, "profile");
         assert_eq!(sanitized_long.len(), 119);
+    }
+
+    #[test]
+    fn sanitizes_preset_caps_power_limits_and_automation_bounds() {
+        use crate::config::{MAX_POWER_LIMIT_ENTRIES, MAX_PRESET_NAME_CHARS};
+
+        let mut raw_limits = BTreeMap::new();
+        raw_limits.insert("not-a-number".to_string(), 10);
+        raw_limits.insert("0xZZZZ".to_string(), 20);
+        for i in 0..(MAX_POWER_LIMIT_ENTRIES + 10) {
+            raw_limits.insert(format!("0x{:08X}", 0x0102_0000 + i as u32), 50);
+        }
+
+        let long_preset = CustomPreset {
+            name: "X".repeat(MAX_PRESET_NAME_CHARS + 30),
+            fan_rpm: [15_000; 10],
+            power_limits: raw_limits,
+            fan_full_speed: false,
+        };
+        let mut many: Vec<CustomPreset> = (0..(MAX_CUSTOM_PRESETS + 15))
+            .map(|i| sample_preset(&format!("P{i}"), 2000, false))
+            .collect();
+        many.insert(0, long_preset);
+
+        let sanitized = sanitize_presets(many);
+        assert_eq!(sanitized.len(), MAX_CUSTOM_PRESETS);
+        assert_eq!(sanitized[0].name.chars().count(), MAX_PRESET_NAME_CHARS);
+        assert_eq!(sanitized[0].fan_rpm, [10_000; 10]);
+        assert_eq!(sanitized[0].power_limits.len(), MAX_POWER_LIMIT_ENTRIES);
+        assert!(sanitized[0]
+            .power_limits
+            .keys()
+            .all(|k| CustomPreset::decode_limit_id(k).is_some()));
+
+        let auto_raw = r#"
+[automation.on_battery]
+keyboard_brightness = 5
+refresh_rate_hz = 0
+[automation.on_ac]
+keyboard_brightness = 3
+refresh_rate_hz = 5000
+[[ui.dashboard_cards]]
+id = "Cpu"
+visible = false
+[[ui.dashboard_cards]]
+id = "Cpu"
+visible = true
+"#;
+        let parsed = parse_config_toml(auto_raw).expect("parse automation bounds");
+        assert_eq!(parsed.config.automation.on_battery.keyboard_brightness, Some(2));
+        assert_eq!(parsed.config.automation.on_battery.refresh_rate_hz, None);
+        assert_eq!(parsed.config.automation.on_ac.keyboard_brightness, Some(2));
+        assert_eq!(parsed.config.automation.on_ac.refresh_rate_hz, None);
+        assert_eq!(
+            parsed.config.ui.dashboard_cards.len(),
+            DashboardCardId::ALL.len()
+        );
+        let cpu = parsed
+            .config
+            .ui
+            .dashboard_cards
+            .iter()
+            .find(|c| c.id == DashboardCardId::Cpu)
+            .expect("cpu card");
+        assert!(!cpu.visible);
     }
 }

@@ -67,25 +67,128 @@ Type: dirifempty; Name: "{commonappdata}\LOQControl"
 Type: dirifempty; Name: "{app}"
 
 [Code]
+const
+  INVALID_FILE_ATTRIBUTES = $FFFFFFFF;
+  FILE_ATTRIBUTE_DIRECTORY = $00000010;
+  FILE_ATTRIBUTE_REPARSE_POINT = $00000400;
+
+function GetFileAttributesW(lpFileName: String): Cardinal;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
+function IsReparsePointOrInvalid(Path: String): Boolean;
+var
+  Attrs: Cardinal;
+begin
+  Attrs := GetFileAttributesW(Path);
+  Result := (Attrs = INVALID_FILE_ATTRIBUTES) or ((Attrs and FILE_ATTRIBUTE_REPARSE_POINT) <> 0);
+end;
+
+function IsRealDirectory(Path: String): Boolean;
+var
+  Attrs: Cardinal;
+begin
+  Attrs := GetFileAttributesW(Path);
+  Result := (Attrs <> INVALID_FILE_ATTRIBUTES) and
+            ((Attrs and FILE_ATTRIBUTE_DIRECTORY) <> 0) and
+            ((Attrs and FILE_ATTRIBUTE_REPARSE_POINT) = 0);
+end;
+
+{ Recursively deletes DirPath without following NTFS junctions, symlinks, or any reparse point.
+  Returns False if any entry (or DirPath itself) was skipped or could not be removed. }
+function SafeDeleteDirTree(DirPath: String): Boolean;
+var
+  FindRec: TFindRec;
+  ChildPath: String;
+  ChildAttrs: Cardinal;
+  AllClean: Boolean;
+begin
+  if IsReparsePointOrInvalid(DirPath) then
+  begin
+    Result := False;
+    Exit;
+  end;
+
+  AllClean := True;
+  if FindFirst(AddBackslash(DirPath) + '*', FindRec) then
+  begin
+    try
+      repeat
+        if (FindRec.Name <> '.') and (FindRec.Name <> '..') then
+        begin
+          ChildPath := AddBackslash(DirPath) + FindRec.Name;
+          ChildAttrs := GetFileAttributesW(ChildPath);
+          if (ChildAttrs = INVALID_FILE_ATTRIBUTES) or
+             ((FindRec.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0) or
+             ((ChildAttrs and FILE_ATTRIBUTE_REPARSE_POINT) <> 0) then
+          begin
+            AllClean := False;
+          end
+          else if ((FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) or
+                  ((ChildAttrs and FILE_ATTRIBUTE_DIRECTORY) <> 0) then
+          begin
+            if not SafeDeleteDirTree(ChildPath) then
+              AllClean := False;
+          end
+          else
+          begin
+            if not DeleteFile(ChildPath) then
+              AllClean := False;
+          end;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+
+  if AllClean then
+    Result := RemoveDir(DirPath)
+  else
+    Result := False;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   NewDataDir: String;
   LegacyDataDir: String;
-  HasData: Boolean;
+  HasNew: Boolean;
+  HasLegacy: Boolean;
+  Skipped: Boolean;
+  PromptMsg: String;
 begin
+  { Over-the-shoulder UAC caveat: because this uninstaller runs elevated (PrivilegesRequired=admin),
+    if a standard user approves UAC with a different administrator account's credentials,
+    (userappdata) resolves to that administrator's %APPDATA% profile rather than the original
+    user's profile. Show the target path explicitly so the user can confirm before deletion. }
   if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then
   begin
     NewDataDir := ExpandConstant('{userappdata}\lenovocontrol');
     LegacyDataDir := ExpandConstant('{userappdata}\loqcontrol');
-    HasData := DirExists(NewDataDir) or DirExists(LegacyDataDir);
-    if HasData then
+    HasNew := DirExists(NewDataDir);
+    HasLegacy := DirExists(LegacyDataDir);
+    if HasNew or HasLegacy then
     begin
-      if MsgBox('Do you also want to delete all saved LenovoControl settings, custom profiles, and logs?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      PromptMsg := 'Do you also want to delete saved LenovoControl settings, custom profiles, and logs from:' + #13#10 +
+                   NewDataDir;
+      if HasLegacy then
+        PromptMsg := PromptMsg + #13#10 + LegacyDataDir;
+      PromptMsg := PromptMsg + #13#10 + #13#10 +
+                   '(Note: if elevated as a different administrator account, this targets that account''s %APPDATA%.)';
+      if MsgBox(PromptMsg, mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       begin
-        if DirExists(NewDataDir) then
-          DelTree(NewDataDir, True, True, True);
-        if DirExists(LegacyDataDir) then
-          DelTree(LegacyDataDir, True, True, True);
+        Skipped := False;
+        if HasNew then
+        begin
+          if (not IsRealDirectory(NewDataDir)) or (not SafeDeleteDirTree(NewDataDir)) then
+            Skipped := True;
+        end;
+        if HasLegacy then
+        begin
+          if (not IsRealDirectory(LegacyDataDir)) or (not SafeDeleteDirTree(LegacyDataDir)) then
+            Skipped := True;
+        end;
+        if Skipped then
+          MsgBox('One or more folders or entries were skipped for safety (for example, symbolic links, junctions, or locked files). Please review and remove them manually if desired.', mbInformation, MB_OK);
       end;
     end;
   end;

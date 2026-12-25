@@ -3,7 +3,10 @@ use std::mem::size_of;
 use std::time::{Duration, Instant};
 
 use nvml_wrapper::enums::device::UsedGpuMemory;
-use nvml_wrapper::Device;
+use nvml_wrapper::{Device, Nvml};
+use crate::hardware::gamezone::{GameZone, GpuWorkingMode};
+use crate::hardware::wmi_client::WmiClient;
+use crate::i18n::{is_ro, tr};
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Disable_DevNode, CM_Enable_DevNode, CM_Get_DevNode_PropertyW, CM_Get_DevNode_Status,
@@ -47,10 +50,10 @@ pub enum DgpuPowerState {
 impl DgpuPowerState {
     pub fn label(self) -> &'static str {
         match self {
-            Self::PoweredOff => "Oprit (D3 / Sleep)",
-            Self::Inactive => "Inactiv (Idle)",
-            Self::Active => "Activ",
-            Self::MonitorConnected => "Monitor extern",
+            Self::PoweredOff => tr("Powered Off (D3 / Sleep)", "Oprit (D3 / Sleep)"),
+            Self::Inactive => tr("Inactive (Idle)", "Inactiv (Idle)"),
+            Self::Active => tr("Active", "Activ"),
+            Self::MonitorConnected => tr("External monitor", "Monitor extern"),
         }
     }
 }
@@ -559,10 +562,43 @@ pub fn kill_all_dgpu_processes(procs: &[DgpuProcess]) -> (usize, usize, Vec<Stri
     (killed, skipped_protected, errors)
 }
 
+/// Retry delays (ms) after disabling the NVIDIA dGPU when re-enabling via SetupAPI / CfgMgr32.
+const ENABLE_RETRY_BACKOFF_MS: [u64; 4] = [500, 1000, 2000, 3000];
+
 /// Restarts the NVIDIA discrete GPU (`PCI\VEN_10DE...`) cleanly via Windows SetupAPI
-/// (`DIF_PROPERTYCHANGE` `DICS_DISABLE` -> 1.2s -> `DICS_ENABLE`, matching Lenovo Legion Toolkit
-/// `GPUController.RestartGPUAsync`), releasing stuck processes and letting Optimus enter D3 sleep.
+/// (`DIF_PROPERTYCHANGE` `DICS_DISABLE` -> 1.2s -> `DICS_ENABLE` with backoff retries, matching
+/// Lenovo Legion Toolkit `GPUController.RestartGPUAsync`), releasing stuck processes and letting
+/// Optimus enter D3 sleep.
 pub fn restart_nvidia_dgpu() -> Result<String, String> {
+    // Re-check live MUX mode before disabling so a stale UI snapshot cannot black out the panel.
+    if let Ok(wmi) = WmiClient::connect_root_wmi() {
+        if let Ok(gz) = GameZone::open(&wmi) {
+            if gz.get_gpu_mode() == Some(GpuWorkingMode::DGpuOnly) {
+                return Err(tr(
+                    "dGPU restart blocked: MUX is currently set to dGPU Only. Switch to Hybrid Mode first.",
+                    "Repornirea dGPU a fost blocată: modul MUX este setat pe dGPU Only. Comută mai întâi pe Hybrid Mode.",
+                )
+                .into());
+            }
+        }
+    }
+    // Check if an external monitor is actively driven by the dGPU (only when already AwakeD0 so
+    // we don't wake a sleeping D3Cold GPU just to inspect it), dropping NVML immediately.
+    let display_active = matches!(
+        probe_nvidia_pnp(),
+        Some(info) if info.power == DgpuPnpPower::AwakeD0
+    ) && Nvml::init()
+        .ok()
+        .and_then(|nvml| nvml.device_by_index(0).ok().and_then(|d| d.is_display_active().ok()))
+        .unwrap_or(false);
+    if display_active {
+        return Err(tr(
+            "dGPU restart blocked: an active display is currently connected directly to the NVIDIA dGPU.",
+            "Repornirea dGPU a fost blocată: un monitor activ este conectat direct la placa video NVIDIA dGPU.",
+        )
+        .into());
+    }
+
     unsafe {
         let hdev = SetupDiGetClassDevsW(
             Some(&GUID_DEVCLASS_DISPLAY),
@@ -570,7 +606,23 @@ pub fn restart_nvidia_dgpu() -> Result<String, String> {
             None,
             DIGCF_PRESENT,
         )
-        .map_err(|e| format!("SetupDiGetClassDevsW a eșuat: {e}"))?;
+        .map_err(|e| {
+            if is_ro() {
+                format!("SetupDiGetClassDevsW a eșuat: {e}")
+            } else {
+                format!("SetupDiGetClassDevsW failed: {e}")
+            }
+        })?;
+
+        struct DevInfoGuard(windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO);
+        impl Drop for DevInfoGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = SetupDiDestroyDeviceInfoList(self.0);
+                }
+            }
+        }
+        let _guard = DevInfoGuard(hdev);
 
         let mut index = 0u32;
         let mut target: Option<(SP_DEVINFO_DATA, String)> = None;
@@ -598,11 +650,11 @@ pub fn restart_nvidia_dgpu() -> Result<String, String> {
         }
 
         let Some((dev_info, inst_id)) = target else {
-            let _ = SetupDiDestroyDeviceInfoList(hdev);
-            return Err(
-                "dGPU NVIDIA este deja oprit / deconectat de pe PCIe (ex. Hybrid-iGPU Only)."
-                    .into(),
-            );
+            return Err(tr(
+                "NVIDIA dGPU is already powered off / disconnected from PCIe (e.g. Hybrid-iGPU Only).",
+                "dGPU NVIDIA este deja oprit / deconectat de pe PCIe (ex. Hybrid-iGPU Only).",
+            )
+            .into());
         };
 
         let apply_state = |enable: bool| -> Result<(), String> {
@@ -636,27 +688,61 @@ pub fn restart_nvidia_dgpu() -> Result<String, String> {
             };
             if cr == CR_SUCCESS {
                 Ok(())
-            } else {
+            } else if is_ro() {
                 Err(format!(
                     "Nu s-a putut {} dGPU ({inst_id}) — CONFIGRET=0x{:X} (verifică permisiuni Administrator).",
                     if enable { "reactiva" } else { "dezactiva" },
                     cr.0
                 ))
+            } else {
+                Err(format!(
+                    "Could not {} dGPU ({inst_id}) — CONFIGRET=0x{:X} (check Administrator permissions).",
+                    if enable { "re-enable" } else { "disable" },
+                    cr.0
+                ))
             }
         };
 
-        let disable_res = apply_state(false);
-        if let Err(err) = disable_res {
-            let _ = SetupDiDestroyDeviceInfoList(hdev);
-            return Err(err);
-        }
+        apply_state(false)?;
 
         std::thread::sleep(Duration::from_millis(1200));
-        let enable_res = apply_state(true);
-        let _ = SetupDiDestroyDeviceInfoList(hdev);
+        let mut last_err = match apply_state(true) {
+            Ok(()) => {
+                return Ok(tr(
+                    "NVIDIA dGPU restarted successfully.",
+                    "dGPU NVIDIA a fost repornit cu succes.",
+                )
+                .into());
+            }
+            Err(err) => err,
+        };
 
-        enable_res?;
-        Ok("dGPU NVIDIA a fost repornit cu succes.".into())
+        for delay_ms in ENABLE_RETRY_BACKOFF_MS {
+            tracing::warn!(
+                "dGPU re-enable failed ({last_err}); retrying in {delay_ms}ms"
+            );
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            match apply_state(true) {
+                Ok(()) => {
+                    return Ok(tr(
+                        "NVIDIA dGPU restarted successfully.",
+                        "dGPU NVIDIA a fost repornit cu succes.",
+                    )
+                    .into());
+                }
+                Err(err) => last_err = err,
+            }
+        }
+
+        Err(if is_ro() {
+            format!(
+                "Nu s-a putut reactiva dGPU NVIDIA ({inst_id}) după mai multe încercări: {last_err}. Verifică Device Manager (Enable device) sau repornește laptopul."
+            )
+        } else {
+            format!(
+                "Failed to re-enable NVIDIA dGPU ({inst_id}) after multiple attempts: {last_err}. Check Device Manager (Enable device) or reboot."
+            )
+        })
     }
 }
 
@@ -708,5 +794,18 @@ mod tests {
         assert!(is_protected_system_process(1240, "conhost.exe"));
         assert!(is_protected_system_process(1241, "AMDRSServ.exe"));
         assert!(is_protected_system_process(1242, "WUDFHost.exe"));
+    }
+
+    #[test]
+    fn dgpu_labels_and_enable_backoff_are_valid() {
+        for state in [
+            DgpuPowerState::PoweredOff,
+            DgpuPowerState::Inactive,
+            DgpuPowerState::Active,
+            DgpuPowerState::MonitorConnected,
+        ] {
+            assert!(!state.label().trim().is_empty());
+        }
+        assert_eq!(ENABLE_RETRY_BACKOFF_MS, [500, 1000, 2000, 3000]);
     }
 }

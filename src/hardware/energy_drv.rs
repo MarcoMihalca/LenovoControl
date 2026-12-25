@@ -148,6 +148,13 @@ impl DriverHandle {
             )
             .map_err(|err| EnergyDrvError::IoctlFailed { ioctl: code, err })?;
         }
+        if bytes_returned < 4 {
+            return Err(EnergyDrvError::IoctlFailed {
+                ioctl: code,
+                // ERROR_INVALID_DATA (13)
+                err: windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(13)),
+            });
+        }
         Ok(u32::from_le_bytes(out_buf))
     }
 
@@ -221,16 +228,26 @@ pub fn decode_night_charge(raw: u32) -> Option<bool> {
 
 pub fn read_energy_state() -> Result<EnergyDrvState, EnergyDrvError> {
     let drv = DriverHandle::open()?;
-    let raw_bat = drv.ioctl_u32(IOCTL_ENERGY_BATTERY_CHARGE_MODE, BAT_QUERY_STATUS)?;
+    let raw_bat_res = drv.ioctl_u32(IOCTL_ENERGY_BATTERY_CHARGE_MODE, BAT_QUERY_STATUS);
     let raw_set_res = drv.ioctl_u32(IOCTL_ENERGY_SETTINGS, SETTINGS_QUERY);
     let raw_night_res = drv.ioctl_u32(IOCTL_ENERGY_BATTERY_NIGHT_CHARGE, NIGHT_CHARGE_QUERY);
 
+    // Fail only if all three independent IOCTLs failed; keep battery/settings/night-charge decoupled.
+    if raw_bat_res.is_err() && raw_set_res.is_err() && raw_night_res.is_err() {
+        if let Err(err) = raw_bat_res {
+            return Err(err);
+        }
+    }
+
     Ok(EnergyDrvState {
         available: true,
-        raw_battery_bits: raw_bat,
+        raw_battery_bits: raw_bat_res.as_ref().copied().unwrap_or(0),
         raw_settings_bits: raw_set_res.as_ref().copied().unwrap_or(0),
         raw_night_charge_bits: raw_night_res.as_ref().copied().unwrap_or(0),
-        battery_mode: Some(decode_battery_charge_mode(raw_bat)),
+        battery_mode: raw_bat_res
+            .as_ref()
+            .ok()
+            .map(|&raw| decode_battery_charge_mode(raw)),
         night_charge_enabled: raw_night_res.ok().and_then(decode_night_charge),
         fn_lock: raw_set_res.as_ref().ok().map(|&raw| decode_fn_lock(raw)),
         always_on_usb: raw_set_res
@@ -298,7 +315,7 @@ pub fn set_always_on_usb(mode: AlwaysOnUsbMode) -> Result<(), EnergyDrvError> {
         }
         AlwaysOnUsbMode::WhenSleeping => {
             drv.ioctl_write_u32(IOCTL_ENERGY_SETTINGS, ALWAYS_ON_USB_ON_SLEEP)?;
-            let _ = drv.ioctl_write_u32(IOCTL_ENERGY_SETTINGS, ALWAYS_ON_USB_ON_HIBERNATE_OFF);
+            drv.ioctl_write_u32(IOCTL_ENERGY_SETTINGS, ALWAYS_ON_USB_ON_HIBERNATE_OFF)?;
         }
         AlwaysOnUsbMode::WhenSleepingAndHibernating => {
             drv.ioctl_write_u32(IOCTL_ENERGY_SETTINGS, ALWAYS_ON_USB_ON_SLEEP)?;

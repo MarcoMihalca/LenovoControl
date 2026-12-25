@@ -3,35 +3,42 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{unbounded, Sender};
-use egui::ViewportCommand;
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use muda::{ContextMenu, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use windows::core::{GUID, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_CLOAKED, DWM_CLOAKED_APP,
+    DWM_CLOAKED_SHELL,
+};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
     RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY,
     POWERBROADCAST_SETTING,
 };
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIN_SELECT, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetWindowLongPtrW, IsIconic,
-    IsWindowVisible, PeekMessageW, PostMessageW, RegisterClassW, RegisterDeviceNotificationW,
-    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindowAsync, TrackPopupMenu, TranslateMessage, UnregisterDeviceNotification, CW_USEDEFAULT,
-    DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE,
-    DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W, DEV_BROADCAST_HDR, GWL_EXSTYLE,
-    GWL_USERDATA, HDEVNOTIFY, HICON, HMENU, ICONINFO, MSG, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PM_REMOVE, SWP_ASYNCWINDOWPOS,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-    SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_DEVICECHANGE, WM_DISPLAYCHANGE,
-    WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE,
+    BringWindowToTop, ChangeWindowMessageFilterEx, CreateIconIndirect, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos,
+    GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    KillTimer, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, RegisterClassW,
+    RegisterDeviceNotificationW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    UnregisterDeviceNotification, CW_USEDEFAULT, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE,
+    DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W,
+    DEV_BROADCAST_HDR, GWL_EXSTYLE, GWL_USERDATA, HDEVNOTIFY, HICON, HMENU, ICONINFO, MSG,
+    MSGFLT_ALLOW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+    PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+    WM_CONTEXTMENU, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
@@ -44,6 +51,8 @@ use crate::hardware::{trigger_windows_shutdown, HardwareController};
 use crate::ui::dashboard::preferred_low_refresh_rate;
 
 pub const MAIN_WINDOW_TITLE: &str = "LenovoControl";
+pub const TRAY_WND_CLASS: &str = "LenovoControl_NativeTrayWnd";
+pub const SHOW_EXISTING_MSG_NAME: &str = "LenovoControl_ShowExisting";
 pub const COOL_SHUTDOWN_PRESET_MINS: [u64; 6] = [1, 2, 3, 5, 10, 15];
 
 /// Full Windows 2000–11 `NOTIFYICONDATAW.szTip` capacity (127 UTF-16 code units + trailing NUL).
@@ -52,6 +61,9 @@ pub const COOL_SHUTDOWN_PRESET_MINS: [u64; 6] = [1, 2, 3, 5, 10, 15];
 const TRAY_TOOLTIP_MAX_CHARS: usize = 127;
 const WM_LENOVO_TRAY: u32 = 0x8000 + 42;
 const TRAY_ICON_UID: u32 = 1;
+const COOL_SHUTDOWN_TIMER_ID: usize = 1;
+const NIN_KEYSELECT: u32 = WM_USER + 1;
+const DISPLAY_DEVICE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy)]
 pub struct CoolShutdownState {
@@ -72,14 +84,42 @@ pub fn decode_console_display_state(state: u32) -> Option<bool> {
     }
 }
 
+/// Requests an egui repaint only when the window is visible, displays are on, and the system
+/// is awake — avoiding unnecessary background redraws and wakeups while hidden or asleep.
+pub fn request_repaint_if_active(
+    ctx: &egui::Context,
+    window_visible: &AtomicBool,
+    display_on: &AtomicBool,
+    system_suspended: &AtomicBool,
+) {
+    if crate::hardware::telemetry::is_ui_actively_viewed(
+        window_visible.load(Ordering::Relaxed),
+        display_on.load(Ordering::Relaxed),
+        system_suspended.load(Ordering::Relaxed),
+    ) {
+        ctx.request_repaint();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum TrayUiNotification {
     RefreshHardware,
     DisplaySettingsChanged,
     DisplayPowerChanged { on: bool },
     SystemSuspendedChanged(bool),
+    ShowRequested,
+    HideRequested,
+    QuitRequested,
+    ToggleFullSpeedRequested,
+    PowerModeChanged(PowerMode),
+    CoolShutdownStarted(PowerMode),
     Toast { message: String, is_err: bool },
     VisibilityChanged(bool),
+}
+
+#[derive(Debug, Clone)]
+pub enum TrayCommand {
+    ShowBalloon { title: String, body: String },
 }
 
 pub struct TraySpawnConfig {
@@ -93,8 +133,11 @@ pub struct TraySpawnConfig {
     pub window_visible: Arc<AtomicBool>,
     pub display_on: Arc<AtomicBool>,
     pub system_suspended: Arc<AtomicBool>,
+    pub resume_gen: Arc<AtomicU64>,
     pub dgpu_force_refresh: Arc<AtomicBool>,
     pub stop_flag: Arc<AtomicBool>,
+    pub tray_wake_hwnd: Arc<Mutex<isize>>,
+    pub cmd_rx: Receiver<TrayCommand>,
     pub ui_tx: Sender<TrayUiNotification>,
     pub ai_wake: Sender<()>,
 }
@@ -111,7 +154,11 @@ pub fn start_cool_shutdown(
     let total = Duration::from_secs(mins * 60);
     match hw.set_fan_full_speed(true) {
         Ok(true) => {
-            *current_mode.write() = Some(PowerMode::Custom);
+            if let Ok(Some(live_mode)) = hw.get_power_mode_live() {
+                *current_mode.write() = Some(live_mode);
+            } else {
+                *current_mode.write() = Some(PowerMode::Custom);
+            }
             *state_lock.write() = Some(CoolShutdownState {
                 deadline: Instant::now() + total,
                 total,
@@ -149,17 +196,38 @@ pub fn start_cool_shutdown(
 }
 
 /// Cancels an active Cool Shutdown countdown and turns Fan Full Speed back off.
+/// Returns `(message, is_err)` so callers only clear `fan_full_speed` when disable succeeds.
 pub fn cancel_cool_shutdown(
     hw: &HardwareController,
     state_lock: &RwLock<Option<CoolShutdownState>>,
-) -> String {
+) -> (String, bool) {
     *state_lock.write() = None;
-    let _ = hw.set_fan_full_speed(false);
-    tr(
-        "Cool Shutdown cancelled — fans returned to normal.",
-        "Cool Shutdown anulat — ventilatoarele au revenit la normal.",
-    )
-    .into()
+    match hw.set_fan_full_speed(false) {
+        Ok(false) => (
+            tr(
+                "Cool Shutdown cancelled — fans returned to normal.",
+                "Cool Shutdown anulat — ventilatoarele au revenit la normal.",
+            )
+            .into(),
+            false,
+        ),
+        Ok(true) => (
+            tr(
+                "Cool Shutdown timer cancelled, but BIOS reported Full Speed is still active.",
+                "Temporizatorul Cool Shutdown a fost anulat, dar BIOS raportează că Full Speed este încă activ.",
+            )
+            .into(),
+            true,
+        ),
+        Err(e) => (
+            if is_ro() {
+                format!("Temporizatorul Cool Shutdown a fost anulat, dar oprirea Full Speed a eșuat ({e}).")
+            } else {
+                format!("Cool Shutdown timer cancelled, but disabling Full Speed failed ({e}).")
+            },
+            true,
+        ),
+    }
 }
 
 fn format_battery_badge(bat: &crate::hardware::telemetry::BatteryTelemetry) -> String {
@@ -194,7 +262,7 @@ pub fn format_tray_tooltip(
             (true, Some(u)) => format!("dGPU {t}°C ({u}%)"),
             (true, None) => format!("dGPU {t}°C"),
             (false, Some(u)) => format!("dGPU {u}%"),
-            (false, None) => "dGPU Idle".to_string(),
+            (false, None) => tr("dGPU Idle", "dGPU Inactiv").to_string(),
         }
     } else {
         let t = tel.igpu.temp_c.unwrap_or(tel.gpu_temp_c);
@@ -228,7 +296,20 @@ pub fn format_tray_tooltip(
     );
     let header = if let Some(rem) = cool_remaining {
         let secs = rem.as_secs();
-        format!("COOL SHUTDOWN {:02}:{:02} · {bat_str}", secs / 60, secs % 60)
+        let mm = secs / 60;
+        let ss = secs % 60;
+        let candidates = [
+            format!("COOL SHUTDOWN {mm:02}:{ss:02} · {bat_str}"),
+            format!("COOL {mm:02}:{ss:02} · {bat_str}"),
+            format!("CS {mm:02}:{ss:02} · {bat_str}"),
+        ];
+        candidates
+            .iter()
+            .find(|h| {
+                h.encode_utf16().count() + 1 + body.encode_utf16().count() <= TRAY_TOOLTIP_MAX_CHARS
+            })
+            .cloned()
+            .unwrap_or_else(|| candidates[2].clone())
     } else {
         let mode_lbl = match mode {
             Some(PowerMode::Quiet) => "Quiet",
@@ -274,6 +355,7 @@ fn clamp_tooltip(s: &str) -> String {
 enum NativeTrayEvent {
     LeftClick,
     RightClick,
+    ShowExisting,
     TaskbarRecreated,
     DisplayDeviceChanged,
     DisplaySettingsChanged,
@@ -285,6 +367,33 @@ enum NativeTrayEvent {
 struct TrayWndState {
     tx: Sender<NativeTrayEvent>,
     taskbar_created_msg: u32,
+    show_existing_msg: u32,
+    cool_shutdown_state: Arc<RwLock<Option<CoolShutdownState>>>,
+}
+
+/// Checks Cool Shutdown deadline under one `write()` lock and fires shutdown once released.
+fn poll_cool_shutdown_deadline(
+    state_lock: &RwLock<Option<CoolShutdownState>>,
+) -> Option<Duration> {
+    let (remaining, fire) = {
+        let mut g = state_lock.write();
+        match *g {
+            Some(st) => {
+                let now = Instant::now();
+                if now >= st.deadline {
+                    *g = None;
+                    (None, true)
+                } else {
+                    (Some(st.deadline.saturating_duration_since(now)), false)
+                }
+            }
+            None => (None, false),
+        }
+    };
+    if fire {
+        trigger_windows_shutdown();
+    }
+    remaining
 }
 
 unsafe extern "system" fn native_tray_wnd_proc(
@@ -298,18 +407,23 @@ unsafe extern "system" fn native_tray_wnd_proc(
         let st = &*ptr;
         if msg == WM_LENOVO_TRAY {
             let mouse_msg = (lparam.0 as u32) & 0xFFFF;
-            if mouse_msg == WM_LBUTTONUP {
+            if matches!(mouse_msg, WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT) {
                 let _ = st.tx.send(NativeTrayEvent::LeftClick);
                 return LRESULT(0);
-            } else if mouse_msg == WM_RBUTTONUP {
+            } else if matches!(mouse_msg, WM_RBUTTONUP | WM_CONTEXTMENU) {
                 let _ = st.tx.send(NativeTrayEvent::RightClick);
                 return LRESULT(0);
             }
+        } else if msg == WM_TIMER && wparam.0 == COOL_SHUTDOWN_TIMER_ID {
+            let _ = poll_cool_shutdown_deadline(&st.cool_shutdown_state);
+            return LRESULT(0);
         } else if msg == WM_DEVICECHANGE && lparam.0 != 0 {
             let ev = wparam.0 as u32;
             if ev == DBT_DEVICEARRIVAL || ev == DBT_DEVICEREMOVECOMPLETE {
                 let hdr = &*(lparam.0 as *const DEV_BROADCAST_HDR);
-                if hdr.dbch_devicetype == DBT_DEVTYP_DEVICEINTERFACE {
+                if hdr.dbch_devicetype == DBT_DEVTYP_DEVICEINTERFACE
+                    && (hdr.dbch_size as usize) >= size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>()
+                {
                     let iface = &*(lparam.0 as *const DEV_BROADCAST_DEVICEINTERFACE_W);
                     if iface.dbcc_classguid == GUID_DISPLAY_DEVICE_ARRIVAL {
                         let _ = st.tx.send(NativeTrayEvent::DisplayDeviceChanged);
@@ -325,9 +439,11 @@ unsafe extern "system" fn native_tray_wnd_proc(
             } else if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
                 let _ = st.tx.send(NativeTrayEvent::SystemResumed);
             } else if ev == PBT_POWERSETTINGCHANGE && lparam.0 != 0 {
-                let setting = &*(lparam.0 as *const POWERBROADCAST_SETTING);
+                let base_ptr = lparam.0 as *const u8;
+                let setting = &*(base_ptr as *const POWERBROADCAST_SETTING);
                 if setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && setting.DataLength >= 4 {
-                    let data_ptr = setting.Data.as_ptr();
+                    let data_ptr =
+                        base_ptr.add(core::mem::offset_of!(POWERBROADCAST_SETTING, Data));
                     let raw = u32::from_le_bytes([
                         *data_ptr,
                         *data_ptr.add(1),
@@ -339,6 +455,9 @@ unsafe extern "system" fn native_tray_wnd_proc(
                     }
                 }
             }
+        } else if st.show_existing_msg != 0 && msg == st.show_existing_msg {
+            let _ = st.tx.send(NativeTrayEvent::ShowExisting);
+            return LRESULT(0);
         } else if st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg {
             let _ = st.tx.send(NativeTrayEvent::TaskbarRecreated);
             return LRESULT(0);
@@ -356,6 +475,7 @@ struct NativeTrayIcon {
     dev_notify: HDEVNOTIFY,
     display_power_notify: Option<HPOWERNOTIFY>,
     state_ptr: *mut TrayWndState,
+    wake_hwnd: Arc<Mutex<isize>>,
     registered: bool,
 }
 
@@ -364,12 +484,22 @@ impl NativeTrayIcon {
         mode: Option<PowerMode>,
         initial_tooltip: &str,
         tx: Sender<NativeTrayEvent>,
+        cool_shutdown_state: Arc<RwLock<Option<CoolShutdownState>>>,
+        wake_hwnd: Arc<Mutex<isize>>,
     ) -> Option<Self> {
         unsafe {
             let hinstance = GetModuleHandleW(PCWSTR::null()).ok()?;
-            let class_name: Vec<u16> = "LenovoControl_NativeTrayWnd\0".encode_utf16().collect();
+            let class_name: Vec<u16> = TRAY_WND_CLASS
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
             let tb_msg_name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
             let taskbar_created_msg = RegisterWindowMessageW(PCWSTR(tb_msg_name.as_ptr()));
+            let show_msg_name: Vec<u16> = SHOW_EXISTING_MSG_NAME
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let show_existing_msg = RegisterWindowMessageW(PCWSTR(show_msg_name.as_ptr()));
 
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(native_tray_wnd_proc),
@@ -395,11 +525,19 @@ impl NativeTrayIcon {
             )
             .ok()?;
 
+            if show_existing_msg != 0 {
+                let _ = ChangeWindowMessageFilterEx(hwnd, show_existing_msg, MSGFLT_ALLOW, None);
+            }
+
             let state_ptr = Box::into_raw(Box::new(TrayWndState {
                 tx,
                 taskbar_created_msg,
+                show_existing_msg,
+                cool_shutdown_state,
             }));
             let _ = SetWindowLongPtrW(hwnd, GWL_USERDATA, state_ptr as isize);
+            let _ = SetTimer(hwnd, COOL_SHUTDOWN_TIMER_ID, 500, None);
+            *wake_hwnd.lock() = hwnd.0 as isize;
 
             // Register for GUID_DISPLAY_DEVICE_ARRIVAL (matches LLT NativeWindowsMessageListener)
             let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
@@ -423,29 +561,24 @@ impl NativeTrayIcon {
             )
             .ok();
 
-            let Some(hicon) = create_mode_hicon(mode) else {
-                if let Some(pnotify) = display_power_notify {
-                    let _ = UnregisterPowerSettingNotification(pnotify);
-                }
-                if !dev_notify.is_invalid() {
-                    let _ = UnregisterDeviceNotification(dev_notify);
-                }
-                let _ = SetWindowLongPtrW(hwnd, GWL_USERDATA, 0);
-                let _ = DestroyWindow(hwnd);
-                drop(Box::from_raw(state_ptr));
-                return None;
-            };
+            // Keep the hidden power/display/single-instance message window alive even if icon
+            // creation fails transiently; icon registration is retried on the 2s loop timer.
+            let hicon = create_mode_hicon(mode).unwrap_or_default();
+            if hicon.is_invalid() {
+                tracing::warn!("Initial tray HICON creation failed; keeping message window alive");
+            }
             let mut tray = Self {
                 hwnd,
                 hicon,
                 dev_notify,
                 display_power_notify,
                 state_ptr,
+                wake_hwnd,
                 registered: false,
             };
-            // Keep the hidden message window alive even if Explorer's taskbar is not ready yet
-            // during early Windows logon; retry via TaskbarCreated and the 2s loop timer.
-            tray.registered = tray.register_icon(initial_tooltip);
+            if !tray.hicon.is_invalid() {
+                tray.registered = tray.register_icon(initial_tooltip, mode);
+            }
             Some(tray)
         }
     }
@@ -462,6 +595,13 @@ impl NativeTrayIcon {
         }
     }
 
+    fn fill_utf16_buf<const N: usize>(dst: &mut [u16; N], text: &str) {
+        dst.fill(0);
+        for (slot, unit) in dst.iter_mut().take(N.saturating_sub(1)).zip(text.encode_utf16()) {
+            *slot = unit;
+        }
+    }
+
     fn fill_tip(nid: &mut NOTIFYICONDATAW, tooltip: &str) {
         nid.szTip.fill(0);
         for (dst, unit) in nid
@@ -474,7 +614,14 @@ impl NativeTrayIcon {
         }
     }
 
-    fn register_icon(&mut self, tooltip: &str) -> bool {
+    fn register_icon(&mut self, tooltip: &str, mode: Option<PowerMode>) -> bool {
+        if self.hicon.is_invalid() {
+            if let Some(new_icon) = create_mode_hicon(mode) {
+                self.hicon = new_icon;
+            } else {
+                return false;
+            }
+        }
         let mut nid = self.build_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP);
         Self::fill_tip(&mut nid, tooltip);
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
@@ -488,6 +635,19 @@ impl NativeTrayIcon {
         }
         let mut nid = self.build_nid(NIF_TIP);
         Self::fill_tip(&mut nid, tooltip);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    fn show_info_balloon(&self, title: &str, body: &str) {
+        if !self.registered {
+            return;
+        }
+        let mut nid = self.build_nid(NIF_INFO);
+        nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+        Self::fill_utf16_buf(&mut nid.szInfoTitle, title);
+        Self::fill_utf16_buf(&mut nid.szInfo, body);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
@@ -515,6 +675,8 @@ impl NativeTrayIcon {
 impl Drop for NativeTrayIcon {
     fn drop(&mut self) {
         unsafe {
+            *self.wake_hwnd.lock() = 0;
+            let _ = KillTimer(self.hwnd, COOL_SHUTDOWN_TIMER_ID);
             if self.registered {
                 let nid = self.build_nid(NIF_ICON);
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -584,12 +746,12 @@ fn create_mode_hicon(mode: Option<PowerMode>) -> Option<HICON> {
 /// Spawns a dedicated Win32 message-pump thread that owns the native `Shell_NotifyIconW` icon
 /// and `muda` context menu. Supports full 127-char tooltips, instant Quit even while hidden,
 /// Cool Shutdown monitoring, and strict left-click (show/hide) vs right-click (menu) separation.
-pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
+pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("lenovo-tray".into())
         .spawn(move || {
-            let max_hz = cfg.supported_rates.last().copied().unwrap_or(144);
-            let low_hz = preferred_low_refresh_rate(&cfg.supported_rates);
+            let mut max_hz = cfg.supported_rates.last().copied().unwrap_or(144);
+            let mut low_hz = preferred_low_refresh_rate(&cfg.supported_rates);
 
             let menu = Menu::new();
             let item_show = MenuItem::new(tr("Open LenovoControl", "Deschide LenovoControl"), true, None);
@@ -694,8 +856,13 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
 
             let initial_mode = *cfg.current_mode.read();
             let (tray_evt_tx, tray_evt_rx) = unbounded();
-            let Some(mut tray) = NativeTrayIcon::create(initial_mode, "LenovoControl", tray_evt_tx)
-            else {
+            let Some(mut tray) = NativeTrayIcon::create(
+                initial_mode,
+                "LenovoControl",
+                tray_evt_tx,
+                Arc::clone(&cfg.cool_shutdown_state),
+                Arc::clone(&cfg.tray_wake_hwnd),
+            ) else {
                 tracing::warn!("Native Win32 tray init failed");
                 return;
             };
@@ -709,8 +876,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
             let mut last_tooltip_refresh = Instant::now() - Duration::from_secs(10);
             let mut last_register_retry = Instant::now();
             let mut last_toggle_click = Instant::now() - Duration::from_secs(5);
-            let mut full_speed_cached = false;
-            let mut conservation_cached = false;
+            let mut pending_display_changed_at: Option<Instant> = None;
             let mut cool_label_active = false;
             let mut last_cool_mins = init_cool_mins;
             let mut last_lang = current_language();
@@ -724,31 +890,25 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     }
                 }
 
+                // Process commands from GUI thread (e.g. one-time tray-hide balloon hint)
+                while let Ok(cmd) = cfg.cmd_rx.try_recv() {
+                    match cmd {
+                        TrayCommand::ShowBalloon { title, body } => {
+                            tray.show_info_balloon(&title, &body);
+                        }
+                    }
+                }
+
                 // Retry registering the tray icon if Explorer started after LenovoControl at Windows logon
                 if !tray.registered && last_register_retry.elapsed() >= Duration::from_secs(2) {
                     last_register_retry = Instant::now();
-                    if tray.register_icon(&last_tooltip) {
+                    if tray.register_icon(&last_tooltip, *cfg.current_mode.read()) {
                         tracing::info!("Registered native tray icon after delayed Explorer startup");
                     }
                 }
 
-                // Monitor Cool Shutdown countdown even while the main window is hidden
-                let cool_remaining = {
-                    let state = *cfg.cool_shutdown_state.read();
-                    match state {
-                        Some(st) => {
-                            let now = Instant::now();
-                            if now >= st.deadline {
-                                *cfg.cool_shutdown_state.write() = None;
-                                trigger_windows_shutdown();
-                                None
-                            } else {
-                                Some(st.deadline.saturating_duration_since(now))
-                            }
-                        }
-                        None => None,
-                    }
-                };
+                // Monitor Cool Shutdown countdown under a single write lock (also checked in WM_TIMER)
+                let cool_remaining = poll_cool_shutdown_deadline(&cfg.cool_shutdown_state);
 
                 let cur_lang = current_language();
                 let lang_changed = cur_lang != last_lang;
@@ -805,6 +965,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                 // Handle tray mouse clicks, explorer restarts, and display/resume dGPU handshakes
                 let mut left_clicked = false;
                 let mut right_clicked = false;
+                let mut show_existing = false;
                 let mut display_changed = false;
                 let mut display_settings_changed = false;
                 let mut display_power_changed: Option<bool> = None;
@@ -814,8 +975,9 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     match evt {
                         NativeTrayEvent::LeftClick => left_clicked = true,
                         NativeTrayEvent::RightClick => right_clicked = true,
+                        NativeTrayEvent::ShowExisting => show_existing = true,
                         NativeTrayEvent::TaskbarRecreated => {
-                            let _ = tray.register_icon(&last_tooltip);
+                            let _ = tray.register_icon(&last_tooltip, *cfg.current_mode.read());
                         }
                         NativeTrayEvent::DisplayDeviceChanged => display_changed = true,
                         NativeTrayEvent::DisplaySettingsChanged => display_settings_changed = true,
@@ -841,70 +1003,124 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     let _ = cfg
                         .ui_tx
                         .send(TrayUiNotification::DisplayPowerChanged { on });
-                    if on {
+                    if on && cfg.window_visible.load(Ordering::Relaxed) {
                         cfg.ctx.request_repaint();
                     }
                 }
                 if system_suspending && !system_resumed {
                     cfg.system_suspended.store(true, Ordering::SeqCst);
+                    cfg.resume_gen.fetch_add(1, Ordering::AcqRel);
                     tracing::info!("System suspending -> pausing UI & telemetry polling");
                     let _ = cfg
                         .ui_tx
                         .send(TrayUiNotification::SystemSuspendedChanged(true));
                 }
                 if display_settings_changed {
-                    let _ = cfg.ui_tx.send(TrayUiNotification::DisplaySettingsChanged);
-                    if cfg.display_on.load(Ordering::Relaxed)
-                        && !cfg.system_suspended.load(Ordering::Relaxed)
-                    {
-                        cfg.ctx.request_repaint();
+                    if let Ok(info) = crate::hardware::display::get_display_info() {
+                        if !info.supported_rates.is_empty() {
+                            max_hz = info.supported_rates.last().copied().unwrap_or(max_hz);
+                            low_hz = preferred_low_refresh_rate(&info.supported_rates);
+                            let has_dual = info.supported_rates.len() >= 2 && low_hz != max_hz;
+                            item_hz_low.set_text(format!("Refresh Rate: {low_hz} Hz"));
+                            item_hz_max.set_text(format!("Refresh Rate: {max_hz} Hz"));
+                            item_hz_low.set_enabled(has_dual && info.current_hz != low_hz);
+                            item_hz_max.set_enabled(has_dual && info.current_hz != max_hz);
+                        }
                     }
+                    let _ = cfg.ui_tx.send(TrayUiNotification::DisplaySettingsChanged);
+                    request_repaint_if_active(
+                        &cfg.ctx,
+                        &cfg.window_visible,
+                        &cfg.display_on,
+                        &cfg.system_suspended,
+                    );
                 }
                 if display_changed {
-                    let hw = Arc::clone(&cfg.hw);
-                    let force_ref = Arc::clone(&cfg.dgpu_force_refresh);
-                    let ui_tx = cfg.ui_tx.clone();
-                    let ctx = cfg.ctx.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("lenovo-dgpu-arrival".into())
-                        .spawn(move || {
-                            if let Ok(avail) = hw.notify_dgpu_status() {
-                                tracing::info!("DisplayDeviceArrival -> NotifyDGPUStatus({avail})");
-                            }
-                            force_ref.store(true, Ordering::Release);
-                            let _ = ui_tx.send(TrayUiNotification::RefreshHardware);
-                            ctx.request_repaint();
-                        });
+                    pending_display_changed_at = Some(Instant::now());
+                }
+                if let Some(ts) = pending_display_changed_at {
+                    if ts.elapsed() >= DISPLAY_DEVICE_DEBOUNCE {
+                        pending_display_changed_at = None;
+                        let hw = Arc::clone(&cfg.hw);
+                        let force_ref = Arc::clone(&cfg.dgpu_force_refresh);
+                        let win_vis = Arc::clone(&cfg.window_visible);
+                        let disp_on = Arc::clone(&cfg.display_on);
+                        let sys_susp = Arc::clone(&cfg.system_suspended);
+                        let ui_tx = cfg.ui_tx.clone();
+                        let ctx = cfg.ctx.clone();
+                        if let Err(err) = std::thread::Builder::new()
+                            .name("lenovo-dgpu-arrival".into())
+                            .spawn(move || {
+                                if sys_susp.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                if let Ok(avail) = hw.notify_dgpu_status() {
+                                    tracing::info!(
+                                        "DisplayDeviceArrival -> NotifyDGPUStatus({avail})"
+                                    );
+                                }
+                                force_ref.store(true, Ordering::Release);
+                                let _ = ui_tx.send(TrayUiNotification::RefreshHardware);
+                                request_repaint_if_active(&ctx, &win_vis, &disp_on, &sys_susp);
+                            })
+                        {
+                            tracing::warn!("Failed to spawn lenovo-dgpu-arrival: {err}");
+                        }
+                    }
                 }
                 if system_resumed {
                     cfg.system_suspended.store(false, Ordering::SeqCst);
+                    let my_resume_gen = cfg.resume_gen.fetch_add(1, Ordering::AcqRel) + 1;
                     let _ = cfg.ai_wake.try_send(());
                     let _ = cfg
                         .ui_tx
                         .send(TrayUiNotification::SystemSuspendedChanged(false));
+                    if cfg.display_on.load(Ordering::Relaxed)
+                        && cfg.window_visible.load(Ordering::Relaxed)
+                    {
+                        cfg.ctx.request_repaint();
+                    }
                     let hw = Arc::clone(&cfg.hw);
                     let force_ref = Arc::clone(&cfg.dgpu_force_refresh);
+                    let win_vis = Arc::clone(&cfg.window_visible);
+                    let disp_on = Arc::clone(&cfg.display_on);
+                    let sys_susp = Arc::clone(&cfg.system_suspended);
+                    let resume_gen = Arc::clone(&cfg.resume_gen);
                     let stop = Arc::clone(&cfg.stop_flag);
                     let ui_tx = cfg.ui_tx.clone();
                     let ctx = cfg.ctx.clone();
-                    let _ = std::thread::Builder::new()
+                    if let Err(err) = std::thread::Builder::new()
                         .name("lenovo-dgpu-resume".into())
                         .spawn(move || {
                             for _ in 0..25 {
-                                if stop.load(Ordering::Relaxed) {
+                                if stop.load(Ordering::Relaxed)
+                                    || sys_susp.load(Ordering::Relaxed)
+                                    || resume_gen.load(Ordering::Acquire) != my_resume_gen
+                                {
                                     return;
                                 }
                                 std::thread::sleep(Duration::from_millis(200));
+                            }
+                            if sys_susp.load(Ordering::Relaxed)
+                                || resume_gen.load(Ordering::Acquire) != my_resume_gen
+                            {
+                                return;
                             }
                             if let Ok(avail) = hw.notify_dgpu_status() {
                                 tracing::info!("SystemResume -> NotifyDGPUStatus({avail})");
                             }
                             force_ref.store(true, Ordering::Release);
                             let _ = ui_tx.send(TrayUiNotification::RefreshHardware);
-                            ctx.request_repaint();
-                        });
+                            request_repaint_if_active(&ctx, &win_vis, &disp_on, &sys_susp);
+                        })
+                    {
+                        tracing::warn!("Failed to spawn lenovo-dgpu-resume: {err}");
+                    }
                 }
-                if left_clicked && last_toggle_click.elapsed() >= Duration::from_millis(250) {
+                if show_existing {
+                    last_toggle_click = Instant::now();
+                    show_main_window(&cfg);
+                } else if left_clicked && last_toggle_click.elapsed() >= Duration::from_millis(250) {
                     last_toggle_click = Instant::now();
                     toggle_main_window(&cfg);
                 }
@@ -930,16 +1146,8 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                 while let Ok(evt) = MenuEvent::receiver().try_recv() {
                     let id = evt.id;
                     if id == ids.quit {
-                        cfg.stop_flag.store(true, Ordering::Relaxed);
-                        let _ = cfg.ai_wake.try_send(());
-                        unsafe {
-                            menu.detach_menu_subclass_from_hwnd(tray.hwnd.0 as isize);
-                        }
-                        drop(tray);
-                        cfg.ctx.send_viewport_cmd(ViewportCommand::Close);
+                        let _ = cfg.ui_tx.send(TrayUiNotification::QuitRequested);
                         cfg.ctx.request_repaint();
-                        std::thread::sleep(Duration::from_millis(150));
-                        std::process::exit(0);
                     } else if id == ids.show {
                         last_toggle_click = Instant::now();
                         show_main_window(&cfg);
@@ -952,26 +1160,10 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     } else if id == ids.custom {
                         apply_tray_power_mode(&cfg, PowerMode::Custom);
                     } else if id == ids.full_speed {
-                        let live_full = cfg.hw.get_fan_full_speed().unwrap_or(full_speed_cached);
-                        let next = !live_full;
-                        match cfg.hw.set_fan_full_speed(next) {
-                            Ok(actual) => {
-                                full_speed_cached = actual;
-                                if actual {
-                                    *cfg.current_mode.write() = Some(PowerMode::Custom);
-                                }
-                                notify_ui(
-                                    &cfg,
-                                    if actual {
-                                        tr("Full Speed enabled", "Full Speed pornit")
-                                    } else {
-                                        tr("Full Speed disabled", "Full Speed oprit")
-                                    },
-                                    false,
-                                );
-                            }
-                            Err(e) => notify_ui(&cfg, &format!("Full Speed: {e}"), true),
-                        }
+                        // Delegate to GUI thread so BIOS limit preservation, last_applied_custom_limits,
+                        // and full_speed_prev_mode stay synchronized with the UI (even while cloaked).
+                        let _ = cfg.ui_tx.send(TrayUiNotification::ToggleFullSpeedRequested);
+                        cfg.ctx.request_repaint();
                     } else if id == ids.conservation {
                         let live_cons = cfg
                             .hw
@@ -979,26 +1171,18 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                             .ok()
                             .and_then(|s| s.battery_mode)
                             .map(|m| m == BatteryChargeMode::Conservation)
-                            .unwrap_or(conservation_cached);
-                        let next_on = !live_cons;
-                        let target = if next_on {
+                            .unwrap_or(false);
+                        let target = if !live_cons {
                             BatteryChargeMode::Conservation
                         } else {
                             BatteryChargeMode::Normal
                         };
                         match cfg.hw.set_battery_charge_mode(target) {
-                            Ok(()) => {
-                                conservation_cached = next_on;
-                                notify_ui(
-                                    &cfg,
-                                    &format!(
-                                        "{} → {}",
-                                        tr("Battery", "Baterie"),
-                                        target.label()
-                                    ),
-                                    false,
-                                );
-                            }
+                            Ok(()) => notify_ui(
+                                &cfg,
+                                &format!("{} → {}", tr("Battery", "Baterie"), target.label()),
+                                false,
+                            ),
                             Err(e) => notify_ui(
                                 &cfg,
                                 &format!("{}: {e}", tr("Battery", "Baterie")),
@@ -1008,22 +1192,48 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     } else if id == ids.hz_low {
                         match cfg.hw.set_refresh_rate(low_hz) {
                             Ok(()) => {
-                                notify_ui(&cfg, &format!("Refresh Rate → {low_hz} Hz"), false)
+                                item_hz_low.set_enabled(false);
+                                item_hz_max.set_enabled(true);
+                                notify_ui(
+                                    &cfg,
+                                    &format!(
+                                        "{} → {low_hz} Hz",
+                                        tr("Refresh Rate", "Rată refresh")
+                                    ),
+                                    false,
+                                );
                             }
-                            Err(e) => notify_ui(&cfg, &format!("Refresh Rate: {e}"), true),
+                            Err(e) => notify_ui(
+                                &cfg,
+                                &format!("{}: {e}", tr("Refresh Rate", "Rată refresh")),
+                                true,
+                            ),
                         }
                     } else if id == ids.hz_max {
                         match cfg.hw.set_refresh_rate(max_hz) {
                             Ok(()) => {
-                                notify_ui(&cfg, &format!("Refresh Rate → {max_hz} Hz"), false)
+                                item_hz_low.set_enabled(true);
+                                item_hz_max.set_enabled(false);
+                                notify_ui(
+                                    &cfg,
+                                    &format!(
+                                        "{} → {max_hz} Hz",
+                                        tr("Refresh Rate", "Rată refresh")
+                                    ),
+                                    false,
+                                );
                             }
-                            Err(e) => notify_ui(&cfg, &format!("Refresh Rate: {e}"), true),
+                            Err(e) => notify_ui(
+                                &cfg,
+                                &format!("{}: {e}", tr("Refresh Rate", "Rată refresh")),
+                                true,
+                            ),
                         }
                     } else if id == ids.cool_shutdown {
                         if cfg.cool_shutdown_state.read().is_some() {
-                            let msg = cancel_cool_shutdown(&cfg.hw, &cfg.cool_shutdown_state);
-                            full_speed_cached = false;
-                            notify_ui(&cfg, &msg, false);
+                            let (msg, is_err) =
+                                cancel_cool_shutdown(&cfg.hw, &cfg.cool_shutdown_state);
+                            notify_ui(&cfg, &msg, is_err);
                         } else {
                             let mins = cfg
                                 .cool_shutdown_default_mins
@@ -1035,7 +1245,15 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                                 &cfg.cool_shutdown_state,
                                 mins,
                             );
-                            full_speed_cached = !is_err;
+                            if !is_err {
+                                let mode = cfg
+                                    .current_mode
+                                    .read()
+                                    .unwrap_or(PowerMode::Custom);
+                                let _ = cfg
+                                    .ui_tx
+                                    .send(TrayUiNotification::CoolShutdownStarted(mode));
+                            }
                             notify_ui(&cfg, &msg, is_err);
                         }
                     }
@@ -1066,14 +1284,22 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::thread::JoinHandle<()> {
                     }
                 }
 
-                std::thread::sleep(Duration::from_millis(if can_update_tray { 35 } else { 100 }));
+                let wait_ms = if pending_display_changed_at.is_some() {
+                    150
+                } else if can_update_tray {
+                    200
+                } else {
+                    1000
+                };
+                unsafe {
+                    let _ = MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT);
+                }
             }
 
             unsafe {
                 menu.detach_menu_subclass_from_hwnd(tray.hwnd.0 as isize);
             }
         })
-        .expect("spawn tray thread")
 }
 
 struct TrayMenuIds {
@@ -1091,16 +1317,78 @@ struct TrayMenuIds {
 }
 
 pub fn find_main_window_hwnd() -> Option<HWND> {
-    let title_w: Vec<u16> = MAIN_WINDOW_TITLE
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr())).ok() }
+    struct SearchCtx {
+        self_pid: u32,
+        target: Vec<u16>,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut SearchCtx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != ctx.self_pid {
+            return true.into();
+        }
+        let mut buf = [0u16; 64];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len > 0 && (len as usize) == ctx.target.len() && buf[..len as usize] == ctx.target[..] {
+            ctx.found = Some(hwnd);
+            return false.into();
+        }
+        true.into()
+    }
+    let mut ctx = SearchCtx {
+        self_pid: unsafe { GetCurrentProcessId() },
+        target: MAIN_WINDOW_TITLE.encode_utf16().collect(),
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut SearchCtx as isize));
+    }
+    ctx.found
 }
 
-/// Returns `true` when the real Win32 window is currently visible and not minimized to the taskbar.
+/// Returns the raw Win32 `DWMWA_CLOAKED` bitmask (`DWM_CLOAKED_APP`, `DWM_CLOAKED_SHELL`, etc.).
+pub fn dwm_cloak_reason(hwnd: HWND) -> u32 {
+    let mut cloaked: u32 = 0;
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            size_of::<u32>() as u32,
+        )
+    }
+    .is_ok();
+    if ok {
+        cloaked
+    } else {
+        0
+    }
+}
+
+/// Pure helper combining Win32 visibility, minimized (`IsIconic`), and cloaked/toolwindow flags.
+pub fn window_is_shown_flags(visible: bool, iconic: bool, cloaked: bool) -> bool {
+    visible && !iconic && !cloaked
+}
+
+/// Returns `true` when the window is currently app-cloaked (`DWM_CLOAKED_APP`) or carries our
+/// hidden-to-tray `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` style pair. Shell cloaking alone
+/// (`DWM_CLOAKED_SHELL`, e.g. another Virtual Desktop) is kept separate.
+pub fn is_window_cloaked(hwnd: HWND) -> bool {
+    let dwm_app_cloaked = (dwm_cloak_reason(hwnd) & DWM_CLOAKED_APP) != 0;
+    let has_hidden_style = unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let hide_bits = (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize;
+        (ex & hide_bits) == hide_bits
+    };
+    dwm_app_cloaked || has_hidden_style
+}
+
+/// Returns `true` when the real Win32 window is currently visible, not minimized, and not cloaked.
 pub fn is_window_shown_on_os(hwnd: HWND) -> bool {
-    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+    let (visible, iconic) = unsafe { (IsWindowVisible(hwnd).as_bool(), IsIconic(hwnd).as_bool()) };
+    window_is_shown_flags(visible, iconic, is_window_cloaked(hwnd))
 }
 
 /// Returns `true` when the window is currently minimized to the taskbar.
@@ -1108,26 +1396,117 @@ pub fn is_window_iconic(hwnd: HWND) -> bool {
     unsafe { IsIconic(hwnd).as_bool() }
 }
 
-/// Temporarily marks the window as `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` during `--minimized`
-/// startup so `eframe 0.31`'s unconditional Frame-1 `post_rendering()` `window.set_visible(true)`
-/// never steals focus or blinks in the taskbar before `ViewportCommand::Visible(false)` hides it
-/// in the exact same frame (avoiding `WS_EX_LAYERED` which can interfere with OpenGL/WGL).
-pub fn cloak_window_for_hidden_startup(hwnd: HWND) {
+/// Sets or clears DWM window cloaking (`DWMWA_CLOAK`), keeping the Win32 window logically
+/// visible for `WM_PAINT` delivery while rendering it completely invisible and non-hit-testable.
+pub fn set_window_cloaked(hwnd: HWND, cloaked: bool) {
     unsafe {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let cloak_bits = (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize;
-        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | cloak_bits);
+        let val: i32 = i32::from(cloaked);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            &val as *const i32 as *const _,
+            size_of::<i32>() as u32,
+        );
     }
 }
 
-/// Restores normal window style and taskbar button before showing a window that was
-/// cloaked during `--minimized` startup.
+fn apply_hidden_window_styles(hwnd: HWND) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let hide_bits = (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize;
+        let app_bit = WS_EX_APPWINDOW.0 as isize;
+        let next = (ex & !app_bit) | hide_bits;
+        if next != ex {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+/// Marks the window as `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` (clearing `WS_EX_APPWINDOW` set
+/// by `winit`'s default `ON_TASKBAR` flag) and DWM-cloaks it during `--minimized` startup so
+/// `eframe 0.31`'s Frame-1 `post_rendering()` `SW_SHOWNOACTIVATE` keeps it invisible, off the
+/// taskbar/Alt+Tab, and `IsWindowVisible == TRUE` for `WM_PAINT` delivery (`0%` idle CPU).
+pub fn cloak_window_for_hidden_startup(hwnd: HWND) {
+    set_window_cloaked(hwnd, true);
+    apply_hidden_window_styles(hwnd);
+}
+
+/// Hides an active window to the tray on its owning GUI thread without leaving it in `SW_HIDE`.
+/// Briefly toggles `SW_HIDE` -> `SW_SHOWNOACTIVATE` while DWM-cloaked so focus returns to the
+/// previous app and Explorer drops the taskbar/Alt+Tab button immediately, while `IsWindowVisible`
+/// remains `TRUE` so `WM_PAINT` always drains `winit 0.30` / `eframe 0.31` into `ControlFlow::Wait`.
+pub fn hide_window_cloaked(hwnd: HWND) {
+    set_window_cloaked(hwnd, true);
+    apply_hidden_window_styles(hwnd);
+    unsafe {
+        if IsWindowVisible(hwnd).as_bool() {
+            let iconic = IsIconic(hwnd).as_bool();
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = ShowWindow(
+                hwnd,
+                if iconic {
+                    SW_SHOWMINNOACTIVE
+                } else {
+                    SW_SHOWNOACTIVATE
+                },
+            );
+        }
+    }
+}
+
+/// Synchronously restores styles, taskbar/Alt+Tab membership, visibility, cloak state, and
+/// foreground focus on the owning GUI thread without stale-style/cloak flicker.
+pub fn show_window_on_gui_thread(hwnd: HWND) {
+    unsafe {
+        let iconic = IsIconic(hwnd).as_bool();
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let hide_bits = (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize;
+        let app_bit = WS_EX_APPWINDOW.0 as isize;
+        let needs_style_restore = (ex & hide_bits) != 0 || (ex & app_bit) == 0;
+        if needs_style_restore {
+            // Cycle through SW_HIDE before SW_SHOW/SW_RESTORE so Windows Shell re-evaluates
+            // taskbar button and Alt+Tab inclusion synchronously on the owning GUI thread.
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !hide_bits) | app_bit);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        let _ = ShowWindow(hwnd, if iconic { SW_RESTORE } else { SW_SHOW });
+        set_window_cloaked(hwnd, false);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Restores normal window style (`WS_EX_APPWINDOW`, clearing `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`)
+/// and uncloaks a window that was hidden during `--minimized` startup or tray hide (fallback path).
 pub fn uncloak_window_for_show(hwnd: HWND) {
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let cloak_bits = (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize;
-        if (ex & cloak_bits) != 0 {
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !cloak_bits);
+        let hide_bits = (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize;
+        let app_bit = WS_EX_APPWINDOW.0 as isize;
+        if (ex & hide_bits) != 0 || (ex & app_bit) == 0 {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !hide_bits) | app_bit);
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -1144,47 +1523,31 @@ pub fn uncloak_window_for_show(hwnd: HWND) {
             );
         }
     }
+    set_window_cloaked(hwnd, false);
 }
 
-/// Explicitly shows, restores, and focuses the LenovoControl window.
-/// Uses `ShowWindowAsync` (never cross-thread blocking `ShowWindow` and never queues stale
-/// `ViewportCommand::Visible` into egui while hidden, which previously caused white flicker + re-hide).
+/// Routes show/restore/focus through the owning GUI thread so style restoration, taskbar
+/// re-registration, uncloaking, and foreground activation execute synchronously and race-free.
 fn show_main_window(cfg: &TraySpawnConfig) {
-    cfg.window_visible.store(true, Ordering::SeqCst);
-    let _ = cfg.ui_tx.send(TrayUiNotification::VisibilityChanged(true));
-
-    if let Some(hwnd) = find_main_window_hwnd() {
-        uncloak_window_for_show(hwnd);
-        unsafe {
-            let _ = ShowWindowAsync(hwnd, SW_SHOW);
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-            }
-            // Give the owning GUI thread's message loop a brief beat to process SW_SHOW
-            // before activating foreground focus, avoiding cross-thread ShowWindow deadlocks.
-            std::thread::sleep(Duration::from_millis(15));
-            let _ = BringWindowToTop(hwnd);
-            let _ = SetForegroundWindow(hwnd);
-        }
-    }
+    let _ = cfg.ui_tx.send(TrayUiNotification::ShowRequested);
     cfg.ctx.request_repaint();
 }
 
 fn hide_main_window(cfg: &TraySpawnConfig) {
-    cfg.window_visible.store(false, Ordering::SeqCst);
-    let _ = cfg.ui_tx.send(TrayUiNotification::VisibilityChanged(false));
-
-    if let Some(hwnd) = find_main_window_hwnd() {
-        unsafe {
-            let _ = ShowWindowAsync(hwnd, SW_HIDE);
-        }
-    }
+    // Route hide through the GUI thread so cloak + style swap + focus drop run race-free
+    // on the owning window thread while keeping IsWindowVisible TRUE for WM_PAINT delivery.
+    let _ = cfg.ui_tx.send(TrayUiNotification::HideRequested);
+    cfg.ctx.request_repaint();
 }
 
 fn toggle_main_window(cfg: &TraySpawnConfig) {
-    // Query authoritative OS window state instead of relying solely on a cached boolean
+    // Query authoritative OS window state; treat shell-cloaked windows (other Virtual Desktop)
+    // as not visible on the current desktop so clicking tray brings them forward instead of hiding.
     let shown = find_main_window_hwnd()
-        .map(is_window_shown_on_os)
+        .map(|hwnd| {
+            let shell_cloaked = (dwm_cloak_reason(hwnd) & DWM_CLOAKED_SHELL) != 0;
+            is_window_shown_on_os(hwnd) && !shell_cloaked
+        })
         .unwrap_or_else(|| cfg.window_visible.load(Ordering::SeqCst));
 
     if shown {
@@ -1199,9 +1562,18 @@ fn apply_tray_power_mode(cfg: &TraySpawnConfig, mode: PowerMode) {
         Ok(actual) => {
             *cfg.current_mode.write() = Some(actual);
             let _ = cfg.ai_wake.try_send(());
-            notify_ui(cfg, &format!("Power Mode → {}", actual.label()), false);
+            let _ = cfg.ui_tx.send(TrayUiNotification::PowerModeChanged(actual));
+            notify_ui(
+                cfg,
+                &format!("{} → {}", tr("Power Mode", "Mod Putere"), actual.label()),
+                false,
+            );
         }
-        Err(e) => notify_ui(cfg, &format!("Power Mode: {e}"), true),
+        Err(e) => notify_ui(
+            cfg,
+            &format!("{}: {e}", tr("Power Mode", "Mod Putere")),
+            true,
+        ),
     }
 }
 
@@ -1211,7 +1583,12 @@ fn notify_ui(cfg: &TraySpawnConfig, msg: &str, is_err: bool) {
         message: msg.to_string(),
         is_err,
     });
-    cfg.ctx.request_repaint();
+    request_repaint_if_active(
+        &cfg.ctx,
+        &cfg.window_visible,
+        &cfg.display_on,
+        &cfg.system_suspended,
+    );
 }
 
 /// Generates a crisp 32x32 RGBA ring icon matching the Lenovo LOQ power button LED color.
@@ -1346,6 +1723,15 @@ mod tests {
         assert_eq!(decode_console_display_state(1), Some(true));
         assert_eq!(decode_console_display_state(2), Some(true));
         assert_eq!(decode_console_display_state(99), None);
+    }
+
+    #[test]
+    fn window_is_shown_flags_treats_cloaked_and_iconic_as_hidden() {
+        assert!(window_is_shown_flags(true, false, false));
+        assert!(!window_is_shown_flags(true, false, true));
+        assert!(!window_is_shown_flags(true, true, false));
+        assert!(!window_is_shown_flags(false, false, false));
+        assert!(!window_is_shown_flags(false, false, true));
     }
 
     #[test]

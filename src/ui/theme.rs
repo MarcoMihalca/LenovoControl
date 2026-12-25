@@ -17,8 +17,8 @@ pub const BG_CARD: Color32 = Color32::from_rgb(20, 25, 35);
 pub const BG_WELL: Color32 = Color32::from_rgb(14, 18, 25);
 pub const BG_HOVER: Color32 = Color32::from_rgb(28, 35, 49);
 pub const BG_ACTIVE: Color32 = Color32::from_rgb(35, 44, 61);
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(34, 42, 56);
-pub const BORDER_STRONG: Color32 = Color32::from_rgb(50, 62, 82);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(42, 52, 69);
+pub const BORDER_STRONG: Color32 = Color32::from_rgb(56, 69, 91);
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(237, 242, 247);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(150, 163, 184);
@@ -117,9 +117,76 @@ pub fn close_icon_button(ui: &mut Ui, tooltip: &str) -> Response {
         let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(11.0));
         paint_icon(p, icon_rect, IconKind::Close, icon_col);
     }
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip)
+    });
     response
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(tooltip)
+}
+
+const CONFIRM_TAB_ID: &str = "lenovo_confirm_active_tab";
+const CONFIRM_GEN_ID: &str = "lenovo_confirm_tab_gen";
+
+fn record_active_page(ui: &Ui, title: &str) {
+    let tab_id = Id::new(CONFIRM_TAB_ID);
+    let gen_id = Id::new(CONFIRM_GEN_ID);
+    let prev: Option<String> = ui.data(|d| d.get_temp(tab_id));
+    if prev.as_deref() != Some(title) {
+        let next_gen: u64 = ui
+            .data(|d| d.get_temp::<u64>(gen_id))
+            .unwrap_or(0)
+            .wrapping_add(1);
+        ui.data_mut(|d| {
+            d.insert_temp(tab_id, title.to_owned());
+            d.insert_temp(gen_id, next_gen);
+        });
+    }
+}
+
+/// Returns the current navigation tab generation counter (increments whenever the active
+/// page header changes) so pending destructive confirmations clear automatically when
+/// navigating away, without any silent auto-expiry timer.
+pub fn current_confirm_tab_gen(ui: &Ui) -> u64 {
+    ui.data(|d| d.get_temp::<u64>(Id::new(CONFIRM_GEN_ID)))
+        .unwrap_or(0)
+}
+
+/// Reads a tab-scoped pending confirmation payload (`T`) if it was armed on the current tab.
+/// Automatically clears stale entries when the user navigates to another tab.
+pub fn get_pending_confirm<T: Clone + Send + Sync + 'static>(ui: &Ui, id: Id) -> Option<T> {
+    let cur_gen = current_confirm_tab_gen(ui);
+    let stored: Option<(u64, T)> = ui.data(|d| d.get_temp(id));
+    match stored {
+        Some((g, val)) if g == cur_gen => Some(val),
+        Some(_) => {
+            ui.data_mut(|d| d.remove::<(u64, T)>(id));
+            None
+        }
+        None => None,
+    }
+}
+
+/// Stores or clears a tab-scoped pending confirmation payload (`T`).
+pub fn set_pending_confirm<T: Clone + Send + Sync + 'static>(ui: &Ui, id: Id, val: Option<T>) {
+    if let Some(v) = val {
+        let cur_gen = current_confirm_tab_gen(ui);
+        ui.data_mut(|d| d.insert_temp(id, (cur_gen, v)));
+    } else {
+        ui.data_mut(|d| d.remove::<(u64, T)>(id));
+    }
+}
+
+/// Returns `true` and consumes `Escape` when no text input currently holds focus.
+pub fn take_escape_cancel(ui: &Ui) -> bool {
+    if !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        ui.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        });
+        true
+    } else {
+        false
+    }
 }
 
 pub fn apply_lenovo_theme(ctx: &egui::Context) {
@@ -299,6 +366,7 @@ pub fn well_frame() -> Frame {
 }
 
 pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str) {
+    record_active_page(ui, title);
     ui.label(strong_text(title, 19.0, TEXT_PRIMARY));
     if !subtitle.is_empty() {
         ui.add_space(1.0);
@@ -314,6 +382,7 @@ pub fn page_header_with_action(
     subtitle: &str,
     add_action: impl FnOnce(&mut Ui),
 ) {
+    record_active_page(ui, title);
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
@@ -364,9 +433,17 @@ pub fn status_badge(ui: &mut Ui, text: &str, color: Color32) {
 
 /// Unified Windows-11-style toggle switch (34x18px) for consistent binary controls.
 pub fn toggle_switch(ui: &mut Ui, on: bool, enabled: bool) -> Response {
+    toggle_switch_labeled(ui, "", on, enabled)
+}
+
+/// Unified toggle switch with an explicit accessibility label for screen readers.
+pub fn toggle_switch_labeled(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> Response {
     let desired = Vec2::new(34.0, 18.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(desired, sense);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, on, label)
+    });
     let response = if enabled {
         response.on_hover_cursor(CursorIcon::PointingHand)
     } else {
@@ -489,6 +566,17 @@ pub fn segmented_button(ui: &mut Ui, label: &str, selected: bool, accent: Color3
             .corner_radius(CornerRadius::same(5))
             .min_size(Vec2::new(0.0, 26.0)),
     );
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            resp.rect.expand(1.5),
+            CornerRadius::same(6),
+            Stroke::new(1.5_f32, ACCENT_QUIET),
+            egui::StrokeKind::Middle,
+        );
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, selected, label)
+    });
     if enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand)
     } else {
@@ -896,6 +984,9 @@ pub fn icon_button(
         painter.galley(text_pos, galley, text_color);
     }
 
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label)
+    });
     response
 }
 
@@ -909,6 +1000,20 @@ pub fn labeled_toggle(
     on: bool,
     enabled: bool,
 ) -> bool {
+    let resp = labeled_toggle_response(ui, icon, label, sublabel, on, enabled);
+    enabled && resp.clicked()
+}
+
+/// Same visual switch card as [`labeled_toggle`], returning the `Response` so callers can attach
+/// hover tooltips and `.on_disabled_hover_text(...)` explanations.
+pub fn labeled_toggle_response(
+    ui: &mut Ui,
+    icon: IconKind,
+    label: &str,
+    sublabel: Option<&str>,
+    on: bool,
+    enabled: bool,
+) -> Response {
     let row_id = ui.id().with(("labeled_toggle", label));
     let was_hovered = enabled && ui.data(|d| d.get_temp::<bool>(row_id).unwrap_or(false));
 
@@ -954,11 +1059,11 @@ pub fn labeled_toggle(
                         .selectable(false),
                     );
                     if let Some(sub) = sublabel {
+                        // Keep explanatory disabled sublabels ("Requires AC" / "Unavailable")
+                        // in TEXT_MUTED so they remain comfortably readable (>= 4.5:1).
                         ui.add(
                             egui::Label::new(
-                                RichText::new(sub)
-                                    .size(10.5)
-                                    .color(if enabled { TEXT_MUTED } else { TEXT_DISABLED }),
+                                RichText::new(sub).size(10.5).color(TEXT_MUTED),
                             )
                             .wrap()
                             .selectable(false),
@@ -978,6 +1083,13 @@ pub fn labeled_toggle(
 
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let row_resp = ui.interact(frame_resp.response.rect, row_id, sense);
+    row_resp.widget_info(|| {
+        let a11y_label = match sublabel {
+            Some(sub) if !sub.is_empty() => format!("{label}. {sub}"),
+            _ => label.to_owned(),
+        };
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, on, a11y_label)
+    });
     let row_resp = if enabled {
         row_resp.on_hover_cursor(CursorIcon::PointingHand)
     } else {
@@ -996,7 +1108,7 @@ pub fn labeled_toggle(
         );
     }
 
-    enabled && row_resp.clicked()
+    row_resp
 }
 
 /// Shared full-width toggle row with title, subtitle, and right-aligned animated switch (single
@@ -1012,7 +1124,7 @@ pub fn setting_toggle_row(
     let right_w = 40.0_f32;
     let label_w = (ui.available_width() - right_w - 16.0).max(160.0);
     let title_col = if enabled { TEXT_PRIMARY } else { TEXT_DISABLED };
-    let sub_col = if enabled { TEXT_MUTED } else { TEXT_DISABLED };
+    let sub_col = TEXT_MUTED;
     let row_resp = ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
             Vec2::new(label_w, 0.0),
@@ -1048,6 +1160,14 @@ pub fn setting_toggle_row(
             Sense::hover()
         },
     );
+    interact.widget_info(|| {
+        let a11y_label = if subtitle.is_empty() {
+            title.to_owned()
+        } else {
+            format!("{title}. {subtitle}")
+        };
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, value, a11y_label)
+    });
     if enabled {
         if interact.has_focus() {
             ui.painter().rect_stroke(

@@ -16,6 +16,7 @@ pub mod wmi_client;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, unbounded, Sender};
 use thiserror::Error;
@@ -32,7 +33,10 @@ use crate::hardware::compatibility::{
 };
 use crate::hardware::display::{DisplayError, DisplayInfo};
 use crate::hardware::energy_drv::{AlwaysOnUsbMode, BatteryChargeMode, EnergyDrvError, EnergyDrvState};
-use crate::hardware::fan::{detect_fan_encoding, FanCurve, FanError, FanTableEncoding, FanTableRow};
+use crate::hardware::fan::{
+    resolve_custom_fan_config, FanCurve, FanError, FanTableEncoding, FanTableRow,
+};
+use crate::i18n::tr;
 use crate::hardware::gamezone::{GameZone, GameZoneCapabilities, GameZoneState, GpuWorkingMode, PowerMode};
 use crate::hardware::lighting::{KeyboardBacklightInfo, WhiteKeyboardBacklight};
 use crate::hardware::power_limits::{
@@ -138,10 +142,19 @@ pub fn relaunch_as_admin() -> bool {
     }
 }
 
-type WmiTask = Box<dyn FnOnce(Result<&WmiClient, &WmiError>) + Send>;
+type WmiTask = Box<dyn FnOnce(Result<&WmiClient, &WmiError>) -> bool + Send>;
 
 struct WmiWorker {
     tx: Sender<WmiTask>,
+}
+
+fn is_hardware_wmi_transport_err(err: &HardwareError) -> bool {
+    match err {
+        HardwareError::Wmi(e) => e.is_transport_error(),
+        HardwareError::PowerLimit(PowerLimitError::Wmi(e)) => e.is_transport_error(),
+        HardwareError::Fan(FanError::Wmi(e)) => e.is_transport_error(),
+        _ => false,
+    }
 }
 
 impl WmiWorker {
@@ -153,11 +166,35 @@ impl WmiWorker {
                 // COM MTA is initialized ONLY on this dedicated worker thread,
                 // keeping the main GUI thread clean for winit/OLE STA!
                 let mut client = WmiClient::connect_root_wmi();
+                let mut backoff = Duration::from_secs(1);
+                let mut next_retry: Option<Instant> = if client.is_err() {
+                    Some(Instant::now() + backoff)
+                } else {
+                    None
+                };
                 while let Ok(task) = rx.recv() {
-                    if client.is_err() {
+                    if client.is_err() && next_retry.is_none_or(|t| Instant::now() >= t) {
                         client = WmiClient::connect_root_wmi();
+                        if client.is_ok() {
+                            backoff = Duration::from_secs(1);
+                            next_retry = None;
+                        } else {
+                            backoff = (backoff * 2).min(Duration::from_secs(15));
+                            next_retry = Some(Instant::now() + backoff);
+                        }
                     }
-                    task(client.as_ref());
+                    let transport_err = task(client.as_ref());
+                    if transport_err {
+                        tracing::warn!("WMI worker detected transport failure; reconnecting");
+                        client = WmiClient::connect_root_wmi();
+                        if client.is_ok() {
+                            backoff = Duration::from_secs(1);
+                            next_retry = None;
+                        } else {
+                            backoff = Duration::from_secs(1);
+                            next_retry = Some(Instant::now() + backoff);
+                        }
+                    }
                 }
             })
             .expect("spawn WMI worker thread");
@@ -174,14 +211,18 @@ impl WmiWorker {
                 Ok(client) => f(client),
                 Err(err) => Err(HardwareError::Wmi(WmiError::NotFound(err.to_string()))),
             };
+            let transport_err = res.as_ref().err().is_some_and(is_hardware_wmi_transport_err);
             let _ = reply_tx.send(res);
+            transport_err
         });
         self.tx
             .send(task)
             .map_err(|_| WmiError::NotFound("WMI worker stopped".into()))?;
         reply_rx
-            .recv()
-            .map_err(|_| WmiError::NotFound("WMI worker closed before replying".into()))?
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(|err| {
+                WmiError::NotFound(format!("WMI worker timed out or closed: {err}"))
+            })?
     }
 }
 
@@ -311,16 +352,7 @@ impl HardwareController {
 
             let (tables, fan_encoding, custom_code, default_curve) =
                 if let Ok(tables) = fan::read_fan_table_data(wmi) {
-                    let has_255 = tables.iter().any(|t| t.mode == 255);
-                    let has_224 = tables.iter().any(|t| t.mode == 224);
-                    // Only allow custom fan-table writes when the BIOS actually advertises mode 255 or 224
-                    let (custom_code, encoding) = if has_255 {
-                        (255, detect_fan_encoding(&tables))
-                    } else if has_224 {
-                        (224, detect_fan_encoding(&tables))
-                    } else {
-                        (255, FanTableEncoding::Unsupported)
-                    };
+                    let (custom_code, encoding) = resolve_custom_fan_config(&tables);
                     gz_caps.custom_mode_code = custom_code;
                     let curve = FanCurve::from_bios_rows(&tables, custom_code as u16);
                     (tables, encoding, custom_code, curve)
@@ -440,52 +472,103 @@ impl HardwareController {
         let custom_code = self.custom_mode_code.load(Ordering::Relaxed);
         let limits = limits_to_apply.to_vec();
         self.with_wmi(move |wmi| {
-            let has_other = wmi
+            let other_path = wmi
                 .first_instance_path(power_limits::CLASS_OTHER_METHOD)
-                .is_ok();
+                .ok();
             let mut applied_limits = Vec::new();
             // Gen 8+ laptops: FanFullSpeed (0x04020000) via LENOVO_OTHER_METHOD requires Custom mode;
             // only switch Power Mode when LENOVO_OTHER_METHOD actually exists so Gen 6/7 models are not disrupted.
-            if enabled && has_other {
-                if let Ok(gz) = GameZone::open(wmi) {
-                    if gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) != Some(PowerMode::Custom)
-                    {
-                        gz.set_power_mode(PowerMode::Custom, custom_code)?;
-                        std::thread::sleep(std::time::Duration::from_millis(150));
+            if let Some(other_path) = other_path {
+                if enabled {
+                    let prev_mode = GameZone::open(wmi)
+                        .ok()
+                        .and_then(|gz| gz.get_power_mode().ok())
+                        .and_then(|(_, m)| m);
+                    let mut switched_to_custom = false;
+                    let mut saved_prev_limits: Vec<(PowerLimitSpec, u32)> = Vec::new();
+                    for (spec, _) in &limits {
+                        let masked_id = spec.id & 0xFFFF_00FF;
+                        if let Ok(cur) = power_limits::get_feature_value(wmi, &other_path, masked_id)
+                            .or_else(|_| power_limits::get_feature_value(wmi, &other_path, spec.id))
+                        {
+                            if cur >= spec.min && cur <= spec.max {
+                                saved_prev_limits.push((spec.clone(), cur));
+                            }
+                        }
                     }
-                }
-                for (spec, val) in &limits {
-                    if let Ok(actual) = power_limits::set_power_limit(wmi, spec, *val) {
-                        applied_limits.push((spec.id, actual));
+
+                    if prev_mode != Some(PowerMode::Custom) {
+                        if let Ok(gz) = GameZone::open(wmi) {
+                            gz.set_power_mode(PowerMode::Custom, custom_code)?;
+                            switched_to_custom = true;
+                            std::thread::sleep(Duration::from_millis(150));
+                        }
                     }
+                    for (spec, val) in &limits {
+                        if let Ok(actual) = power_limits::set_power_limit(wmi, spec, *val) {
+                            applied_limits.push((spec.id, actual));
+                        }
+                    }
+                    if let Err(err) = power_limits::set_fan_full_speed_other(wmi, true) {
+                        // Roll back limits & prior Power Mode instead of falling through to Gen 6/7 SetFanCooling.
+                        for (spec, prev_val) in &saved_prev_limits {
+                            let _ = power_limits::set_power_limit(wmi, spec, *prev_val);
+                        }
+                        if switched_to_custom {
+                            if let Some(pm) = prev_mode {
+                                if let Ok(gz) = GameZone::open(wmi) {
+                                    let safe_mode =
+                                        safe_restore_power_mode(pm, telemetry::read_ac_online());
+                                    let _ = gz.set_power_mode(safe_mode, custom_code);
+                                }
+                            }
+                        }
+                        return Err(HardwareError::Wmi(err));
+                    }
+                    let final_mode = GameZone::open(wmi)
+                        .ok()
+                        .and_then(|gz| gz.get_power_mode().ok())
+                        .and_then(|(_, m)| m);
+                    let other_fs = Some(power_limits::get_fan_full_speed_other(wmi).unwrap_or(true));
+                    let actual = effective_fan_full_speed(final_mode, other_fs, false);
+                    return Ok(FanFullSpeedResult {
+                        full_speed: actual,
+                        power_mode: final_mode,
+                        applied_limits,
+                    });
                 }
-            }
-            if has_other && power_limits::set_fan_full_speed_other(wmi, enabled).is_ok() {
+
+                // Disable path on Gen 8+: do NOT fall through to Gen 6/7 SetFanCooling on error,
+                // and still attempt limit/mode restoration gated on live AC status.
+                let disable_res = power_limits::set_fan_full_speed_other(wmi, false);
                 let mut final_mode = GameZone::open(wmi)
                     .ok()
                     .and_then(|gz| gz.get_power_mode().ok())
                     .and_then(|(_, m)| m);
-                if !enabled {
-                    // Restore saved Custom-mode limits before leaving Custom mode so user presets aren't clobbered.
-                    if !limits.is_empty() && final_mode == Some(PowerMode::Custom) {
-                        for (spec, val) in &limits {
-                            if let Ok(actual) = power_limits::set_power_limit(wmi, spec, *val) {
-                                applied_limits.push((spec.id, actual));
-                            }
-                        }
-                    }
-                    // Also release GameZone FanCooling boost if it was active
-                    if let Ok(gz) = GameZone::open(wmi) {
-                        let _ = gz.set_fan_full_speed(false);
-                        if let Some(prev_mode) = restore_mode_on_disable {
-                            if gz.set_power_mode(prev_mode, custom_code).is_ok() {
-                                std::thread::sleep(std::time::Duration::from_millis(100));
-                                final_mode = gz.get_power_mode().ok().and_then(|(_, m)| m);
-                            }
+                // Restore saved Custom-mode limits before leaving Custom mode so user presets aren't clobbered.
+                if !limits.is_empty() && final_mode == Some(PowerMode::Custom) {
+                    for (spec, val) in &limits {
+                        if let Ok(actual) = power_limits::set_power_limit(wmi, spec, *val) {
+                            applied_limits.push((spec.id, actual));
                         }
                     }
                 }
-                let other_fs = Some(power_limits::get_fan_full_speed_other(wmi).unwrap_or(enabled));
+                // Also release GameZone FanCooling boost if it was active
+                if let Ok(gz) = GameZone::open(wmi) {
+                    let _ = gz.set_fan_full_speed(false);
+                    if let Some(prev_mode) = restore_mode_on_disable {
+                        let safe_mode =
+                            safe_restore_power_mode(prev_mode, telemetry::read_ac_online());
+                        if gz.set_power_mode(safe_mode, custom_code).is_ok() {
+                            std::thread::sleep(Duration::from_millis(100));
+                            final_mode = gz.get_power_mode().ok().and_then(|(_, m)| m);
+                        }
+                    }
+                }
+                if let Err(err) = disable_res {
+                    return Err(HardwareError::Wmi(err));
+                }
+                let other_fs = Some(power_limits::get_fan_full_speed_other(wmi).unwrap_or(false));
                 let actual = effective_fan_full_speed(final_mode, other_fs, false);
                 return Ok(FanFullSpeedResult {
                     full_speed: actual,
@@ -493,7 +576,8 @@ impl HardwareController {
                     applied_limits,
                 });
             }
-            // Fallback for Gen 6/7 BIOSes using GameZone SetFanCooling directly
+
+            // Fallback strictly for Gen 6/7 BIOSes without LENOVO_OTHER_METHOD
             let gz = GameZone::open(wmi)?;
             gz.set_fan_full_speed(enabled)?;
             let actual = gz.get_fan_cooling_status().unwrap_or(enabled);
@@ -564,20 +648,38 @@ impl HardwareController {
         let curve = curve.clone();
         let ladder = *bios_ladder;
         self.with_wmi(move |wmi| {
-            let effective_encoding = if encoding == FanTableEncoding::Unsupported {
-                fan::read_fan_table_data(wmi)
-                    .map(|rows| detect_fan_encoding(&rows))
-                    .unwrap_or(FanTableEncoding::Unsupported)
-            } else {
-                encoding
-            };
+            let (effective_custom_code, effective_encoding) =
+                if encoding == FanTableEncoding::Unsupported {
+                    fan::read_fan_table_data(wmi)
+                        .map(|rows| resolve_custom_fan_config(&rows))
+                        .unwrap_or((custom_code, FanTableEncoding::Unsupported))
+                } else {
+                    (custom_code, encoding)
+                };
+            if effective_encoding == FanTableEncoding::Unsupported {
+                return Err(FanError::Validation(
+                    tr(
+                        "BIOS does not expose supported custom fan tables (mode 255/224 missing or unsupported).",
+                        "BIOS-ul nu expune tabele personalizate de ventilatoare suportate (modul 255/224 lipsă sau nesuportat).",
+                    )
+                    .to_string(),
+                )
+                .into());
+            }
             let gz = GameZone::open(wmi)?;
             if gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) != Some(PowerMode::Custom) {
-                gz.set_power_mode(PowerMode::Custom, custom_code)?;
-                std::thread::sleep(std::time::Duration::from_millis(150));
+                gz.set_power_mode(PowerMode::Custom, effective_custom_code)?;
+                std::thread::sleep(Duration::from_millis(150));
             }
-            // Match LenovoLegionToolkit GodModeControllerV2: make sure FanFullSpeed is off before writing FanTable
-            let _ = power_limits::set_fan_full_speed_other(wmi, false);
+            // Match LenovoLegionToolkit GodModeControllerV2: make sure FanFullSpeed & cooling boost
+            // are off before writing FanTable.
+            if wmi
+                .first_instance_path(power_limits::CLASS_OTHER_METHOD)
+                .is_ok()
+            {
+                let _ = power_limits::set_fan_full_speed_other(wmi, false);
+            }
+            let _ = gz.set_fan_full_speed(false);
             fan::apply_fan_curve_with_encoding(wmi, &curve, &ladder, effective_encoding)?;
             Ok(())
         })
@@ -585,7 +687,10 @@ impl HardwareController {
 
     pub fn set_power_limit(&self, spec: &PowerLimitSpec, value: u32) -> Result<u32, HardwareError> {
         if !telemetry::read_ac_online() {
-            return Err(HardwareError::RequiresAc("Limitele Custom Mode"));
+            return Err(HardwareError::RequiresAc(tr(
+                "Custom Mode limits",
+                "Limitele Custom Mode",
+            )));
         }
         let custom_code = self.custom_mode_code.load(Ordering::Relaxed);
         let spec = spec.clone();
@@ -593,6 +698,7 @@ impl HardwareController {
             let gz = GameZone::open(wmi)?;
             if gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) != Some(PowerMode::Custom) {
                 gz.set_power_mode(PowerMode::Custom, custom_code)?;
+                std::thread::sleep(Duration::from_millis(150));
             }
             let applied = power_limits::set_power_limit(wmi, &spec, value)?;
             Ok(applied)
@@ -611,7 +717,10 @@ impl HardwareController {
         fan_full_speed: Option<bool>,
     ) -> Result<CustomProfileApplyResult, HardwareError> {
         if !telemetry::read_ac_online() {
-            return Err(HardwareError::RequiresAc("Profilul Custom Mode"));
+            return Err(HardwareError::RequiresAc(tr(
+                "Custom Mode profile",
+                "Profilul Custom Mode",
+            )));
         }
         let custom_code = self.custom_mode_code.load(Ordering::Relaxed);
         let encoding = decode_fan_encoding(self.fan_encoding.load(Ordering::Relaxed));
@@ -620,10 +729,22 @@ impl HardwareController {
         let ladder = *bios_ladder;
 
         self.with_wmi(move |wmi| {
+            let has_other = wmi
+                .first_instance_path(power_limits::CLASS_OTHER_METHOD)
+                .is_ok();
+            let (effective_custom_code, effective_encoding) =
+                if encoding == FanTableEncoding::Unsupported && curve.is_some() {
+                    fan::read_fan_table_data(wmi)
+                        .map(|rows| resolve_custom_fan_config(&rows))
+                        .unwrap_or((custom_code, FanTableEncoding::Unsupported))
+                } else {
+                    (custom_code, encoding)
+                };
+
             let gz = GameZone::open(wmi)?;
             if gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) != Some(PowerMode::Custom) {
-                gz.set_power_mode(PowerMode::Custom, custom_code)?;
-                std::thread::sleep(std::time::Duration::from_millis(150));
+                gz.set_power_mode(PowerMode::Custom, effective_custom_code)?;
+                std::thread::sleep(Duration::from_millis(150));
             }
 
             let mut applied_limits = Vec::with_capacity(limits.len());
@@ -633,7 +754,8 @@ impl HardwareController {
                     Ok(actual) => applied_limits.push((spec.id, actual)),
                     Err(err) => {
                         if power_limits::is_gpu_capability_id(spec.id) {
-                            warnings.push(format!("{} (dGPU inactiv): {}", spec.name, err));
+                            let label = tr("dGPU inactive", "dGPU inactiv");
+                            warnings.push(format!("{} ({label}): {}", spec.name, err));
                         } else {
                             warnings.push(format!("{}: {}", spec.name, err));
                         }
@@ -641,40 +763,61 @@ impl HardwareController {
                 }
             }
 
-            let effective_encoding = if encoding == FanTableEncoding::Unsupported && curve.is_some() {
-                fan::read_fan_table_data(wmi)
-                    .map(|rows| detect_fan_encoding(&rows))
-                    .unwrap_or(FanTableEncoding::Unsupported)
-            } else {
-                encoding
+            let clear_full_speed = |warnings: &mut Vec<String>| -> Option<bool> {
+                if has_other {
+                    match power_limits::set_fan_full_speed_other(wmi, false) {
+                        Ok(()) => {
+                            let _ = gz.set_fan_full_speed(false);
+                            Some(false)
+                        }
+                        Err(err) => {
+                            let prefix = tr("Fan Full Speed (disable)", "Fan Full Speed (oprire)");
+                            warnings.push(format!("{prefix}: {err}"));
+                            None
+                        }
+                    }
+                } else {
+                    match gz.set_fan_full_speed(false) {
+                        Ok(()) => Some(false),
+                        Err(err) => {
+                            let prefix = tr("Fan Full Speed (disable)", "Fan Full Speed (oprire)");
+                            warnings.push(format!("{prefix}: {err}"));
+                            None
+                        }
+                    }
+                }
             };
 
+            let curve_label = tr("Fan curve", "Curbă ventilatoare");
             let mut final_full_speed = None;
             if let Some(fs) = fan_full_speed {
                 if fs {
-                    if let Err(err) = power_limits::set_fan_full_speed_other(wmi, true) {
+                    let enable_res = if has_other {
+                        power_limits::set_fan_full_speed_other(wmi, true)
+                    } else {
+                        gz.set_fan_full_speed(true)
+                    };
+                    if let Err(err) = enable_res {
                         warnings.push(format!("Fan Full Speed: {err}"));
                     } else {
                         final_full_speed = Some(true);
                     }
                 } else {
-                    let _ = power_limits::set_fan_full_speed_other(wmi, false);
-                    final_full_speed = Some(false);
+                    final_full_speed = clear_full_speed(&mut warnings);
                     if let Some(ref c) = curve {
                         if let Err(err) =
                             fan::apply_fan_curve_with_encoding(wmi, c, &ladder, effective_encoding)
                         {
-                            warnings.push(format!("Curbă ventilatoare: {err}"));
+                            warnings.push(format!("{curve_label}: {err}"));
                         }
                     }
                 }
             } else if let Some(ref c) = curve {
-                let _ = power_limits::set_fan_full_speed_other(wmi, false);
-                final_full_speed = Some(false);
+                final_full_speed = clear_full_speed(&mut warnings);
                 if let Err(err) =
                     fan::apply_fan_curve_with_encoding(wmi, c, &ladder, effective_encoding)
                 {
-                    warnings.push(format!("Curbă ventilatoare: {err}"));
+                    warnings.push(format!("{curve_label}: {err}"));
                 }
             }
 
@@ -1082,6 +1225,16 @@ pub fn build_probe_report() -> String {
     HardwareController::new().build_probe_report()
 }
 
+/// Computes the safe power mode to restore when leaving Full Speed or rolling back on error.
+/// Prevents restoring AC-only modes (`Performance` / `Custom`) while on battery (falls back to `Balanced`).
+pub fn safe_restore_power_mode(prev_mode: PowerMode, on_ac: bool) -> PowerMode {
+    if !on_ac && matches!(prev_mode, PowerMode::Performance | PowerMode::Custom) {
+        PowerMode::Balanced
+    } else {
+        prev_mode
+    }
+}
+
 /// Computes the effective live `fan_full_speed` state.
 /// On Gen 8+ Lenovo BIOSes, `LENOVO_OTHER_METHOD` (`0x04020000`) persists its last Custom-mode
 /// flag in NVRAM even after switching to Quiet / Balanced / Performance, where the EC ignores it.
@@ -1152,5 +1305,29 @@ mod tests {
             None,
             false
         ));
+    }
+
+    #[test]
+    fn safe_restore_power_mode_gates_ac_only_modes_on_dc() {
+        assert_eq!(
+            safe_restore_power_mode(PowerMode::Performance, true),
+            PowerMode::Performance
+        );
+        assert_eq!(
+            safe_restore_power_mode(PowerMode::Performance, false),
+            PowerMode::Balanced
+        );
+        assert_eq!(
+            safe_restore_power_mode(PowerMode::Custom, false),
+            PowerMode::Balanced
+        );
+        assert_eq!(
+            safe_restore_power_mode(PowerMode::Quiet, false),
+            PowerMode::Quiet
+        );
+        assert_eq!(
+            safe_restore_power_mode(PowerMode::Balanced, false),
+            PowerMode::Balanced
+        );
     }
 }

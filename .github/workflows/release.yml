@@ -39,28 +39,87 @@ jobs:
           $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$repoRoot=/src"
           cargo build --release --locked
 
-      - name: Verify embedded UAC manifest, build installer, and generate SHA-256 checksums
+      - name: Verify Inno AppId, embedded UAC manifest, build installer, and generate SHA-256 checksums
         id: package
         shell: pwsh
         run: |
+          $issMatch = Select-String -Path "installer\lenovo-control.iss" -Pattern '^\s*AppId=\{\{([0-9A-Fa-f-]+)\}\s*$' | Select-Object -First 1
+          $rsMatch = Select-String -Path "src\updater.rs" -Pattern 'INNO_APP_ID:\s*&str\s*=\s*"([0-9A-Fa-f-]+)"' | Select-Object -First 1
+          if ((-not $issMatch) -or (-not $rsMatch) -or ($issMatch.Matches[0].Groups[1].Value -ne $rsMatch.Matches[0].Groups[1].Value)) {
+            Write-Error "AppId in installer\lenovo-control.iss does not match INNO_APP_ID in src\updater.rs."
+            exit 1
+          }
+          Write-Host "Verified INNO_APP_ID matches installer\lenovo-control.iss."
+
           $exe = "target/release/lenovo-control.exe"
           if (-not (Test-Path $exe)) {
             Write-Error "Release binary not found at $exe"
             exit 1
           }
 
-          # Verify UAC requireAdministrator manifest and application identity are embedded
-          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exe))
-          $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
-          if ($ascii -notmatch 'requireAdministrator') {
-            Write-Error "Embedded UAC requireAdministrator manifest not found in $exe"
+          # Extract and strictly parse the PE RT_MANIFEST resource (type 24, ID 1) as XML
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class PeManifest {
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              static extern IntPtr LoadLibraryExW(string path, IntPtr hFile, uint flags);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              static extern bool FreeLibrary(IntPtr hModule);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              static extern IntPtr FindResourceW(IntPtr hModule, IntPtr lpName, IntPtr lpType);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              static extern uint SizeofResource(IntPtr hModule, IntPtr hResInfo);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              static extern IntPtr LoadResource(IntPtr hModule, IntPtr hResInfo);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              static extern IntPtr LockResource(IntPtr hResData);
+              public static byte[] ReadManifest(string exePath) {
+                  IntPtr mod = LoadLibraryExW(exePath, IntPtr.Zero, 0x22);
+                  if (mod == IntPtr.Zero) throw new InvalidOperationException("LoadLibraryExW failed: " + Marshal.GetLastWin32Error());
+                  try {
+                      IntPtr res = FindResourceW(mod, (IntPtr)1, (IntPtr)24);
+                      if (res == IntPtr.Zero) throw new InvalidOperationException("RT_MANIFEST (ID 1) not found");
+                      uint size = SizeofResource(mod, res);
+                      if (size == 0) throw new InvalidOperationException("RT_MANIFEST is empty");
+                      IntPtr loaded = LoadResource(mod, res);
+                      if (loaded == IntPtr.Zero) throw new InvalidOperationException("LoadResource failed");
+                      IntPtr ptr = LockResource(loaded);
+                      if (ptr == IntPtr.Zero) throw new InvalidOperationException("LockResource failed");
+                      byte[] data = new byte[size];
+                      Marshal.Copy(ptr, data, 0, (int)size);
+                      return data;
+                  } finally {
+                      FreeLibrary(mod);
+                  }
+              }
+          }
+          "@
+          $resolvedExe = (Resolve-Path $exe).Path
+          $manifestBytes = [PeManifest]::ReadManifest($resolvedExe)
+          $manifestText = [System.Text.Encoding]::UTF8.GetString($manifestBytes).TrimStart([char]0xFEFF)
+          [xml]$manifestXml = $manifestText
+          $ns = New-Object System.Xml.XmlNamespaceManager($manifestXml.NameTable)
+          $ns.AddNamespace("asmv1", "urn:schemas-microsoft-com:asm.v1")
+          $ns.AddNamespace("asmv3", "urn:schemas-microsoft-com:asm.v3")
+          $ns.AddNamespace("ws2016", "http://schemas.microsoft.com/SMI/2016/WindowsSettings")
+
+          $identity = $manifestXml.SelectSingleNode("/asmv1:assembly/asmv1:assemblyIdentity", $ns)
+          if ((-not $identity) -or ($identity.GetAttribute("name") -ne "LenovoControl.App")) {
+            Write-Error "Embedded RT_MANIFEST missing expected assemblyIdentity name='LenovoControl.App'"
             exit 1
           }
-          if ($ascii -notmatch 'LenovoControl\.App') {
-            Write-Error "Embedded LenovoControl.App manifest identity not found in $exe"
+          $execLevel = $manifestXml.SelectSingleNode("/asmv1:assembly/asmv3:trustInfo/asmv3:security/asmv3:requestedPrivileges/asmv3:requestedExecutionLevel", $ns)
+          if ((-not $execLevel) -or ($execLevel.GetAttribute("level") -ne "requireAdministrator") -or ($execLevel.GetAttribute("uiAccess") -ne "false")) {
+            Write-Error "Embedded RT_MANIFEST missing requestedExecutionLevel level='requireAdministrator' uiAccess='false'"
             exit 1
           }
-          Write-Host "Verified embedded UAC requireAdministrator manifest and LenovoControl.App identity."
+          $dpi = $manifestXml.SelectSingleNode("/asmv1:assembly/asmv3:application/asmv3:windowsSettings/ws2016:dpiAwareness", $ns)
+          if ((-not $dpi) -or ($dpi.InnerText.ToLowerInvariant() -notmatch '\bpermonitorv2\b')) {
+            Write-Error "Embedded RT_MANIFEST missing PerMonitorV2 dpiAwareness"
+            exit 1
+          }
+          Write-Host "Verified embedded RT_MANIFEST (LenovoControl.App, requireAdministrator, PerMonitorV2)."
 
           # Extract package version from Cargo.toml (works for both tags and workflow_dispatch)
           $cargoToml = Get-Content -Path "Cargo.toml" -Raw

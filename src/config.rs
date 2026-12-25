@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -149,6 +151,8 @@ pub struct UiSettings {
     #[serde(default)]
     pub start_minimized: bool,
     #[serde(default)]
+    pub tray_hint_shown: bool,
+    #[serde(default)]
     pub startup_power_mode: Option<PowerMode>,
     #[serde(default = "default_cool_shutdown_mins")]
     pub cool_shutdown_minutes: u64,
@@ -166,8 +170,17 @@ impl UiSettings {
         self.cool_shutdown_minutes.clamp(1, 60)
     }
 
-    /// Ensures every known `DashboardCardId` is present in `dashboard_cards` (backwards-compat with older config.toml).
+    /// Ensures every known `DashboardCardId` is present exactly once in `dashboard_cards`
+    /// (deduplicating repeated entries and maintaining backwards-compat with older config.toml).
     pub fn ensure_all_cards(&mut self) {
+        let mut deduped = Vec::with_capacity(DashboardCardId::ALL.len());
+        for slot in self.dashboard_cards.drain(..) {
+            if !deduped.iter().any(|existing: &DashboardCardSlot| existing.id == slot.id) {
+                deduped.push(slot);
+            }
+        }
+        self.dashboard_cards = deduped;
+
         if !self
             .dashboard_cards
             .iter()
@@ -310,6 +323,7 @@ impl Default for UiSettings {
             language: Language::default(),
             close_to_tray: true,
             start_minimized: false,
+            tray_hint_shown: false,
             startup_power_mode: None,
             cool_shutdown_minutes: default_cool_shutdown_mins(),
             dashboard_cards: default_dashboard_cards(),
@@ -360,6 +374,107 @@ impl Default for AppConfig {
             smart_fn_lock: true,
         }
     }
+}
+
+pub(crate) const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MIN_COOL_SHUTDOWN_MINUTES: u64 = 1;
+pub(crate) const MAX_COOL_SHUTDOWN_MINUTES: u64 = 60;
+pub(crate) const MIN_TELEMETRY_INTERVAL_MS: u64 = 250;
+pub(crate) const MAX_TELEMETRY_INTERVAL_MS: u64 = 60_000;
+pub(crate) const MIN_TRAY_TELEMETRY_INTERVAL_MS: u64 = 1_000;
+pub(crate) const MAX_TRAY_TELEMETRY_INTERVAL_MS: u64 = 300_000;
+pub(crate) const MAX_FAN_RPM: u16 = 10_000;
+pub(crate) const MAX_CUSTOM_PRESETS: usize = 64;
+pub(crate) const MAX_PRESET_NAME_CHARS: usize = 64;
+pub(crate) const MAX_POWER_LIMIT_ENTRIES: usize = 64;
+pub(crate) const MAX_KEYBOARD_BRIGHTNESS: u8 = 2;
+pub(crate) const MAX_REFRESH_RATE_HZ: u32 = 1_000;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static CONFIG_LOAD_CORRUPTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn sanitize_preset(mut preset: CustomPreset) -> Option<CustomPreset> {
+    let trimmed = preset.name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let capped: String = trimmed.chars().take(MAX_PRESET_NAME_CHARS).collect();
+    let final_name = capped.trim_end();
+    if final_name.is_empty() {
+        return None;
+    }
+    preset.name = final_name.to_string();
+    for rpm in &mut preset.fan_rpm {
+        *rpm = (*rpm).min(MAX_FAN_RPM);
+    }
+    let mut clean_limits = BTreeMap::new();
+    for (k, v) in preset.power_limits {
+        if clean_limits.len() >= MAX_POWER_LIMIT_ENTRIES {
+            break;
+        }
+        if CustomPreset::decode_limit_id(&k).is_some() {
+            clean_limits.insert(k, v);
+        }
+    }
+    preset.power_limits = clean_limits;
+    Some(preset)
+}
+
+pub(crate) fn sanitize_presets(presets: Vec<CustomPreset>) -> Vec<CustomPreset> {
+    let mut out: Vec<CustomPreset> = Vec::with_capacity(presets.len().min(MAX_CUSTOM_PRESETS));
+    for raw in presets {
+        let Some(preset) = sanitize_preset(raw) else {
+            continue;
+        };
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&preset.name))
+        {
+            *existing = preset;
+        } else if out.len() < MAX_CUSTOM_PRESETS {
+            out.push(preset);
+        }
+    }
+    out
+}
+
+fn sanitize_power_rule(rule: &mut PowerAutomationRule) {
+    if let Some(level) = rule.keyboard_brightness.as_mut() {
+        *level = (*level).min(MAX_KEYBOARD_BRIGHTNESS);
+    }
+    if rule
+        .refresh_rate_hz
+        .is_some_and(|hz| hz == 0 || hz > MAX_REFRESH_RATE_HZ)
+    {
+        rule.refresh_rate_hz = None;
+    }
+}
+
+pub(crate) fn sanitize_app_config(mut cfg: AppConfig) -> AppConfig {
+    cfg.ui.ensure_all_cards();
+    cfg.ui.cool_shutdown_minutes = cfg
+        .ui
+        .cool_shutdown_minutes
+        .clamp(MIN_COOL_SHUTDOWN_MINUTES, MAX_COOL_SHUTDOWN_MINUTES);
+    cfg.ui.telemetry_interval_ms = cfg
+        .ui
+        .telemetry_interval_ms
+        .clamp(MIN_TELEMETRY_INTERVAL_MS, MAX_TELEMETRY_INTERVAL_MS);
+    cfg.ui.tray_telemetry_interval_ms = cfg
+        .ui
+        .tray_telemetry_interval_ms
+        .clamp(MIN_TRAY_TELEMETRY_INTERVAL_MS, MAX_TRAY_TELEMETRY_INTERVAL_MS);
+    sanitize_power_rule(&mut cfg.automation.on_battery);
+    sanitize_power_rule(&mut cfg.automation.on_ac);
+    cfg.custom_presets = sanitize_presets(cfg.custom_presets);
+    cfg.active_preset = cfg.active_preset.and_then(|active| {
+        let trimmed = active.trim();
+        cfg.custom_presets
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(trimmed))
+            .map(|p| p.name.clone())
+    });
+    cfg
 }
 
 const REPARSE_POINT_ERR_MSG: &str =
@@ -452,6 +567,117 @@ pub fn reject_reparse_point(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Absolutizes relative paths via `std::env::current_dir()` before verifying that neither the
+/// target nor any existing ancestor directory is a symlink, junction, or unsupported reparse point.
+pub fn reject_reparse_point_abs(path: &std::path::Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("Empty path".to_string());
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("Could not resolve current directory: {e}"))?
+            .join(path)
+    };
+    reject_reparse_point(&abs).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn win32_err_to_io(err: windows::core::Error) -> std::io::Error {
+    use windows::Win32::Foundation::WIN32_ERROR;
+    match WIN32_ERROR::from_error(&err) {
+        Some(WIN32_ERROR(code)) => std::io::Error::from_raw_os_error(code as i32),
+        None => std::io::Error::other(err.to_string()),
+    }
+}
+
+/// Verifies on an already-opened handle that the target itself is not a disallowed reparse point,
+/// closing check-then-act races after [`reject_reparse_point`].
+#[cfg(windows)]
+pub(crate) fn verify_open_handle_not_reparse(file: &fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_TAG_INFO,
+    };
+
+    let handle = HANDLE(file.as_raw_handle());
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+        .map_err(win32_err_to_io)?;
+    }
+    if (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+        && !is_cloud_sync_reparse_tag(info.ReparseTag)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            REPARSE_POINT_ERR_MSG,
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn verify_open_handle_not_reparse(_file: &fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Opens an existing regular file for reading with `FILE_FLAG_OPEN_REPARSE_POINT` and verifies
+/// the opened handle directly against disallowed reparse points.
+pub(crate) fn open_guarded_read(path: &std::path::Path) -> std::io::Result<fs::File> {
+    reject_reparse_point(path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    let file = opts.open(path)?;
+    verify_open_handle_not_reparse(&file)?;
+    Ok(file)
+}
+
+pub(crate) fn read_guarded_to_string(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> std::io::Result<String> {
+    let file = open_guarded_read(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Path is not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("File exceeds maximum allowed size ({max_bytes} bytes)"),
+        ));
+    }
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    limited.read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("File exceeds maximum allowed size ({max_bytes} bytes)"),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "File is not valid UTF-8"))
+}
+
 pub(crate) fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
@@ -477,7 +703,7 @@ pub(crate) fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) 
                 PCWSTR(dst_w.as_ptr()),
                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
             )
-            .map_err(|e| std::io::Error::other(e.to_string()))
+            .map_err(win32_err_to_io)
         }
     }
     #[cfg(not(windows))]
@@ -486,26 +712,66 @@ pub(crate) fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) 
     }
 }
 
+fn backup_corrupt_config_at(path: &std::path::Path, raw: &str) {
+    let bak_path = path.with_file_name("config.toml.bak");
+    if reject_reparse_point(&bak_path).is_err() {
+        return;
+    }
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!("config.bak.{pid}.{nanos}.{seq}.tmp"));
+    if reject_reparse_point(&tmp_path).is_err() {
+        return;
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        verify_open_handle_not_reparse(&f)?;
+        f.write_all(raw.as_bytes())?;
+        f.sync_all()
+    })();
+    if write_res.is_ok() {
+        if atomic_replace_file(&tmp_path, &bak_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp_path);
+    }
+}
+
 /// One-time migration from the legacy `LOQControl` config path to `target`.
 ///
 /// Copies via atomic replace only when `target` does not yet exist and `legacy` exists, passes
-/// [`reject_reparse_point`], and deserializes cleanly as [`AppConfig`]. Never deletes or overwrites
-/// an existing file.
+/// [`reject_reparse_point`], is within [`MAX_CONFIG_BYTES`], and deserializes cleanly as
+/// [`AppConfig`]. Never deletes or overwrites an existing file.
 pub fn migrate_legacy_config_at(legacy: &std::path::Path, target: &std::path::Path) -> bool {
-    if target.exists() || !legacy.exists() {
-        return false;
-    }
     if reject_reparse_point(legacy).is_err() || reject_reparse_point(target).is_err() {
         return false;
     }
-    let Ok(raw) = fs::read_to_string(legacy) else {
+    if fs::symlink_metadata(target).is_ok() || fs::symlink_metadata(legacy).is_err() {
+        return false;
+    }
+    let Ok(raw) = read_guarded_to_string(legacy, MAX_CONFIG_BYTES) else {
         return false;
     };
-    let Ok(mut parsed) = toml::from_str::<AppConfig>(&raw) else {
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let Ok(parsed) = toml::from_str::<AppConfig>(clean) else {
         return false;
     };
-    parsed.ui.ensure_all_cards();
-    parsed.save_to_path(target).is_ok()
+    let sanitized = sanitize_app_config(parsed);
+    sanitized.save_to_path(target).is_ok()
 }
 
 impl AppConfig {
@@ -527,11 +793,8 @@ impl AppConfig {
                 tracing::info!("Migrated legacy LOQControl config.toml to LenovoControl");
             }
         }
-        match Self::load() {
-            Ok(mut cfg) => {
-                cfg.ui.ensure_all_cards();
-                cfg
-            }
+        match Self::config_path() {
+            Ok(path) => Self::load_or_default_from_path(&path),
             Err(err) => {
                 tracing::debug!("Using default config ({err})");
                 Self::default()
@@ -539,10 +802,44 @@ impl AppConfig {
         }
     }
 
+    fn load_or_default_from_path(path: &std::path::Path) -> Self {
+        match Self::load_from_path(path) {
+            Ok(cfg) => {
+                CONFIG_LOAD_CORRUPTED.store(false, Ordering::Relaxed);
+                cfg
+            }
+            Err(ConfigError::Deserialize(err)) => {
+                CONFIG_LOAD_CORRUPTED.store(true, Ordering::Relaxed);
+                tracing::warn!(
+                    "Failed to parse config.toml ({err}); backing up to config.toml.bak and using defaults"
+                );
+                if let Ok(raw) = read_guarded_to_string(path, MAX_CONFIG_BYTES) {
+                    backup_corrupt_config_at(path, &raw);
+                }
+                Self::default()
+            }
+            Err(ConfigError::Io(ref err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                CONFIG_LOAD_CORRUPTED.store(false, Ordering::Relaxed);
+                tracing::debug!("No existing config.toml found; using defaults");
+                Self::default()
+            }
+            Err(err) => {
+                tracing::warn!("Could not load config.toml ({err}); using defaults");
+                Self::default()
+            }
+        }
+    }
+
     pub fn load() -> Result<Self, ConfigError> {
         let path = Self::config_path()?;
-        let content = fs::read_to_string(&path)?;
-        Ok(toml::from_str(&content)?)
+        Self::load_from_path(&path)
+    }
+
+    fn load_from_path(path: &std::path::Path) -> Result<Self, ConfigError> {
+        let content = read_guarded_to_string(path, MAX_CONFIG_BYTES)?;
+        let clean = content.strip_prefix('\u{feff}').unwrap_or(&content);
+        let parsed: Self = toml::from_str(clean)?;
+        Ok(sanitize_app_config(parsed))
     }
 
     /// Inserts or updates a named Custom Mode preset (case-insensitive match) and marks it active.
@@ -601,14 +898,21 @@ impl AppConfig {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let tmp_path = path.with_file_name(format!("config.{pid}.{nanos}.tmp"));
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = path.with_file_name(format!("config.{pid}.{nanos}.{seq}.tmp"));
         reject_reparse_point(&tmp_path)?;
         {
             use std::io::Write;
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+                opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+            }
+            let mut f = opts.open(&tmp_path)?;
+            verify_open_handle_not_reparse(&f)?;
             f.write_all(serialized.as_bytes())?;
             f.sync_all()?;
         }
@@ -616,6 +920,7 @@ impl AppConfig {
             let _ = fs::remove_file(&tmp_path);
             return Err(ConfigError::Io(err));
         }
+        CONFIG_LOAD_CORRUPTED.store(false, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -800,5 +1105,129 @@ visible = true
         let parsed: DashboardCardSlot = toml::from_str(&raw).expect("deserialize dual bar slot");
         assert_eq!(parsed, dual);
         assert_eq!(parsed.bar_mode, CardGraphMode::Both);
+    }
+
+    #[test]
+    fn tray_hint_shown_defaults_false_and_roundtrips() {
+        assert!(!UiSettings::default().tray_hint_shown);
+        let parsed: AppConfig = toml::from_str("[ui]\nclose_to_tray = true\n").expect("legacy");
+        assert!(!parsed.ui.tray_hint_shown);
+        let mut updated = parsed;
+        updated.ui.tray_hint_shown = true;
+        let raw = toml::to_string_pretty(&updated).expect("serialize");
+        let reparsed: AppConfig = toml::from_str(&raw).expect("reparse");
+        assert!(reparsed.ui.tray_hint_shown);
+    }
+
+    #[test]
+    fn reject_reparse_point_abs_handles_relative_and_empty() {
+        assert!(reject_reparse_point_abs(std::path::Path::new("")).is_err());
+        assert!(reject_reparse_point_abs(std::path::Path::new("Cargo.toml")).is_ok());
+        assert!(reject_reparse_point_abs(std::path::Path::new(r"C:\")).is_ok());
+    }
+
+    #[test]
+    fn atomic_replace_preserves_win32_os_error_code() {
+        let dir = std::env::temp_dir().join(format!(
+            "lenovocontrol_win32err_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let missing = dir.join("does_not_exist.tmp");
+        let dst = dir.join("dst.toml");
+        let err = atomic_replace_file(&missing, &dst).expect_err("should fail");
+        #[cfg(windows)]
+        {
+            assert!(
+                err.raw_os_error().is_some(),
+                "expected raw_os_error to be preserved, got {err:?}"
+            );
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_strips_bom_sanitizes_bounds_dedups_cards_and_backs_up_corrupt() {
+        let dir = std::env::temp_dir().join(format!(
+            "lenovocontrol_load_guard_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+        let cfg_path = dir.join("config.toml");
+
+        let raw = "\u{feff}[ui]\ncool_shutdown_minutes = 999\ntelemetry_interval_ms = 10\ntray_telemetry_interval_ms = 50\n\
+[[ui.dashboard_cards]]\nid = \"Gpu\"\nvisible = false\n\
+[[ui.dashboard_cards]]\nid = \"Gpu\"\nvisible = true\n\
+[automation.on_battery]\nkeyboard_brightness = 9\nrefresh_rate_hz = 0\n";
+        fs::write(&cfg_path, raw).expect("write bom cfg");
+
+        let loaded = AppConfig::load_from_path(&cfg_path).expect("load bom cfg");
+        assert_eq!(loaded.ui.cool_shutdown_minutes, MAX_COOL_SHUTDOWN_MINUTES);
+        assert_eq!(loaded.ui.telemetry_interval_ms, MIN_TELEMETRY_INTERVAL_MS);
+        assert_eq!(
+            loaded.ui.tray_telemetry_interval_ms,
+            MIN_TRAY_TELEMETRY_INTERVAL_MS
+        );
+        assert_eq!(loaded.ui.dashboard_cards.len(), DashboardCardId::ALL.len());
+        let gpu = loaded
+            .ui
+            .dashboard_cards
+            .iter()
+            .find(|c| c.id == DashboardCardId::Gpu)
+            .expect("gpu card");
+        assert!(!gpu.visible);
+        assert_eq!(
+            loaded.automation.on_battery.keyboard_brightness,
+            Some(MAX_KEYBOARD_BRIGHTNESS)
+        );
+        assert_eq!(loaded.automation.on_battery.refresh_rate_hz, None);
+
+        // Corrupt TOML backs up to config.toml.bak and leaves original untouched
+        let corrupt = "not valid toml = [\n# keep user preset";
+        fs::write(&cfg_path, corrupt).expect("write corrupt");
+        let fallback = AppConfig::load_or_default_from_path(&cfg_path);
+        assert_eq!(fallback, AppConfig::default());
+        assert_eq!(fs::read_to_string(&cfg_path).expect("orig"), corrupt);
+        assert_eq!(
+            fs::read_to_string(dir.join("config.toml.bak")).expect("bak"),
+            corrupt
+        );
+
+        // Oversized config file is rejected
+        let huge = vec![b' '; (MAX_CONFIG_BYTES + 1) as usize];
+        fs::write(&cfg_path, huge).expect("write huge");
+        assert!(AppConfig::load_from_path(&cfg_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_legacy_handles_bom_sanitizes_and_rejects_oversized() {
+        let dir = std::env::temp_dir().join(format!(
+            "lenovocontrol_mig_guard_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+        let legacy = dir.join("legacy.toml");
+        let target = dir.join("target.toml");
+
+        fs::write(&legacy, vec![b' '; (MAX_CONFIG_BYTES + 1) as usize]).expect("write huge");
+        assert!(!migrate_legacy_config_at(&legacy, &target));
+        assert!(!target.exists());
+
+        fs::write(
+            &legacy,
+            "\u{feff}[ui]\ncool_shutdown_minutes = 0\ntelemetry_interval_ms = 999999\n",
+        )
+        .expect("write bom legacy");
+        assert!(migrate_legacy_config_at(&legacy, &target));
+        let migrated = AppConfig::load_from_path(&target).expect("load migrated");
+        assert_eq!(migrated.ui.cool_shutdown_minutes, MIN_COOL_SHUTDOWN_MINUTES);
+        assert_eq!(migrated.ui.telemetry_interval_ms, MAX_TELEMETRY_INTERVAL_MS);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
