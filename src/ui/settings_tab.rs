@@ -545,8 +545,8 @@ fn render_startup_card(
             );
             ui.label(
                 RichText::new(tr(
-                    "Elevated Task Scheduler (no UAC prompt) — choose Disabled, Normal Window, or Minimized to Tray",
-                    "Task Scheduler elevat (fără UAC pop-up) — poți alege Dezactivat, Fereastră Normală sau Minimizat în Tray",
+                    "Elevated Task Scheduler (no UAC prompt), synced with Task Manager → Startup apps",
+                    "Task Scheduler elevat (fără UAC pop-up), sincronizat cu Task Manager → Startup apps",
                 ))
                 .size(11.0)
                 .color(TEXT_MUTED),
@@ -570,8 +570,6 @@ fn render_startup_card(
                             let resp = segmented_button(ui, mode.label(), selected, accent)
                                 .on_disabled_hover_text(admin_required_tip());
                             if hw.is_elevated && resp.clicked() && !selected {
-                                config.ui.start_minimized = mode == AutostartMode::Minimized;
-                                changed = true;
                                 actions.push(SettingsUiAction::SetAutostartMode(mode));
                             }
                         }

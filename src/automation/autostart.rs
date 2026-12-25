@@ -12,6 +12,12 @@ use crate::i18n::tr;
 
 const TASK_NAME: &str = r"\LenovoControl_AutoStart";
 const TASK_NAME_LEGACY: &str = r"\LOQControl_AutoStart";
+const RUN_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+const STARTUP_APPROVED_RUN_SUBKEY: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+const RUN_VALUE_NAME: &str = "LenovoControl";
+const RUN_VALUE_NAME_LEGACY: &str = "LOQControl";
+const STARTUP_APPROVED_ENABLED: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
@@ -614,12 +620,258 @@ impl AutostartMode {
     }
 }
 
+struct RegKeyGuard(windows::Win32::System::Registry::HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::System::Registry::RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+/// Decodes Windows Explorer's `StartupApproved\Run` binary flag:
+/// an even first byte (`0x02`, `0x06`, ...) means enabled; an odd first byte
+/// (`0x01`, `0x03`, ...) means disabled in Task Manager -> Startup apps.
+pub fn decode_startup_approved_enabled(bytes: &[u8]) -> Option<bool> {
+    bytes.first().map(|b| (b & 1) == 0)
+}
+
+/// Combines the Task Scheduler mode with Task Manager's `StartupApproved\Run` flag.
+pub fn resolve_effective_autostart_mode(
+    task_mode: AutostartMode,
+    startup_approved_enabled: Option<bool>,
+) -> AutostartMode {
+    if startup_approved_enabled == Some(false) {
+        AutostartMode::Disabled
+    } else {
+        task_mode
+    }
+}
+
+/// Builds the `HKCU\...\Run` command line shown in Task Manager -> Startup apps.
+pub fn build_run_command(exe_path: &str, minimized: bool) -> String {
+    if minimized {
+        format!("\"{exe_path}\" --from-autostart --minimized")
+    } else {
+        format!("\"{exe_path}\" --from-autostart")
+    }
+}
+
+fn read_startup_approved_enabled() -> Option<bool> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_BINARY,
+        REG_VALUE_TYPE,
+    };
+
+    let subkey_w = to_wide_null(std::ffi::OsStr::new(STARTUP_APPROVED_RUN_SUBKEY));
+    let val_w = to_wide_null(std::ffi::OsStr::new(RUN_VALUE_NAME));
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        ) != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let _guard = RegKeyGuard(hkey);
+        let mut val_type = REG_VALUE_TYPE::default();
+        let mut buf = [0u8; 32];
+        let mut len = buf.len() as u32;
+        if RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        ) != ERROR_SUCCESS
+            || val_type != REG_BINARY
+            || len == 0
+        {
+            return None;
+        }
+        decode_startup_approved_enabled(&buf[..(len as usize).min(buf.len())])
+    }
+}
+
+/// Returns `true` when the user has explicitly disabled `LenovoControl` inside
+/// Task Manager -> Startup apps (`StartupApproved\Run`).
+pub fn is_startup_approved_disabled() -> bool {
+    read_startup_approved_enabled() == Some(false)
+}
+
+fn has_task_manager_run_entry() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    };
+
+    let subkey_w = to_wide_null(std::ffi::OsStr::new(RUN_SUBKEY));
+    let val_w = to_wide_null(std::ffi::OsStr::new(RUN_VALUE_NAME));
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        ) != ERROR_SUCCESS
+        {
+            return false;
+        }
+        let _guard = RegKeyGuard(hkey);
+        let mut len = 0u32;
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            None,
+            None,
+            Some(&mut len),
+        ) == ERROR_SUCCESS
+    }
+}
+
+fn write_task_manager_run_entry(
+    exe_path: &str,
+    minimized: bool,
+    force_enable: bool,
+) -> Result<(), AutostartError> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+
+    let run_subkey_w = to_wide_null(std::ffi::OsStr::new(RUN_SUBKEY));
+    let val_w = to_wide_null(std::ffi::OsStr::new(RUN_VALUE_NAME));
+    let legacy_w = to_wide_null(std::ffi::OsStr::new(RUN_VALUE_NAME_LEGACY));
+    let cmd_w = to_wide_null(std::ffi::OsStr::new(&build_run_command(exe_path, minimized)));
+    let cmd_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(cmd_w.as_ptr().cast(), cmd_w.len() * 2) };
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        let rc = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(run_subkey_w.as_ptr()),
+            0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        );
+        if rc != ERROR_SUCCESS {
+            return Err(AutostartError::Registry(format!(
+                "RegCreateKeyExW(Run) failed: {}",
+                rc.0
+            )));
+        }
+        let _guard = RegKeyGuard(hkey);
+        let rc = RegSetValueExW(hkey, PCWSTR(val_w.as_ptr()), 0, REG_SZ, Some(cmd_bytes));
+        if rc != ERROR_SUCCESS {
+            return Err(AutostartError::Registry(format!(
+                "RegSetValueExW(Run) failed: {}",
+                rc.0
+            )));
+        }
+        let _ = RegDeleteValueW(hkey, PCWSTR(legacy_w.as_ptr()));
+    }
+
+    // Preserve an existing Task Manager disabled state during background migration,
+    // while explicitly re-enabling when the user selects Normal/Minimized in Settings.
+    if force_enable || read_startup_approved_enabled().is_none() {
+        let approved_subkey_w = to_wide_null(std::ffi::OsStr::new(STARTUP_APPROVED_RUN_SUBKEY));
+        unsafe {
+            let mut hkey = HKEY::default();
+            let rc = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(approved_subkey_w.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            );
+            if rc != ERROR_SUCCESS {
+                return Err(AutostartError::Registry(format!(
+                    "RegCreateKeyExW(StartupApproved) failed: {}",
+                    rc.0
+                )));
+            }
+            let _guard = RegKeyGuard(hkey);
+            let rc = RegSetValueExW(
+                hkey,
+                PCWSTR(val_w.as_ptr()),
+                0,
+                REG_BINARY,
+                Some(&STARTUP_APPROVED_ENABLED),
+            );
+            if rc != ERROR_SUCCESS {
+                return Err(AutostartError::Registry(format!(
+                    "RegSetValueExW(StartupApproved) failed: {}",
+                    rc.0
+                )));
+            }
+            let _ = RegDeleteValueW(hkey, PCWSTR(legacy_w.as_ptr()));
+        }
+    }
+    Ok(())
+}
+
+fn remove_task_manager_run_entry() {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegDeleteValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+    };
+
+    for subkey in [RUN_SUBKEY, STARTUP_APPROVED_RUN_SUBKEY] {
+        let subkey_w = to_wide_null(std::ffi::OsStr::new(subkey));
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            ) == ERROR_SUCCESS
+            {
+                let _guard = RegKeyGuard(hkey);
+                for name in [RUN_VALUE_NAME, RUN_VALUE_NAME_LEGACY] {
+                    let val_w = to_wide_null(std::ffi::OsStr::new(name));
+                    let _ = RegDeleteValueW(hkey, PCWSTR(val_w.as_ptr()));
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum AutostartError {
     #[error("Could not determine executable path: {0}")]
     ExePath(#[from] std::io::Error),
     #[error("schtasks failed: {0}")]
     Schtasks(String),
+    #[error("Registry update failed: {0}")]
+    Registry(String),
 }
 
 pub fn is_autostart_enabled() -> bool {
@@ -708,14 +960,18 @@ pub fn parse_autostart_mode_from_xml(xml: &str) -> AutostartMode {
 }
 
 pub fn current_autostart_mode() -> AutostartMode {
-    match query_task_xml() {
+    let task_mode = match query_task_xml() {
         TaskQueryResult::Found(xml) => parse_autostart_mode_from_xml(&xml),
         TaskQueryResult::NotFound => AutostartMode::Disabled,
         TaskQueryResult::Error(err) => {
             tracing::warn!("Could not query autostart task {TASK_NAME}: {err}");
             AutostartMode::Disabled
         }
+    };
+    if task_mode == AutostartMode::Disabled {
+        return AutostartMode::Disabled;
     }
+    resolve_effective_autostart_mode(task_mode, read_startup_approved_enabled())
 }
 
 fn xml_escape(input: &str) -> String {
@@ -739,9 +995,9 @@ fn xml_escape(input: &str) -> String {
 pub fn build_task_xml_for_user(exe_path: &str, minimized: bool, user_id: Option<&str>) -> String {
     let escaped_exe = xml_escape(exe_path);
     let args_tag = if minimized {
-        "\r\n      <Arguments>--minimized</Arguments>"
+        "\r\n      <Arguments>--from-autostart --minimized</Arguments>"
     } else {
-        ""
+        "\r\n      <Arguments>--from-autostart</Arguments>"
     };
     let trigger_user_tag = user_id
         .map(str::trim)
@@ -860,19 +1116,40 @@ pub fn upgrade_legacy_task_if_needed() {
     let Some(xml) = current_xml else {
         return;
     };
-    if xml.contains("<DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>")
-        || xml.contains("<StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>")
-    {
+    let needs_battery_upgrade = xml
+        .contains("<DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>")
+        || xml.contains("<StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>");
+    let needs_sync_flag = extract_xml_tag_body(xml, "Arguments")
+        .is_none_or(|args| !args.split_whitespace().any(|tok| tok == "--from-autostart"));
+    let needs_run_entry = !has_task_manager_run_entry();
+
+    if needs_battery_upgrade || needs_sync_flag {
         let mode = parse_autostart_mode_from_xml(xml);
-        if let Err(err) = set_autostart_mode(mode) {
+        if let Err(err) = set_autostart_mode_inner(mode, false) {
             tracing::warn!("Could not upgrade legacy autostart task: {err}");
         } else {
-            tracing::info!("Upgraded \\LenovoControl_AutoStart task XML (battery-safe, mode={mode:?})");
+            tracing::info!(
+                "Upgraded \\LenovoControl_AutoStart task XML (battery-safe + Task Manager sync, mode={mode:?})"
+            );
+        }
+    } else if needs_run_entry {
+        let mode = parse_autostart_mode_from_xml(xml);
+        if let Ok(exe) = std::env::current_exe() {
+            if let Err(err) = write_task_manager_run_entry(
+                &exe.to_string_lossy(),
+                mode == AutostartMode::Minimized,
+                false,
+            ) {
+                tracing::warn!("Could not register Task Manager startup entry: {err}");
+            }
         }
     }
 }
 
-pub fn set_autostart_mode(mode: AutostartMode) -> Result<(), AutostartError> {
+fn set_autostart_mode_inner(
+    mode: AutostartMode,
+    force_enable_registry: bool,
+) -> Result<(), AutostartError> {
     let schtasks = system32_exe("schtasks.exe");
     match mode {
         AutostartMode::Disabled => {
@@ -885,6 +1162,7 @@ pub fn set_autostart_mode(mode: AutostartMode) -> Result<(), AutostartError> {
                 .args(["/Delete", "/TN", TASK_NAME_LEGACY, "/F"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
+            remove_task_manager_run_entry();
             if !output.status.success() {
                 match query_task_xml() {
                     TaskQueryResult::NotFound => {}
@@ -897,7 +1175,9 @@ pub fn set_autostart_mode(mode: AutostartMode) -> Result<(), AutostartError> {
         }
         AutostartMode::Normal | AutostartMode::Minimized => {
             let exe = std::env::current_exe()?;
-            let xml = build_task_xml(&exe.to_string_lossy(), mode == AutostartMode::Minimized);
+            let exe_str = exe.to_string_lossy();
+            let minimized = mode == AutostartMode::Minimized;
+            let xml = build_task_xml(&exe_str, minimized);
 
             let stage_dir = secure_xml_staging_dir();
             let mut admin_sd = AdminOnlySecurityDescriptor::build()?;
@@ -933,9 +1213,14 @@ pub fn set_autostart_mode(mode: AutostartMode) -> Result<(), AutostartError> {
                 let stderr = decode_schtasks_output(&output.stderr);
                 return Err(AutostartError::Schtasks(stderr.trim().to_string()));
             }
+            write_task_manager_run_entry(&exe_str, minimized, force_enable_registry)?;
         }
     }
     Ok(())
+}
+
+pub fn set_autostart_mode(mode: AutostartMode) -> Result<(), AutostartError> {
+    set_autostart_mode_inner(mode, true)
 }
 
 #[cfg(test)]
@@ -945,12 +1230,13 @@ mod tests {
     #[test]
     fn builds_and_parses_battery_safe_task_xml() {
         let min_xml = build_task_xml_for_user(r"C:\Apps\lenovo-control.exe", true, None);
-        assert!(min_xml.contains("<Arguments>--minimized</Arguments>"));
+        assert!(min_xml.contains("<Arguments>--from-autostart --minimized</Arguments>"));
         assert!(min_xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
         assert!(min_xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
         assert_eq!(parse_autostart_mode_from_xml(&min_xml), AutostartMode::Minimized);
 
         let norm_xml = build_task_xml_for_user(r"C:\Apps\lenovo-control.exe", false, None);
+        assert!(norm_xml.contains("<Arguments>--from-autostart</Arguments>"));
         assert!(!norm_xml.contains("--minimized"));
         assert_eq!(parse_autostart_mode_from_xml(&norm_xml), AutostartMode::Normal);
 
@@ -1053,5 +1339,40 @@ mod tests {
         let (owner_ok, dacl_ok) = verify_sd_owner_and_admin_dacl(sd.as_psd());
         assert!(owner_ok, "owner should be SYSTEM or Administrators");
         assert!(dacl_ok, "DACL should be protected SYSTEM/Administrators-only");
+    }
+
+    #[test]
+    fn startup_approved_and_run_command_sync_helpers() {
+        assert_eq!(decode_startup_approved_enabled(&[]), None);
+        assert_eq!(decode_startup_approved_enabled(&[0x02, 0, 0, 0]), Some(true));
+        assert_eq!(decode_startup_approved_enabled(&[0x06, 0, 0, 0]), Some(true));
+        assert_eq!(decode_startup_approved_enabled(&[0x03, 0, 0, 0]), Some(false));
+        assert_eq!(decode_startup_approved_enabled(&[0x01, 0, 0, 0]), Some(false));
+
+        assert_eq!(
+            resolve_effective_autostart_mode(AutostartMode::Minimized, Some(false)),
+            AutostartMode::Disabled
+        );
+        assert_eq!(
+            resolve_effective_autostart_mode(AutostartMode::Normal, Some(true)),
+            AutostartMode::Normal
+        );
+        assert_eq!(
+            resolve_effective_autostart_mode(AutostartMode::Minimized, None),
+            AutostartMode::Minimized
+        );
+        assert_eq!(
+            resolve_effective_autostart_mode(AutostartMode::Disabled, Some(true)),
+            AutostartMode::Disabled
+        );
+
+        assert_eq!(
+            build_run_command(r"C:\Apps\lenovo-control.exe", true),
+            r#""C:\Apps\lenovo-control.exe" --from-autostart --minimized"#
+        );
+        assert_eq!(
+            build_run_command(r"C:\Apps\lenovo-control.exe", false),
+            r#""C:\Apps\lenovo-control.exe" --from-autostart"#
+        );
     }
 }

@@ -2986,11 +2986,11 @@ impl eframe::App for LenovoControlApp {
                     }
                     if resp.clicked() {
                         self.tab = tab;
-                        if tab == Tab::Settings
-                            && !self.services_state.loaded
-                            && !self.services_state.loading
-                        {
-                            self.request_async_services(ctx);
+                        if tab == Tab::Settings {
+                            self.autostart_mode = autostart::current_autostart_mode();
+                            if !self.services_state.loaded && !self.services_state.loading {
+                                self.request_async_services(ctx);
+                            }
                         }
                     }
                     ui.add_space(2.0);
@@ -4589,11 +4589,11 @@ impl eframe::App for LenovoControlApp {
             });
             if let Some(t) = switch_tab {
                 self.tab = t;
-                if t == Tab::Settings
-                    && !self.services_state.loaded
-                    && !self.services_state.loading
-                {
-                    self.request_async_services(ctx);
+                if t == Tab::Settings {
+                    self.autostart_mode = autostart::current_autostart_mode();
+                    if !self.services_state.loaded && !self.services_state.loading {
+                        self.request_async_services(ctx);
+                    }
                 }
             }
             if trigger_refresh {

@@ -259,6 +259,13 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let is_probe = args.iter().any(|a| a == "--probe");
     let start_minimized = args.iter().any(|a| a == "--minimized");
+    let from_autostart = args.iter().any(|a| a == "--from-autostart");
+
+    // Respect Task Manager -> Startup apps "Disabled" toggle on scheduled logon launches
+    // while keeping manual launches unrestricted.
+    if from_autostart && lenovo_control::automation::autostart::is_startup_approved_disabled() {
+        return Ok(());
+    }
 
     if !is_probe {
         std::panic::set_hook(Box::new(|info| {

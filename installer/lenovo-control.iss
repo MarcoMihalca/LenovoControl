@@ -160,6 +160,13 @@ begin
     if a standard user approves UAC with a different administrator account's credentials,
     (userappdata) resolves to that administrator's %APPDATA% profile rather than the original
     user's profile. Show the target path explicitly so the user can confirm before deletion. }
+  if CurUninstallStep = usUninstall then
+  begin
+    RegDeleteValue(HKCU, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'LenovoControl');
+    RegDeleteValue(HKCU, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'LOQControl');
+    RegDeleteValue(HKCU, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', 'LenovoControl');
+    RegDeleteValue(HKCU, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', 'LOQControl');
+  end;
   if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then
   begin
     NewDataDir := ExpandConstant('{userappdata}\lenovocontrol');
