@@ -49,10 +49,13 @@ use crate::tray::{
 };
 use crate::ui::automation_tab::{render_automation_tab, AutomationUiAction};
 use crate::ui::battery_tab::{render_battery_tab, BatteryUiAction};
-use crate::ui::custom_limits::{render_custom_mode_editor, PowerLimitUiAction};
+use crate::ui::custom_limits::{
+    count_dirty_limits, render_custom_limits_view, render_custom_mode_footer_bar,
+    render_custom_mode_header, render_custom_profiles_view, CustomModeSection, PowerLimitUiAction,
+};
 use crate::ui::dashboard::{render_dashboard, DashboardAction};
 use crate::ui::fans::{
-    cool_shutdown_context_menu, render_fans_tab, CoolShutdownMenuChoice, FanUiAction,
+    cool_shutdown_context_menu, render_fans_content, CoolShutdownMenuChoice, FanUiAction,
 };
 use crate::ui::hardware_tab::{render_hardware_tab, HardwareUiAction};
 use crate::ui::icons::{draw_icon, paint_icon, IconKind};
@@ -264,7 +267,7 @@ pub struct LenovoControlApp {
     full_speed_saved_custom_limits: Vec<(PowerLimitSpec, u32)>,
     diagnostic_text: String,
     pending_gpu_reboot_mode: Option<GpuWorkingMode>,
-    show_custom_editor: bool,
+    custom_mode_section: CustomModeSection,
     customize_dashboard: bool,
     show_specs_modal: bool,
     prev_any_modal: bool,
@@ -385,6 +388,7 @@ impl LenovoControlApp {
         );
         let smart_fn_lock =
             smart_fn_lock::spawn_smart_fn_lock(config.smart_fn_lock, Arc::clone(&stop_flag));
+        ai_engine.set_custom_mode_enabled(config.ai_engine_custom_mode);
         window_visible.store(!start_minimized, Ordering::SeqCst);
         let (tray_tx, tray_rx) = unbounded();
         let (tray_cmd_tx, tray_cmd_rx) = unbounded();
@@ -692,7 +696,7 @@ impl LenovoControlApp {
             full_speed_saved_custom_limits: Vec::new(),
             diagnostic_text: String::new(),
             pending_gpu_reboot_mode: None,
-            show_custom_editor: false,
+            custom_mode_section: CustomModeSection::default(),
             customize_dashboard: false,
             show_specs_modal: false,
             prev_any_modal: false,
@@ -758,14 +762,6 @@ impl LenovoControlApp {
         self.viewed_fan_mode = mode;
         *self.shared_power_mode.write() = Some(mode);
         self.ai_engine.notify_state_changed();
-    }
-
-    fn is_custom_editor_dirty(&self) -> bool {
-        self.last_applied_custom_limits.iter().any(|(id, applied)| {
-            self.draft_limits
-                .get(id)
-                .is_some_and(|draft| draft != applied)
-        })
     }
 
     fn update_last_applied_limit(&mut self, id: u32, actual: u32) {
@@ -1304,7 +1300,12 @@ impl LenovoControlApp {
     /// restores the user's saved Custom limits + previous Power Mode when disabling.
     fn toggle_fan_full_speed(&mut self, enabled: bool) {
         if enabled {
-            let cur_mode = self.snap.gamezone_state.power_mode;
+            let cur_mode = self
+                .hw
+                .get_power_mode_live()
+                .ok()
+                .flatten()
+                .or(self.snap.gamezone_state.power_mode);
             let non_custom_mode = match cur_mode {
                 Some(m @ (PowerMode::Quiet | PowerMode::Balanced | PowerMode::Performance)) => {
                     Some(m)
@@ -1338,6 +1339,8 @@ impl LenovoControlApp {
                 }
                 _ => (Vec::new(), Vec::new()),
             };
+            let missing_bios_limits =
+                non_custom_mode.is_some() && has_other && limits_to_apply.is_empty();
 
             match self
                 .hw
@@ -1358,6 +1361,37 @@ impl LenovoControlApp {
                             if res.power_mode == Some(PowerMode::Custom) {
                                 self.full_speed_prev_mode = Some(prev);
                                 self.full_speed_saved_custom_limits = saved_custom;
+                                if !res.failed_limits.is_empty() {
+                                    let list = res.failed_limits.join(", ");
+                                    let msg = if is_ro() {
+                                        format!(
+                                            "Full Speed pornit în Custom temporar, dar nu s-au putut aplica limitele {}: {list}.",
+                                            prev.label()
+                                        )
+                                    } else {
+                                        format!(
+                                            "Full Speed enabled in temporary Custom Mode, but failed to apply {} limits: {list}.",
+                                            prev.label()
+                                        )
+                                    };
+                                    self.notify(msg, true);
+                                    return;
+                                }
+                                if missing_bios_limits {
+                                    let msg = if is_ro() {
+                                        format!(
+                                            "Full Speed pornit în Custom temporar, dar valorile BIOS implicite pentru {} lipsesc (limitele Custom anterioare pot rămâne active).",
+                                            prev.label()
+                                        )
+                                    } else {
+                                        format!(
+                                            "Full Speed enabled in temporary Custom Mode, but BIOS defaults for {} were unavailable (previous Custom limits may remain active).",
+                                            prev.label()
+                                        )
+                                    };
+                                    self.notify(msg, true);
+                                    return;
+                                }
                                 let msg = if is_ro() {
                                     format!(
                                         "Full Speed pornit: mod Custom temporar cu limitele {} păstrate (revin automat la oprire).",
@@ -1421,12 +1455,28 @@ impl LenovoControlApp {
                     }
                     if let Some(prev) = restore_mode {
                         if res.power_mode == Some(prev) {
-                            let msg = if is_ro() {
-                                format!("Full Speed oprit — revenire la modul {}", prev.label())
+                            if !res.failed_limits.is_empty() {
+                                let list = res.failed_limits.join(", ");
+                                let msg = if is_ro() {
+                                    format!(
+                                        "Full Speed oprit — revenire la {}, dar limitele Custom nu s-au restaurat complet: {list}.",
+                                        prev.label()
+                                    )
+                                } else {
+                                    format!(
+                                        "Full Speed disabled — restored {} mode, but some Custom limits could not be restored: {list}.",
+                                        prev.label()
+                                    )
+                                };
+                                self.notify(msg, true);
                             } else {
-                                format!("Full Speed disabled — restored {} mode", prev.label())
-                            };
-                            self.notify(msg, false);
+                                let msg = if is_ro() {
+                                    format!("Full Speed oprit — revenire la modul {}", prev.label())
+                                } else {
+                                    format!("Full Speed disabled — restored {} mode", prev.label())
+                                };
+                                self.notify(msg, false);
+                            }
                             return;
                         }
                     }
@@ -1539,7 +1589,15 @@ impl LenovoControlApp {
             }
         }
         let is_custom = self.snap.gamezone_state.power_mode == Some(PowerMode::Custom);
-        if is_custom || self.last_applied_custom_limits.is_empty() {
+        if self.full_speed_prev_mode.is_some()
+            && (!is_custom || !self.snap.gamezone_state.fan_full_speed)
+        {
+            self.full_speed_prev_mode = None;
+            self.full_speed_saved_custom_limits.clear();
+        }
+        if (is_custom && self.full_speed_prev_mode.is_none())
+            || self.last_applied_custom_limits.is_empty()
+        {
             self.last_applied_custom_limits = self
                 .snap
                 .power_limits
@@ -2693,9 +2751,7 @@ impl eframe::App for LenovoControlApp {
 
         // Compute modal state before rendering background panels so Tab focus stays contained
         // inside any open modal and returns to the triggering control on close.
-        let any_modal_open = self.pending_gpu_reboot_mode.is_some()
-            || self.show_custom_editor
-            || self.show_specs_modal;
+        let any_modal_open = self.pending_gpu_reboot_mode.is_some() || self.show_specs_modal;
         if any_modal_open && !self.prev_any_modal {
             self.last_modal_trigger_id = ctx.memory(|m| m.focused());
             self.modal_needs_initial_focus = true;
@@ -2894,7 +2950,12 @@ impl eframe::App for LenovoControlApp {
 
                 let nav_items = [
                     (Tab::Dashboard, IconKind::Dashboard, "Dashboard", "Ctrl+1"),
-                    (Tab::Fans, IconKind::Fan, tr("Fans", "Ventilatoare"), "Ctrl+2"),
+                    (
+                        Tab::Fans,
+                        IconKind::Sliders,
+                        tr("Custom Mode", "Mod Custom"),
+                        "Ctrl+2",
+                    ),
                     (
                         Tab::Battery,
                         IconKind::Battery,
@@ -3702,7 +3763,8 @@ impl eframe::App for LenovoControlApp {
                                         self.notify(msg, false);
                                     }
                                     DashboardAction::OpenCustomEditor => {
-                                        self.show_custom_editor = true;
+                                        self.tab = Tab::Fans;
+                                        self.custom_mode_section = CustomModeSection::Limits;
                                     }
                                     DashboardAction::SetFullSpeed(v) => {
                                         self.toggle_fan_full_speed(v);
@@ -3859,122 +3921,331 @@ impl eframe::App for LenovoControlApp {
                         }
 
                         Tab::Fans => {
-                            let mut actions = Vec::new();
-                            let cool_active = self.cool_shutdown_state.read().is_some();
-                            render_fans_tab(
+                            let mut limit_actions = Vec::new();
+                            let dirty_count =
+                                count_dirty_limits(&self.snap.power_limits, &self.draft_limits);
+                            let fan_curve_dirty =
+                                self.fan_curve.rpm_points != self.snap.active_fan_curve.rpm_points;
+                            render_custom_mode_header(
                                 ui,
                                 &self.snap,
-                                &tel_snapshot,
-                                &mut self.viewed_fan_mode,
-                                &mut self.fan_curve,
                                 &self.config,
-                                &mut self.new_preset_name,
-                                cool_active,
-                                &mut actions,
+                                live_on_ac,
+                                self.full_speed_prev_mode,
+                                &mut self.custom_mode_section,
+                                dirty_count,
+                                fan_curve_dirty,
+                                &mut limit_actions,
                             );
-                            for act in actions {
-                                match act {
-                                    FanUiAction::ToggleCoolShutdown => {
-                                        if self.cool_shutdown_state.read().is_some() {
-                                            self.stop_cool_shutdown();
-                                        } else {
-                                            let mins = self.config.ui.cool_shutdown_minutes_clamped();
-                                            self.trigger_cool_shutdown_for(mins);
+
+                            match self.custom_mode_section {
+                                CustomModeSection::Limits => {
+                                    render_custom_limits_view(
+                                        ui,
+                                        &self.snap,
+                                        &self.config,
+                                        live_on_ac,
+                                        self.full_speed_prev_mode,
+                                        &mut self.draft_limits,
+                                    );
+                                }
+                                CustomModeSection::FanCurve => {
+                                    let mut actions = Vec::new();
+                                    let cool_active = self.cool_shutdown_state.read().is_some();
+                                    render_fans_content(
+                                        ui,
+                                        &self.snap,
+                                        &tel_snapshot,
+                                        &mut self.viewed_fan_mode,
+                                        &mut self.fan_curve,
+                                        &self.config,
+                                        &mut self.new_preset_name,
+                                        cool_active,
+                                        true,
+                                        &mut actions,
+                                    );
+                                    for act in actions {
+                                        match act {
+                                            FanUiAction::ToggleCoolShutdown => {
+                                                if self.cool_shutdown_state.read().is_some() {
+                                                    self.stop_cool_shutdown();
+                                                } else {
+                                                    let mins = self
+                                                        .config
+                                                        .ui
+                                                        .cool_shutdown_minutes_clamped();
+                                                    self.trigger_cool_shutdown_for(mins);
+                                                }
+                                            }
+                                            FanUiAction::SetCoolShutdownMinutes(m) => {
+                                                self.set_cool_shutdown_minutes(m);
+                                            }
+                                            FanUiAction::StartCoolShutdownMinutes(m) => {
+                                                self.trigger_cool_shutdown_for(m);
+                                            }
+                                            FanUiAction::SetFullSpeed(v) => {
+                                                self.toggle_fan_full_speed(v);
+                                            }
+                                            FanUiAction::SetFanCoolingBoost(v) => {
+                                                match self.hw.set_fan_cooling_boost(v) {
+                                                    Ok(actual) => {
+                                                        self.snap.gamezone_state.fan_cooling_boost =
+                                                            actual;
+                                                        self.notify(
+                                                            if actual {
+                                                                tr(
+                                                                    "Max Boost (BIOS) enabled",
+                                                                    "Max Boost (BIOS) pornit",
+                                                                )
+                                                            } else {
+                                                                tr(
+                                                                    "Max Boost (BIOS) disabled",
+                                                                    "Max Boost (BIOS) oprit",
+                                                                )
+                                                            },
+                                                            false,
+                                                        );
+                                                    }
+                                                    Err(e) => {
+                                                        let friendly =
+                                                            friendly_hw_error(&e.to_string());
+                                                        let msg = if is_ro() {
+                                                            format!("Eroare Max Boost: {friendly}")
+                                                        } else {
+                                                            format!("Max Boost error: {friendly}")
+                                                        };
+                                                        self.notify(msg, true);
+                                                    }
+                                                }
+                                            }
+                                            FanUiAction::ApplyCurve(curve) => {
+                                                let ladder = self.snap.bios_default_curve.rpm_points;
+                                                match self
+                                                    .hw
+                                                    .apply_custom_fan_curve(&curve, &ladder)
+                                                {
+                                                    Ok(()) => {
+                                                        self.on_mode_transitioned(
+                                                            PowerMode::Custom,
+                                                            false,
+                                                        );
+                                                        self.snap.active_fan_curve = curve;
+                                                        self.notify(
+                                                            tr(
+                                                                "Fan curve applied in Custom Mode.",
+                                                                "Curba de ventilatoare a fost aplicată în Custom Mode.",
+                                                            ),
+                                                            false,
+                                                        );
+                                                    }
+                                                    Err(e) => {
+                                                        let friendly =
+                                                            friendly_hw_error(&e.to_string());
+                                                        let msg = if is_ro() {
+                                                            format!(
+                                                                "Eroare aplicare curbă: {friendly}"
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "Fan curve apply error: {friendly}"
+                                                            )
+                                                        };
+                                                        self.notify(msg, true);
+                                                    }
+                                                }
+                                            }
+                                            FanUiAction::OpenCustomLimitsEditor => {
+                                                self.custom_mode_section =
+                                                    CustomModeSection::Limits;
+                                            }
+                                            FanUiAction::LoadBiosModePreset(mode) => {
+                                                self.load_bios_mode_into_custom(mode, true);
+                                            }
+                                            FanUiAction::LoadSavedPreset { name } => {
+                                                self.load_saved_custom_preset(&name, false);
+                                            }
+                                            FanUiAction::SavePreset { name, rpm } => {
+                                                self.save_current_custom_preset(name, rpm);
+                                            }
+                                            FanUiAction::DeleteSavedPreset { name } => {
+                                                self.delete_saved_custom_preset(&name);
+                                            }
+                                            FanUiAction::ResetToBiosDefault => {
+                                                self.fan_curve =
+                                                    self.snap.bios_default_curve.clone();
+                                                let ladder = self.snap.bios_default_curve.rpm_points;
+                                                match self
+                                                    .hw
+                                                    .apply_custom_fan_curve(&self.fan_curve, &ladder)
+                                                {
+                                                    Ok(()) => {
+                                                        self.on_mode_transitioned(
+                                                            PowerMode::Custom,
+                                                            false,
+                                                        );
+                                                        self.snap.active_fan_curve =
+                                                            self.fan_curve.clone();
+                                                        self.notify(
+                                                            tr(
+                                                                "Fan curve reset to BIOS defaults.",
+                                                                "Curba a fost resetată la valorile implicite BIOS.",
+                                                            ),
+                                                            false,
+                                                        );
+                                                    }
+                                                    Err(e) => {
+                                                        let friendly =
+                                                            friendly_hw_error(&e.to_string());
+                                                        let msg = if is_ro() {
+                                                            format!("Reset UI OK (WMI: {friendly})")
+                                                        } else {
+                                                            format!("UI reset OK (WMI: {friendly})")
+                                                        };
+                                                        self.notify(msg, true);
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
-                                    FanUiAction::SetCoolShutdownMinutes(m) => {
-                                        self.set_cool_shutdown_minutes(m);
-                                    }
-                                    FanUiAction::StartCoolShutdownMinutes(m) => {
-                                        self.trigger_cool_shutdown_for(m);
-                                    }
-                                    FanUiAction::SetFullSpeed(v) => {
+                                }
+                                CustomModeSection::Profiles => {
+                                    render_custom_profiles_view(
+                                        ui,
+                                        &self.snap,
+                                        &self.config,
+                                        live_on_ac,
+                                        &mut self.new_preset_name,
+                                        &mut limit_actions,
+                                    );
+                                }
+                            }
+
+                            if matches!(
+                                self.custom_mode_section,
+                                CustomModeSection::Limits | CustomModeSection::FanCurve
+                            ) {
+                                ui.add_space(10.0);
+                                let fan_curve_dirty = self.fan_curve.rpm_points
+                                    != self.snap.active_fan_curve.rpm_points;
+                                render_custom_mode_footer_bar(
+                                    ui,
+                                    &self.snap,
+                                    &self.config,
+                                    live_on_ac,
+                                    self.full_speed_prev_mode,
+                                    &self.draft_limits,
+                                    dirty_count,
+                                    fan_curve_dirty,
+                                    &mut limit_actions,
+                                );
+                            }
+
+                            for act in limit_actions {
+                                match act {
+                                    PowerLimitUiAction::SetFullSpeed(v) => {
                                         self.toggle_fan_full_speed(v);
                                     }
-                                    FanUiAction::SetFanCoolingBoost(v) => {
-                                        match self.hw.set_fan_cooling_boost(v) {
-                                            Ok(actual) => {
-                                                self.snap.gamezone_state.fan_cooling_boost = actual;
-                                                self.notify(
-                                                    if actual {
-                                                        tr(
-                                                            "Max Boost (BIOS) enabled",
-                                                            "Max Boost (BIOS) pornit",
-                                                        )
-                                                    } else {
-                                                        tr(
-                                                            "Max Boost (BIOS) disabled",
-                                                            "Max Boost (BIOS) oprit",
-                                                        )
-                                                    },
-                                                    false,
-                                                );
-                                            }
-                                            Err(e) => {
-                                                let friendly = friendly_hw_error(&e.to_string());
-                                                let msg = if is_ro() {
-                                                    format!("Eroare Max Boost: {friendly}")
-                                                } else {
-                                                    format!("Max Boost error: {friendly}")
-                                                };
-                                                self.notify(msg, true);
-                                            }
-                                        }
+                                    PowerLimitUiAction::SetAiMode(enabled) => {
+                                        self.config.ai_engine_custom_mode = enabled;
+                                        self.ai_engine.set_custom_mode_enabled(enabled);
+                                        let _ = self.config.save();
+                                        self.notify(
+                                            if enabled {
+                                                tr(
+                                                    "Custom Mode AI Mode ON — power & thermal limits are managed dynamically (greyed out).",
+                                                    "AI Mode în Custom Mode PORNIT — limitele de putere și temperatură sunt gestionate dinamic (dezactivate).",
+                                                )
+                                            } else {
+                                                tr(
+                                                    "Custom Mode AI Mode OFF — manual power & thermal limits unlocked.",
+                                                    "AI Mode în Custom Mode OPRIT — limitele manuale de putere și temperatură au fost deblocate.",
+                                                )
+                                            },
+                                            false,
+                                        );
                                     }
-                                    FanUiAction::ApplyCurve(curve) => {
-                                        let ladder = self.snap.bios_default_curve.rpm_points;
-                                        match self.hw.apply_custom_fan_curve(&curve, &ladder) {
-                                            Ok(()) => {
-                                                self.on_mode_transitioned(PowerMode::Custom, false);
-                                                self.snap.active_fan_curve = curve;
-                                                self.notify(
-                                                    tr(
-                                                        "Fan curve applied in Custom Mode.",
-                                                        "Curba de ventilatoare a fost aplicată în Custom Mode.",
-                                                    ),
-                                                    false,
-                                                );
-                                            }
-                                            Err(e) => {
-                                                let friendly = friendly_hw_error(&e.to_string());
-                                                let msg = if is_ro() {
-                                                    format!("Eroare aplicare curbă: {friendly}")
-                                                } else {
-                                                    format!("Fan curve apply error: {friendly}")
-                                                };
-                                                self.notify(msg, true);
+                                    PowerLimitUiAction::OpenFanCurve => {
+                                        self.viewed_fan_mode = PowerMode::Custom;
+                                        self.custom_mode_section = CustomModeSection::FanCurve;
+                                    }
+                                    PowerLimitUiAction::DiscardDrafts => {
+                                        let ai_custom_on = self.snap.gamezone_caps.ai_mode_supported
+                                            && self.config.ai_engine_custom_mode;
+                                        if !ai_custom_on {
+                                            for spec in &self.snap.power_limits {
+                                                self.draft_limits
+                                                    .insert(spec.id, spec.current_value);
                                             }
                                         }
+                                        self.fan_curve.rpm_points =
+                                            self.snap.active_fan_curve.rpm_points;
+                                        self.notify(
+                                            tr(
+                                                "Unsaved changes discarded.",
+                                                "Modificările nesalvate au fost anulate.",
+                                            ),
+                                            false,
+                                        );
                                     }
-                                    FanUiAction::OpenCustomLimitsEditor => {
-                                        self.show_custom_editor = true;
+                                    PowerLimitUiAction::LoadBiosModePreset(mode) => {
+                                        self.load_bios_mode_into_custom(mode, false);
+                                        self.custom_mode_section = CustomModeSection::Limits;
                                     }
-                                    FanUiAction::LoadBiosModePreset(mode) => {
-                                        self.load_bios_mode_into_custom(mode, true);
+                                    PowerLimitUiAction::LoadSavedPreset { name, apply_now } => {
+                                        self.load_saved_custom_preset(&name, apply_now);
+                                        if !apply_now {
+                                            self.custom_mode_section = CustomModeSection::Limits;
+                                        }
                                     }
-                                    FanUiAction::LoadSavedPreset { name } => {
-                                        self.load_saved_custom_preset(&name, false);
-                                    }
-                                    FanUiAction::SavePreset { name, rpm } => {
+                                    PowerLimitUiAction::SaveCurrentPreset { name } => {
+                                        let rpm = self.fan_curve.rpm_points;
                                         self.save_current_custom_preset(name, rpm);
                                     }
-                                    FanUiAction::DeleteSavedPreset { name } => {
+                                    PowerLimitUiAction::DeleteSavedPreset { name } => {
                                         self.delete_saved_custom_preset(&name);
                                     }
-                                    FanUiAction::ResetToBiosDefault => {
-                                        self.fan_curve = self.snap.bios_default_curve.clone();
-                                        let ladder = self.snap.bios_default_curve.rpm_points;
-                                        match self
-                                            .hw
-                                            .apply_custom_fan_curve(&self.fan_curve, &ladder)
+                                    PowerLimitUiAction::ExportSelectedPreset { name } => {
+                                        if let Some(preset) = self
+                                            .config
+                                            .custom_presets
+                                            .iter()
+                                            .find(|p| p.name.eq_ignore_ascii_case(&name))
+                                            .cloned()
                                         {
-                                            Ok(()) => {
-                                                self.on_mode_transitioned(PowerMode::Custom, false);
-                                                self.snap.active_fan_curve = self.fan_curve.clone();
+                                            let stem = config_io::sanitize_filename_stem(
+                                                &preset.name,
+                                                "profile",
+                                            );
+                                            self.export_profiles_dialog(
+                                                &[preset],
+                                                &format!("{stem}.toml"),
+                                            );
+                                        }
+                                    }
+                                    PowerLimitUiAction::ImportPresets => {
+                                        self.import_profiles_dialog();
+                                    }
+                                    PowerLimitUiAction::ApplyLimit { spec, value } => {
+                                        match self.hw.set_power_limit(&spec, value) {
+                                            Ok(applied) => {
+                                                self.on_mode_transitioned(
+                                                    PowerMode::Custom,
+                                                    self.snap.gamezone_state.fan_full_speed,
+                                                );
+                                                if let Some(s) = self
+                                                    .snap
+                                                    .power_limits
+                                                    .iter_mut()
+                                                    .find(|s| s.id == spec.id)
+                                                {
+                                                    s.current_value = applied;
+                                                }
+                                                self.draft_limits.insert(spec.id, applied);
+                                                self.update_last_applied_limit(spec.id, applied);
                                                 self.notify(
-                                                    tr(
-                                                        "Fan curve reset to BIOS defaults.",
-                                                        "Curba a fost resetată la valorile implicite BIOS.",
+                                                    format!(
+                                                        "{} → {}{}",
+                                                        spec.name, applied, spec.unit
                                                     ),
                                                     false,
                                                 );
@@ -3982,13 +4253,26 @@ impl eframe::App for LenovoControlApp {
                                             Err(e) => {
                                                 let friendly = friendly_hw_error(&e.to_string());
                                                 let msg = if is_ro() {
-                                                    format!("Reset UI OK (WMI: {friendly})")
+                                                    format!("Eroare limită: {friendly}")
                                                 } else {
-                                                    format!("UI reset OK (WMI: {friendly})")
+                                                    format!("Limit error: {friendly}")
                                                 };
                                                 self.notify(msg, true);
                                             }
                                         }
+                                    }
+                                    PowerLimitUiAction::ApplyChanges { limits, apply_fans } => {
+                                        self.apply_custom_profile_batch(limits, apply_fans, None);
+                                    }
+                                    PowerLimitUiAction::ResetDefaults => {
+                                        let batch: Vec<(PowerLimitSpec, u32)> = self
+                                            .snap
+                                            .power_limits
+                                            .iter()
+                                            .map(|s| (s.clone(), s.default_value))
+                                            .collect();
+                                        self.config.active_preset = None;
+                                        self.apply_custom_profile_batch(batch, false, None);
                                     }
                                 }
                             }
@@ -4542,25 +4826,19 @@ impl eframe::App for LenovoControlApp {
             });
 
         // Escape closes any open modal dialog (unless a text input currently holds keyboard focus)
-        if (self.pending_gpu_reboot_mode.is_some()
-            || self.show_custom_editor
-            || self.show_specs_modal)
+        if (self.pending_gpu_reboot_mode.is_some() || self.show_specs_modal)
             && !ctx.wants_keyboard_input()
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
         {
             if self.pending_gpu_reboot_mode.is_some() {
                 self.pending_gpu_reboot_mode = None;
-            } else if self.show_custom_editor {
-                self.show_custom_editor = false;
             } else if self.show_specs_modal {
                 self.show_specs_modal = false;
                 self.reveal_serial = false;
             }
         }
 
-        let any_modal_open = self.pending_gpu_reboot_mode.is_some()
-            || self.show_custom_editor
-            || self.show_specs_modal;
+        let any_modal_open = self.pending_gpu_reboot_mode.is_some() || self.show_specs_modal;
 
         // Global desktop shortcuts when no modal or text field owns focus (Ctrl+1..6, F5)
         if !any_modal_open && !ctx.wants_keyboard_input() {
@@ -4639,13 +4917,10 @@ impl eframe::App for LenovoControlApp {
                     if any_modal_open
                         && scrim_resp.clicked()
                         && self.pending_gpu_reboot_mode.is_none()
+                        && self.show_specs_modal
                     {
-                        if self.show_specs_modal {
-                            self.show_specs_modal = false;
-                            self.reveal_serial = false;
-                        } else if self.show_custom_editor && !self.is_custom_editor_dirty() {
-                            self.show_custom_editor = false;
-                        }
+                        self.show_specs_modal = false;
+                        self.reveal_serial = false;
                     }
                 });
         }
@@ -4747,136 +5022,6 @@ impl eframe::App for LenovoControlApp {
                         }
                     });
                 });
-        }
-
-        // Full Custom Mode Editor modal (opened from Dashboard Custom tile "Editează" or Fans Custom view)
-        if self.show_custom_editor {
-            let mut open = self.show_custom_editor;
-            let mut actions = Vec::new();
-            let modal_sz = clamped_modal_size(screen_size, 720.0, 565.0, 520.0, 380.0);
-
-            egui::Window::new(tr(
-                "Custom Mode Setup — Power Limits & Profiles",
-                "Configurare Mod Custom — Limite Putere & Profiluri",
-            ))
-                .id(egui::Id::new("lenovo_custom_mode_modal"))
-                .order(egui::Order::Foreground)
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .constrain(true)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .fixed_size(modal_sz)
-                .show(ctx, |ui| {
-                    if self.modal_needs_initial_focus {
-                        ctx.memory_mut(|m| {
-                            if let Some(prev) = m.focused() {
-                                m.surrender_focus(prev);
-                            }
-                        });
-                        self.modal_needs_initial_focus = false;
-                    }
-                    render_custom_mode_editor(
-                        ui,
-                        &self.snap,
-                        &self.config,
-                        live_on_ac,
-                        &mut self.draft_limits,
-                        &mut self.new_preset_name,
-                        &mut actions,
-                    );
-                });
-
-            self.show_custom_editor = open;
-            for act in actions {
-                match act {
-                    PowerLimitUiAction::SetFullSpeed(v) => {
-                        self.toggle_fan_full_speed(v);
-                    }
-                    PowerLimitUiAction::OpenFanCurve => {
-                        self.show_custom_editor = false;
-                        self.viewed_fan_mode = PowerMode::Custom;
-                        self.tab = Tab::Fans;
-                    }
-                    PowerLimitUiAction::LoadBiosModePreset(mode) => {
-                        self.load_bios_mode_into_custom(mode, false);
-                    }
-                    PowerLimitUiAction::LoadSavedPreset { name, apply_now } => {
-                        self.load_saved_custom_preset(&name, apply_now);
-                    }
-                    PowerLimitUiAction::SaveCurrentPreset { name } => {
-                        let rpm = self.fan_curve.rpm_points;
-                        self.save_current_custom_preset(name, rpm);
-                    }
-                    PowerLimitUiAction::DeleteSavedPreset { name } => {
-                        self.delete_saved_custom_preset(&name);
-                    }
-                    PowerLimitUiAction::ExportSelectedPreset { name } => {
-                        if let Some(preset) = self
-                            .config
-                            .custom_presets
-                            .iter()
-                            .find(|p| p.name.eq_ignore_ascii_case(&name))
-                            .cloned()
-                        {
-                            let stem = config_io::sanitize_filename_stem(&preset.name, "profile");
-                            self.export_profiles_dialog(&[preset], &format!("{stem}.toml"));
-                        }
-                    }
-                    PowerLimitUiAction::ImportPresets => {
-                        self.import_profiles_dialog();
-                    }
-                    PowerLimitUiAction::ApplyLimit { spec, value } => {
-                        match self.hw.set_power_limit(&spec, value) {
-                            Ok(applied) => {
-                                self.on_mode_transitioned(
-                                    PowerMode::Custom,
-                                    self.snap.gamezone_state.fan_full_speed,
-                                );
-                                if let Some(s) = self
-                                    .snap
-                                    .power_limits
-                                    .iter_mut()
-                                    .find(|s| s.id == spec.id)
-                                {
-                                    s.current_value = applied;
-                                }
-                                self.draft_limits.insert(spec.id, applied);
-                                self.update_last_applied_limit(spec.id, applied);
-                                self.notify(
-                                    format!("{} → {}{}", spec.name, applied, spec.unit),
-                                    false,
-                                );
-                            }
-                            Err(e) => {
-                                let friendly = friendly_hw_error(&e.to_string());
-                                let msg = if is_ro() {
-                                    format!("Eroare limită: {friendly}")
-                                } else {
-                                    format!("Limit error: {friendly}")
-                                };
-                                self.notify(msg, true);
-                            }
-                        }
-                    }
-                    PowerLimitUiAction::ApplyAll(batch) => {
-                        self.apply_custom_profile_batch(batch, false, None);
-                    }
-                    PowerLimitUiAction::ApplyFullProfile(batch) => {
-                        self.apply_custom_profile_batch(batch, true, None);
-                    }
-                    PowerLimitUiAction::ResetDefaults => {
-                        let batch: Vec<(PowerLimitSpec, u32)> = self
-                            .snap
-                            .power_limits
-                            .iter()
-                            .map(|s| (s.clone(), s.default_value))
-                            .collect();
-                        self.config.active_preset = None;
-                        self.apply_custom_profile_batch(batch, false, None);
-                    }
-                }
-            }
         }
 
         // Full Device Specifications Popup Window (opened by clicking top-left device header)

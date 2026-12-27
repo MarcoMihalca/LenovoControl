@@ -93,6 +93,47 @@ pub struct FanFullSpeedResult {
     pub full_speed: bool,
     pub power_mode: Option<PowerMode>,
     pub applied_limits: Vec<(u32, u32)>,
+    /// Non-GPU power/thermal limits that failed to write (even after one settle retry).
+    pub failed_limits: Vec<String>,
+}
+
+fn record_failed_limit(
+    spec: &PowerLimitSpec,
+    err: &dyn std::fmt::Display,
+    failed_limits: &mut Vec<String>,
+) {
+    if !power_limits::is_gpu_capability_id(spec.id) {
+        failed_limits.push(spec.name.clone());
+    }
+    tracing::warn!(
+        "Failed to write power limit {} (0x{:08X}) during Full Speed toggle: {err}",
+        spec.name,
+        spec.id
+    );
+}
+
+fn apply_limits_with_retry(
+    wmi: &WmiClient,
+    limits: &[(PowerLimitSpec, u32)],
+    applied_limits: &mut Vec<(u32, u32)>,
+    failed_limits: &mut Vec<String>,
+) {
+    let mut retries: Vec<&(PowerLimitSpec, u32)> = Vec::new();
+    for entry in limits {
+        match power_limits::set_power_limit(wmi, &entry.0, entry.1) {
+            Ok(actual) => applied_limits.push((entry.0.id, actual)),
+            Err(_) => retries.push(entry),
+        }
+    }
+    if !retries.is_empty() {
+        std::thread::sleep(Duration::from_millis(150));
+        for (spec, val) in retries {
+            match power_limits::set_power_limit(wmi, spec, *val) {
+                Ok(actual) => applied_limits.push((spec.id, actual)),
+                Err(err) => record_failed_limit(spec, &err, failed_limits),
+            }
+        }
+    }
 }
 
 /// Checks if the current Windows process token has Administrator elevation.
@@ -476,6 +517,7 @@ impl HardwareController {
                 .first_instance_path(power_limits::CLASS_OTHER_METHOD)
                 .ok();
             let mut applied_limits = Vec::new();
+            let mut failed_limits = Vec::new();
             // Gen 8+ laptops: FanFullSpeed (0x04020000) via LENOVO_OTHER_METHOD requires Custom mode;
             // only switch Power Mode when LENOVO_OTHER_METHOD actually exists so Gen 6/7 models are not disrupted.
             if let Some(other_path) = other_path {
@@ -501,14 +543,10 @@ impl HardwareController {
                         if let Ok(gz) = GameZone::open(wmi) {
                             gz.set_power_mode(PowerMode::Custom, custom_code)?;
                             switched_to_custom = true;
-                            std::thread::sleep(Duration::from_millis(150));
+                            std::thread::sleep(Duration::from_millis(250));
                         }
                     }
-                    for (spec, val) in &limits {
-                        if let Ok(actual) = power_limits::set_power_limit(wmi, spec, *val) {
-                            applied_limits.push((spec.id, actual));
-                        }
-                    }
+                    apply_limits_with_retry(wmi, &limits, &mut applied_limits, &mut failed_limits);
                     if let Err(err) = power_limits::set_fan_full_speed_other(wmi, true) {
                         // Roll back limits & prior Power Mode instead of falling through to Gen 6/7 SetFanCooling.
                         for (spec, prev_val) in &saved_prev_limits {
@@ -535,6 +573,7 @@ impl HardwareController {
                         full_speed: actual,
                         power_mode: final_mode,
                         applied_limits,
+                        failed_limits,
                     });
                 }
 
@@ -547,11 +586,7 @@ impl HardwareController {
                     .and_then(|(_, m)| m);
                 // Restore saved Custom-mode limits before leaving Custom mode so user presets aren't clobbered.
                 if !limits.is_empty() && final_mode == Some(PowerMode::Custom) {
-                    for (spec, val) in &limits {
-                        if let Ok(actual) = power_limits::set_power_limit(wmi, spec, *val) {
-                            applied_limits.push((spec.id, actual));
-                        }
-                    }
+                    apply_limits_with_retry(wmi, &limits, &mut applied_limits, &mut failed_limits);
                 }
                 // Also release GameZone FanCooling boost if it was active
                 if let Ok(gz) = GameZone::open(wmi) {
@@ -574,6 +609,7 @@ impl HardwareController {
                     full_speed: actual,
                     power_mode: final_mode,
                     applied_limits,
+                    failed_limits,
                 });
             }
 
@@ -586,6 +622,7 @@ impl HardwareController {
                 full_speed: actual,
                 power_mode: final_mode,
                 applied_limits,
+                failed_limits,
             })
         })
     }
@@ -1329,5 +1366,33 @@ mod tests {
             safe_restore_power_mode(PowerMode::Balanced, false),
             PowerMode::Balanced
         );
+    }
+
+    #[test]
+    fn record_failed_limit_tracks_non_gpu_only() {
+        let cpu = PowerLimitSpec {
+            id: 0x0102_FF00,
+            name: "CPU SPL".into(),
+            unit: "W",
+            min: 25,
+            max: 75,
+            step: 5,
+            default_value: 54,
+            current_value: 54,
+        };
+        let gpu = PowerLimitSpec {
+            id: 0x0202_FF00,
+            name: "GPU cTGP".into(),
+            unit: "W",
+            min: 55,
+            max: 115,
+            step: 5,
+            default_value: 85,
+            current_value: 85,
+        };
+        let mut failed = Vec::new();
+        record_failed_limit(&cpu, &"rejected", &mut failed);
+        record_failed_limit(&gpu, &"dGPU sleeping", &mut failed);
+        assert_eq!(failed, vec!["CPU SPL".to_string()]);
     }
 }

@@ -404,13 +404,13 @@ pub fn section_heading(ui: &mut Ui, title: &str) {
     ui.add_space(2.0);
 }
 
-pub fn status_badge(ui: &mut Ui, text: &str, color: Color32) {
+pub fn status_badge(ui: &mut Ui, text: &str, color: Color32) -> Response {
     let font = FontId::new(11.0, font_semibold());
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
     let pad_x = 8.0_f32;
     let height = (galley.size().y + 4.0).max(18.0);
     let width = galley.size().x + pad_x * 2.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
 
     if ui.is_rect_visible(rect) {
         let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 24);
@@ -429,6 +429,7 @@ pub fn status_badge(ui: &mut Ui, text: &str, color: Color32) {
         );
         painter.galley(text_pos, galley, color);
     }
+    resp
 }
 
 /// Unified Windows-11-style toggle switch (34x18px) for consistent binary controls.

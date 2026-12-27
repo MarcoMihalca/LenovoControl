@@ -252,14 +252,43 @@ pub fn render_fans_tab(
     cool_shutdown_active: bool,
     actions: &mut Vec<FanUiAction>,
 ) {
-    page_header(
+    render_fans_content(
         ui,
-        tr("Fans & Curves", "Ventilatoare & Curbe"),
-        tr(
-            "Inspect real BIOS curves for each mode or customize the curve in Custom Mode",
-            "Inspectează curbele reale din BIOS pentru fiecare mod sau personalizează curba în Custom Mode",
-        ),
+        hw,
+        telemetry,
+        viewed_mode,
+        custom_curve,
+        config,
+        new_preset_name,
+        cool_shutdown_active,
+        false,
+        actions,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_fans_content(
+    ui: &mut Ui,
+    hw: &FullHardwareSnapshot,
+    telemetry: &TelemetryStore,
+    viewed_mode: &mut PowerMode,
+    custom_curve: &mut FanCurve,
+    config: &AppConfig,
+    new_preset_name: &mut String,
+    cool_shutdown_active: bool,
+    embedded: bool,
+    actions: &mut Vec<FanUiAction>,
+) {
+    if !embedded {
+        page_header(
+            ui,
+            tr("Fans & Curves", "Ventilatoare & Curbe"),
+            tr(
+                "Inspect real BIOS curves for each mode or customize the curve in Custom Mode",
+                "Inspectează curbele reale din BIOS pentru fiecare mod sau personalizează curba în Custom Mode",
+            ),
+        );
+    }
 
     let on_ac = if telemetry.history.is_empty() {
         hw.on_ac
@@ -311,73 +340,77 @@ pub fn render_fans_tab(
             || ui.available_width() < 430.0;
 
         let render_fan_toggles = |ui: &mut Ui, actions: &mut Vec<FanUiAction>| {
-            let fs = hw.gamezone_state.fan_full_speed;
-            let enabled = fs_supported && (on_ac || fs);
-            let fs_tip = tr(
-                "Sets fans to maximum speed. On supported laptops this temporarily switches to Custom Mode while preserving your power limits.",
-                "Setează ventilatoarele la turație maximă. Pe laptopurile suportate comută temporar în Custom Mode păstrând limitele de putere.",
-            );
-            let fs_disabled_tip = if !fs_supported {
-                tr(
-                    "Unavailable: BIOS does not expose Full Speed control on this laptop.",
-                    "Indisponibil: BIOS-ul nu expune controlul Full Speed pe acest laptop.",
-                )
-            } else {
-                tr(
-                    "Connect the charger (AC) to enable Full Speed.",
-                    "Conectează încărcătorul (AC) pentru a porni Full Speed.",
-                )
-            };
-            draw_icon(
-                ui,
-                IconKind::Fan,
-                14.0,
-                if fs {
-                    ACCENT_PERFORMANCE
-                } else if enabled {
-                    ACCENT_QUIET
+            if !embedded {
+                let fs = hw.gamezone_state.fan_full_speed;
+                let enabled = fs_supported && (on_ac || fs);
+                let fs_tip = tr(
+                    "Sets fans to maximum speed. On supported laptops this temporarily switches to Custom Mode while preserving your power limits.",
+                    "Setează ventilatoarele la turație maximă. Pe laptopurile suportate comută temporar în Custom Mode păstrând limitele de putere.",
+                );
+                let fs_disabled_tip = if !fs_supported {
+                    tr(
+                        "Unavailable: BIOS does not expose Full Speed control on this laptop.",
+                        "Indisponibil: BIOS-ul nu expune controlul Full Speed pe acest laptop.",
+                    )
                 } else {
-                    TEXT_DISABLED
-                },
-            );
-            ui.label(strong_text(
-                "Full Speed",
-                12.5,
-                if fs {
-                    ACCENT_PERFORMANCE
-                } else if enabled {
-                    TEXT_PRIMARY
+                    tr(
+                        "Connect the charger (AC) to enable Full Speed.",
+                        "Conectează încărcătorul (AC) pentru a porni Full Speed.",
+                    )
+                };
+                draw_icon(
+                    ui,
+                    IconKind::Fan,
+                    14.0,
+                    if fs {
+                        ACCENT_PERFORMANCE
+                    } else if enabled {
+                        ACCENT_QUIET
+                    } else {
+                        TEXT_DISABLED
+                    },
+                );
+                ui.label(strong_text(
+                    "Full Speed",
+                    12.5,
+                    if fs {
+                        ACCENT_PERFORMANCE
+                    } else if enabled {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_DISABLED
+                    },
+                ))
+                .on_hover_text(fs_tip);
+                let status_hint = if !fs_supported {
+                    Some(tr("Unavailable", "Indisponibil"))
+                } else if fs {
+                    Some(tr("Active (100%)", "Activ (100%)"))
+                } else if !on_ac {
+                    Some(tr("Requires AC", "Necesită AC"))
                 } else {
-                    TEXT_DISABLED
-                },
-            ))
-            .on_hover_text(fs_tip);
-            let status_hint = if !fs_supported {
-                Some(tr("Unavailable", "Indisponibil"))
-            } else if fs {
-                Some(tr("Active (100%)", "Activ (100%)"))
-            } else if !on_ac {
-                Some(tr("Requires AC", "Necesită AC"))
-            } else {
-                None
-            };
-            if let Some(hint) = status_hint {
-                ui.label(
-                    RichText::new(format!("({hint})"))
-                        .size(11.0)
-                        .color(if fs { ACCENT_PERFORMANCE } else { TEXT_MUTED }),
-                )
-                .on_hover_text(if enabled { fs_tip } else { fs_disabled_tip });
-            }
-            let fs_sw = toggle_switch_labeled(ui, "Full Speed", fs, enabled)
-                .on_hover_text(fs_tip)
-                .on_disabled_hover_text(fs_disabled_tip);
-            if fs_sw.clicked() && enabled {
-                actions.push(FanUiAction::SetFullSpeed(!fs));
+                    None
+                };
+                if let Some(hint) = status_hint {
+                    ui.label(
+                        RichText::new(format!("({hint})"))
+                            .size(11.0)
+                            .color(if fs { ACCENT_PERFORMANCE } else { TEXT_MUTED }),
+                    )
+                    .on_hover_text(if enabled { fs_tip } else { fs_disabled_tip });
+                }
+                let fs_sw = toggle_switch_labeled(ui, "Full Speed", fs, enabled)
+                    .on_hover_text(fs_tip)
+                    .on_disabled_hover_text(fs_disabled_tip);
+                if fs_sw.clicked() && enabled {
+                    actions.push(FanUiAction::SetFullSpeed(!fs));
+                }
             }
 
             if hw.gamezone_caps.fan_cooling_supported {
-                ui.add_space(12.0);
+                if !embedded {
+                    ui.add_space(12.0);
+                }
                 let boost = hw.gamezone_state.fan_cooling_boost;
                 let b_enabled = on_ac || boost;
                 let boost_lbl = tr("Max Boost (BIOS)", "Boost Maxim (BIOS)");
@@ -950,12 +983,14 @@ pub fn render_fans_tab(
                 custom_curve,
                 config,
                 new_preset_name,
+                embedded,
                 actions,
             );
         }
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_custom_mode_footer(
     ui: &mut Ui,
     active_mode: Option<PowerMode>,
@@ -963,6 +998,7 @@ fn render_custom_mode_footer(
     custom_curve: &FanCurve,
     config: &AppConfig,
     new_preset_name: &mut String,
+    embedded: bool,
     actions: &mut Vec<FanUiAction>,
 ) {
     let reset_confirm_id = ui.id().with("fans_reset_bios_confirm");
@@ -982,17 +1018,19 @@ fn render_custom_mode_footer(
         "Conectează încărcătorul (AC) pentru a aplica sau reseta curba Custom Mode.",
     );
 
-    // 1. Primary actions + single compact BIOS base loader strip
+    // 1. Secondary curve actions + compact BIOS base loader strip
+    // (When embedded inside Custom Mode, applying runs through the single shared footer bar.)
     ui.horizontal_wrapped(|ui| {
-        if icon_button(
-            ui,
-            IconKind::Check,
-            tr("Apply Curve", "Aplică Curba în Custom Mode"),
-            Some(ACCENT_CUSTOM),
-            on_ac,
-        )
-        .on_disabled_hover_text(ac_disabled_tip)
-        .clicked()
+        if !embedded
+            && icon_button(
+                ui,
+                IconKind::Check,
+                tr("Apply Curve", "Aplică Curba în Custom Mode"),
+                Some(ACCENT_CUSTOM),
+                on_ac,
+            )
+            .on_disabled_hover_text(ac_disabled_tip)
+            .clicked()
         {
             reset_pending = false;
             actions.push(FanUiAction::ApplyCurve(custom_curve.clone()));
@@ -1038,18 +1076,19 @@ fn render_custom_mode_footer(
         }
 
         let _ = active_mode;
-        if icon_button(
-            ui,
-            IconKind::Sliders,
-            tr("Power Limits & Profiles", "Limite Putere & Profiluri"),
-            Some(ACCENT_CUSTOM),
-            true,
-        )
-        .on_hover_text(tr(
-            "Open the power limits, BIOS presets, and saved profiles editor.",
-            "Deschide editorul de limite putere, preseturi BIOS și profiluri salvate.",
-        ))
-        .clicked()
+        if !embedded
+            && icon_button(
+                ui,
+                IconKind::Sliders,
+                tr("Power Limits & Profiles", "Limite Putere & Profiluri"),
+                Some(ACCENT_CUSTOM),
+                true,
+            )
+            .on_hover_text(tr(
+                "Open the power limits, BIOS presets, and saved profiles editor.",
+                "Deschide editorul de limite putere, preseturi BIOS și profiluri salvate.",
+            ))
+            .clicked()
         {
             actions.push(FanUiAction::OpenCustomLimitsEditor);
         }

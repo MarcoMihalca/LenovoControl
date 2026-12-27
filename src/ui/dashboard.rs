@@ -3033,10 +3033,10 @@ fn power_mode_tile(
                 ui.add_space(6.0);
                 match reason {
                     TileBlockReason::NeedsAc => {
-                        status_badge(ui, tr("AC Only", "Doar AC"), ACCENT_WARN)
+                        status_badge(ui, tr("AC Only", "Doar AC"), ACCENT_WARN);
                     }
                     TileBlockReason::Unsupported => {
-                        status_badge(ui, tr("Unsupported", "Nesuportat"), TEXT_MUTED)
+                        status_badge(ui, tr("Unsupported", "Nesuportat"), TEXT_MUTED);
                     }
                 }
             } else if active && mode == PowerMode::Balanced && ai_status.supported {

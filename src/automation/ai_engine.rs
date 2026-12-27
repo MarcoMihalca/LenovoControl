@@ -55,6 +55,7 @@ pub struct AiEngineStatus {
 #[derive(Clone)]
 pub struct AiEngineHandle {
     enabled: Arc<AtomicBool>,
+    custom_mode_enabled: Arc<AtomicBool>,
     status: Arc<RwLock<AiEngineStatus>>,
     wake_tx: Sender<()>,
     llt_sync: Arc<Mutex<LltSyncState>>,
@@ -96,6 +97,11 @@ impl AiEngineHandle {
         }
         self.notify_state_changed();
         synced
+    }
+
+    pub fn set_custom_mode_enabled(&self, enabled: bool) {
+        self.custom_mode_enabled.store(enabled, Ordering::Relaxed);
+        self.notify_state_changed();
     }
 
     /// Wakes the AI Engine worker immediately (e.g. after Power Mode switch, Fn+Q, AC/DC change, or Tray action).
@@ -831,6 +837,7 @@ pub fn spawn_ai_engine(
 ) -> AiEngineHandle {
     let (wake_tx, wake_rx) = bounded::<()>(8);
     let enabled = Arc::new(AtomicBool::new(initial_enabled));
+    let custom_mode_enabled = Arc::new(AtomicBool::new(false));
     let llt_present = llt_balance_mode_path().is_some_and(|p| p.exists());
     let llt_sync = Arc::new(Mutex::new(LltSyncState {
         last_written_mtime: llt_balance_mode_mtime(),
@@ -849,6 +856,7 @@ pub fn spawn_ai_engine(
 
     let handle = AiEngineHandle {
         enabled: Arc::clone(&enabled),
+        custom_mode_enabled: Arc::clone(&custom_mode_enabled),
         status: Arc::clone(&status),
         wake_tx,
         llt_sync: Arc::clone(&llt_sync),
@@ -864,6 +872,7 @@ pub fn spawn_ai_engine(
                 stop_flag,
                 supported,
                 enabled,
+                custom_mode_enabled,
                 status,
                 llt_sync,
                 wake_rx,
@@ -881,6 +890,7 @@ fn run_ai_engine_loop(
     stop_flag: Arc<AtomicBool>,
     supported: bool,
     enabled: Arc<AtomicBool>,
+    custom_mode_enabled: Arc<AtomicBool>,
     status: Arc<RwLock<AiEngineStatus>>,
     llt_sync: Arc<Mutex<LltSyncState>>,
     wake_rx: Receiver<()>,
@@ -964,11 +974,18 @@ fn run_ai_engine_loop(
 
         // Purely local checks first (zero WMI traffic when idle so Lenovo ACPI WMI never wakes dGPU!)
         let is_enabled = enabled.load(Ordering::Relaxed);
+        let custom_opt_in = custom_mode_enabled.load(Ordering::Relaxed);
         let on_ac = read_ac_online();
         let power_mode = *shared_power_mode.read();
 
-        // Only scan Windows GameConfigStore when AI Engine is actively eligible (enabled + AC + Balanced)
-        let eligible_for_ai = is_enabled && on_ac && power_mode == Some(PowerMode::Balanced);
+        // Only scan Windows GameConfigStore when AI Engine is actively eligible (AC + Balanced, or Custom when opted in)
+        let mode_allows_ai = power_mode == Some(PowerMode::Balanced)
+            || (custom_opt_in && power_mode == Some(PowerMode::Custom));
+        let effective_enabled = match power_mode {
+            Some(PowerMode::Custom) => custom_opt_in,
+            _ => is_enabled,
+        };
+        let eligible_for_ai = effective_enabled && on_ac && mode_allows_ai;
         if eligible_for_ai
             && (!store_loaded || last_store_refresh.elapsed() >= Duration::from_secs(30))
         {
@@ -988,7 +1005,7 @@ fn run_ai_engine_loop(
 
         let needs_wmi = should_sync_ai_wmi(
             force_eval,
-            is_enabled,
+            effective_enabled,
             last_enabled,
             on_ac,
             last_on_ac,
@@ -1003,7 +1020,8 @@ fn run_ai_engine_loop(
             cached_submode = evaluate_once(
                 &hw,
                 &shared_power_mode,
-                is_enabled,
+                effective_enabled,
+                custom_opt_in,
                 on_ac,
                 &op_list,
                 &game_store,
@@ -1013,11 +1031,11 @@ fn run_ai_engine_loop(
             );
             last_power_mode = *shared_power_mode.read();
             last_on_ac = on_ac;
-            last_enabled = is_enabled;
+            last_enabled = effective_enabled;
         } else {
             last_power_mode = power_mode;
             last_on_ac = on_ac;
-            last_enabled = is_enabled;
+            last_enabled = effective_enabled;
             let mut st = status.write();
             st.enabled = is_enabled;
             st.detected_game = matched.map(|(_, g)| g);
@@ -1086,6 +1104,7 @@ fn evaluate_once(
     hw: &HardwareController,
     shared_power_mode: &RwLock<Option<PowerMode>>,
     is_enabled: bool,
+    custom_opt_in: bool,
     on_ac: bool,
     op_list: &BTreeMap<String, (String, u32)>,
     game_store: &BTreeMap<String, String>,
@@ -1099,7 +1118,9 @@ fn evaluate_once(
         .flatten()
         .or_else(|| *shared_power_mode.read());
 
-    if power_mode != Some(PowerMode::Balanced) {
+    let mode_allows_ai = power_mode == Some(PowerMode::Balanced)
+        || (custom_opt_in && power_mode == Some(PowerMode::Custom));
+    if !mode_allows_ai {
         let mut st = status.write();
         st.enabled = is_enabled;
         st.active_submode = 0;

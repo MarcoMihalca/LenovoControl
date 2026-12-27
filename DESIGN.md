@@ -21,4 +21,4 @@ Custom `egui::Painter` vectors (`src/ui/icons.rs`), `1.5px` stroke, zero Unicode
 - `segmented_button`: `well_frame()` track, active pill, `1.5px` focus ring.
 - `toggle_switch` / `labeled_toggle`: `34x18px` pill, AccessKit `widget_info`.
 - Power Mode Strip: LED-dot tiles, 2×2 below `680px`.
-- Sidebar: 6 tabs (`Settings` = `Ctrl+6`), `32px` rows, `"Update"`/`"Nou"` pill.
+- Sidebar: 6 tabs (`Custom Mode` = `Ctrl+2` with `Limits | Fan Curve | Profiles`, `Settings` = `Ctrl+6`), `32px` rows, `"Update"`/`"Nou"` pill.

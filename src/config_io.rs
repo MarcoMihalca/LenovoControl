@@ -771,6 +771,7 @@ mod tests {
             custom_presets: vec![sample_preset("Gaming 45W", 3600, true)],
             active_preset: Some("Gaming 45W".to_string()),
             ai_engine_balanced: true,
+            ai_engine_custom_mode: false,
             smart_fn_lock: false,
         };
 
