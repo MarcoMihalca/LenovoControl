@@ -68,9 +68,9 @@ Type: dirifempty; Name: "{app}"
 
 [Code]
 const
-  INVALID_FILE_ATTRIBUTES = $FFFFFFFF;
-  FILE_ATTRIBUTE_DIRECTORY = $00000010;
-  FILE_ATTRIBUTE_REPARSE_POINT = $00000400;
+  LC_INVALID_FILE_ATTRIBUTES = $FFFFFFFF;
+  LC_FILE_ATTRIBUTE_DIRECTORY = $00000010;
+  LC_FILE_ATTRIBUTE_REPARSE_POINT = $00000400;
 
 function GetFileAttributesW(lpFileName: String): Cardinal;
   external 'GetFileAttributesW@kernel32.dll stdcall';
@@ -80,7 +80,7 @@ var
   Attrs: Cardinal;
 begin
   Attrs := GetFileAttributesW(Path);
-  Result := (Attrs = INVALID_FILE_ATTRIBUTES) or ((Attrs and FILE_ATTRIBUTE_REPARSE_POINT) <> 0);
+  Result := (Attrs = LC_INVALID_FILE_ATTRIBUTES) or ((Attrs and LC_FILE_ATTRIBUTE_REPARSE_POINT) <> 0);
 end;
 
 function IsRealDirectory(Path: String): Boolean;
@@ -88,9 +88,9 @@ var
   Attrs: Cardinal;
 begin
   Attrs := GetFileAttributesW(Path);
-  Result := (Attrs <> INVALID_FILE_ATTRIBUTES) and
-            ((Attrs and FILE_ATTRIBUTE_DIRECTORY) <> 0) and
-            ((Attrs and FILE_ATTRIBUTE_REPARSE_POINT) = 0);
+  Result := (Attrs <> LC_INVALID_FILE_ATTRIBUTES) and
+            ((Attrs and LC_FILE_ATTRIBUTE_DIRECTORY) <> 0) and
+            ((Attrs and LC_FILE_ATTRIBUTE_REPARSE_POINT) = 0);
 end;
 
 { Recursively deletes DirPath without following NTFS junctions, symlinks, or any reparse point.
@@ -117,14 +117,14 @@ begin
         begin
           ChildPath := AddBackslash(DirPath) + FindRec.Name;
           ChildAttrs := GetFileAttributesW(ChildPath);
-          if (ChildAttrs = INVALID_FILE_ATTRIBUTES) or
-             ((FindRec.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0) or
-             ((ChildAttrs and FILE_ATTRIBUTE_REPARSE_POINT) <> 0) then
+          if (ChildAttrs = LC_INVALID_FILE_ATTRIBUTES) or
+             ((FindRec.Attributes and LC_FILE_ATTRIBUTE_REPARSE_POINT) <> 0) or
+             ((ChildAttrs and LC_FILE_ATTRIBUTE_REPARSE_POINT) <> 0) then
           begin
             AllClean := False;
           end
-          else if ((FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) or
-                  ((ChildAttrs and FILE_ATTRIBUTE_DIRECTORY) <> 0) then
+          else if ((FindRec.Attributes and LC_FILE_ATTRIBUTE_DIRECTORY) <> 0) or
+                  ((ChildAttrs and LC_FILE_ATTRIBUTE_DIRECTORY) <> 0) then
           begin
             if not SafeDeleteDirTree(ChildPath) then
               AllClean := False;
