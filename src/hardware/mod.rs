@@ -114,6 +114,75 @@ fn record_failed_limit(
     );
 }
 
+fn ensure_custom_mode_settled(
+    gz: &GameZone<'_>,
+    custom_code: u32,
+) -> Result<(), HardwareError> {
+    let was_custom = gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) == Some(PowerMode::Custom);
+    if was_custom {
+        // Re-assert Custom mode even when BIOS already reports 255/224 so a stale EC state re-arms.
+        let _ = gz.set_power_mode(PowerMode::Custom, custom_code);
+        std::thread::sleep(Duration::from_millis(120));
+    } else {
+        gz.set_power_mode(PowerMode::Custom, custom_code)?;
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(())
+}
+
+fn clear_full_speed_and_settle(
+    wmi: &WmiClient,
+    gz: &GameZone<'_>,
+    has_other: bool,
+    warnings: &mut Vec<String>,
+) -> Option<bool> {
+    let prefix = tr("Fan Full Speed (disable)", "Fan Full Speed (oprire)");
+    if has_other {
+        let mut res = power_limits::set_fan_full_speed_other(wmi, false);
+        let _ = gz.set_fan_full_speed(false);
+        std::thread::sleep(Duration::from_millis(200));
+        if res.is_err() || power_limits::get_fan_full_speed_other(wmi).unwrap_or(false) {
+            res = power_limits::set_fan_full_speed_other(wmi, false);
+            let _ = gz.set_fan_full_speed(false);
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        match res {
+            Ok(()) => Some(power_limits::get_fan_full_speed_other(wmi).unwrap_or(false)),
+            Err(err) => {
+                warnings.push(format!("{prefix}: {err}"));
+                None
+            }
+        }
+    } else {
+        let mut res = gz.set_fan_full_speed(false);
+        std::thread::sleep(Duration::from_millis(200));
+        if res.is_err() || gz.get_fan_cooling_status().unwrap_or(false) {
+            res = gz.set_fan_full_speed(false);
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        match res {
+            Ok(()) => Some(gz.get_fan_cooling_status().unwrap_or(false)),
+            Err(err) => {
+                warnings.push(format!("{prefix}: {err}"));
+                None
+            }
+        }
+    }
+}
+
+fn apply_fan_curve_with_retry(
+    wmi: &WmiClient,
+    curve: &FanCurve,
+    ladder: &[u16; 10],
+    encoding: FanTableEncoding,
+) -> Result<(), FanError> {
+    if fan::apply_fan_curve_with_encoding(wmi, curve, ladder, encoding).is_ok() {
+        return Ok(());
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    fan::apply_fan_curve_with_encoding(wmi, curve, ladder, encoding)
+}
+
 fn apply_limits_with_retry(
     wmi: &WmiClient,
     limits: &[(PowerLimitSpec, u32)],
@@ -744,20 +813,18 @@ impl HardwareController {
                 .into());
             }
             let gz = GameZone::open(wmi)?;
-            if gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) != Some(PowerMode::Custom) {
-                gz.set_power_mode(PowerMode::Custom, effective_custom_code)?;
-                std::thread::sleep(Duration::from_millis(150));
-            }
-            // Match LenovoLegionToolkit GodModeControllerV2: make sure FanFullSpeed & cooling boost
-            // are off before writing FanTable.
-            if wmi
+            ensure_custom_mode_settled(&gz, effective_custom_code)?;
+            // Match LenovoLegionToolkit GodModeControllerV2: clear FanFullSpeed & cooling boost
+            // and let the EC settle before writing FanTable.
+            let has_other = wmi
                 .first_instance_path(power_limits::CLASS_OTHER_METHOD)
-                .is_ok()
-            {
-                let _ = power_limits::set_fan_full_speed_other(wmi, false);
+                .is_ok();
+            let mut fs_warnings = Vec::new();
+            let _ = clear_full_speed_and_settle(wmi, &gz, has_other, &mut fs_warnings);
+            for w in fs_warnings {
+                tracing::warn!("Clearing Full Speed before fan curve apply: {w}");
             }
-            let _ = gz.set_fan_full_speed(false);
-            fan::apply_fan_curve_with_encoding(wmi, &curve, &ladder, effective_encoding)?;
+            apply_fan_curve_with_retry(wmi, &curve, &ladder, effective_encoding)?;
             Ok(())
         })
     }
@@ -819,80 +886,58 @@ impl HardwareController {
                 };
 
             let gz = GameZone::open(wmi)?;
-            if gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) != Some(PowerMode::Custom) {
-                gz.set_power_mode(PowerMode::Custom, effective_custom_code)?;
-                std::thread::sleep(Duration::from_millis(150));
-            }
+            ensure_custom_mode_settled(&gz, effective_custom_code)?;
 
             let mut applied_limits = Vec::with_capacity(limits.len());
             let mut warnings = Vec::new();
-            for (spec, val) in limits {
-                match power_limits::set_power_limit(wmi, &spec, val) {
-                    Ok(actual) => applied_limits.push((spec.id, actual)),
-                    Err(err) => {
-                        if power_limits::is_gpu_capability_id(spec.id) {
-                            let label = tr("dGPU inactive", "dGPU inactiv");
-                            warnings.push(format!("{} ({label}): {}", spec.name, err));
-                        } else {
-                            warnings.push(format!("{}: {}", spec.name, err));
+            let curve_label = tr("Fan curve", "Curbă ventilatoare");
+            let mut final_full_speed = None;
+
+            // Clear Full Speed and wait for the EC to settle BEFORE writing limits or FanTable.
+            let should_clear_fs = matches!(fan_full_speed, Some(false))
+                || (fan_full_speed.is_none() && curve.is_some());
+            if should_clear_fs {
+                final_full_speed = clear_full_speed_and_settle(wmi, &gz, has_other, &mut warnings);
+            }
+
+            let mut retry_limits = Vec::new();
+            for entry in limits {
+                match power_limits::set_power_limit(wmi, &entry.0, entry.1) {
+                    Ok(actual) => applied_limits.push((entry.0.id, actual)),
+                    Err(_) => retry_limits.push(entry),
+                }
+            }
+            if !retry_limits.is_empty() {
+                std::thread::sleep(Duration::from_millis(150));
+                for (spec, val) in retry_limits {
+                    match power_limits::set_power_limit(wmi, &spec, val) {
+                        Ok(actual) => applied_limits.push((spec.id, actual)),
+                        Err(err) => {
+                            if power_limits::is_gpu_capability_id(spec.id) {
+                                let label = tr("dGPU inactive", "dGPU inactiv");
+                                warnings.push(format!("{} ({label}): {}", spec.name, err));
+                            } else {
+                                warnings.push(format!("{}: {}", spec.name, err));
+                            }
                         }
                     }
                 }
             }
 
-            let clear_full_speed = |warnings: &mut Vec<String>| -> Option<bool> {
-                if has_other {
-                    match power_limits::set_fan_full_speed_other(wmi, false) {
-                        Ok(()) => {
-                            let _ = gz.set_fan_full_speed(false);
-                            Some(false)
-                        }
-                        Err(err) => {
-                            let prefix = tr("Fan Full Speed (disable)", "Fan Full Speed (oprire)");
-                            warnings.push(format!("{prefix}: {err}"));
-                            None
-                        }
-                    }
+            if fan_full_speed == Some(true) {
+                let enable_res = if has_other {
+                    power_limits::set_fan_full_speed_other(wmi, true)
                 } else {
-                    match gz.set_fan_full_speed(false) {
-                        Ok(()) => Some(false),
-                        Err(err) => {
-                            let prefix = tr("Fan Full Speed (disable)", "Fan Full Speed (oprire)");
-                            warnings.push(format!("{prefix}: {err}"));
-                            None
-                        }
-                    }
-                }
-            };
-
-            let curve_label = tr("Fan curve", "Curbă ventilatoare");
-            let mut final_full_speed = None;
-            if let Some(fs) = fan_full_speed {
-                if fs {
-                    let enable_res = if has_other {
-                        power_limits::set_fan_full_speed_other(wmi, true)
-                    } else {
-                        gz.set_fan_full_speed(true)
-                    };
-                    if let Err(err) = enable_res {
-                        warnings.push(format!("Fan Full Speed: {err}"));
-                    } else {
-                        final_full_speed = Some(true);
-                    }
+                    gz.set_fan_full_speed(true)
+                };
+                if let Err(err) = enable_res {
+                    warnings.push(format!("Fan Full Speed: {err}"));
                 } else {
-                    final_full_speed = clear_full_speed(&mut warnings);
-                    if let Some(ref c) = curve {
-                        if let Err(err) =
-                            fan::apply_fan_curve_with_encoding(wmi, c, &ladder, effective_encoding)
-                        {
-                            warnings.push(format!("{curve_label}: {err}"));
-                        }
-                    }
+                    final_full_speed = Some(true);
                 }
             } else if let Some(ref c) = curve {
-                final_full_speed = clear_full_speed(&mut warnings);
                 if let Err(err) =
-                    fan::apply_fan_curve_with_encoding(wmi, c, &ladder, effective_encoding)
+                    apply_fan_curve_with_retry(wmi, c, &ladder, effective_encoding)
                 {
                     warnings.push(format!("{curve_label}: {err}"));
                 }
