@@ -1408,9 +1408,6 @@ impl LenovoControlApp {
                         if let Some(pm) = res.power_mode {
                             self.on_mode_transitioned(pm, true);
                         }
-                        if non_custom_mode.is_none() && res.power_mode == Some(PowerMode::Custom) {
-                            self.full_speed_saved_custom_limits = saved_custom;
-                        }
                         if let Some(prev) = non_custom_mode {
                             if res.power_mode == Some(PowerMode::Custom) {
                                 self.full_speed_prev_mode = Some(prev);
@@ -1460,6 +1457,8 @@ impl LenovoControlApp {
                                 self.notify(msg, false);
                                 return;
                             }
+                        } else if res.power_mode == Some(PowerMode::Custom) {
+                            self.full_speed_saved_custom_limits = saved_custom;
                         }
                         self.notify(tr("Full Speed enabled", "Full Speed pornit"), false);
                     } else {
