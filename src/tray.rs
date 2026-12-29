@@ -44,10 +44,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::hardware::dgpu::GUID_DISPLAY_DEVICE_ARRIVAL;
 use crate::hardware::energy_drv::BatteryChargeMode;
+use crate::hardware::fan::FanCurve;
 use crate::hardware::gamezone::PowerMode;
 use crate::i18n::{current_language, is_ro, tr};
 use crate::hardware::telemetry::{TelemetrySnapshot, TelemetryStore};
-use crate::hardware::{trigger_windows_shutdown, HardwareController};
+use crate::hardware::{
+    trigger_windows_shutdown, FanFullSpeedResult, HardwareController, HardwareError,
+};
 use crate::ui::dashboard::preferred_low_refresh_rate;
 
 pub const MAIN_WINDOW_TITLE: &str = "LenovoControl";
@@ -65,10 +68,14 @@ const COOL_SHUTDOWN_TIMER_ID: usize = 1;
 const NIN_KEYSELECT: u32 = WM_USER + 1;
 const DISPLAY_DEVICE_DEBOUNCE: Duration = Duration::from_millis(500);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CoolShutdownState {
     pub deadline: Instant,
     pub total: Duration,
+    /// Non-Custom Power Mode active before Cool Shutdown started (restored on cancel/expiry).
+    pub restore_mode: Option<PowerMode>,
+    /// Custom fan curve + BIOS ladder to re-apply if staying in Custom Mode after turning Full Speed off.
+    pub restore_custom_curve: Option<(FanCurve, [u16; 10])>,
 }
 
 /// Standard Windows `GUID_CONSOLE_DISPLAY_STATE` (`{6FE69556-704A-47A0-8F24-C28D936FDA47}`):
@@ -142,16 +149,33 @@ pub struct TraySpawnConfig {
     pub ai_wake: Sender<()>,
 }
 
-/// Starts (or reschedules) Cool Shutdown: enables Fan Full Speed and, only if Full Speed
-/// succeeds, arms the Windows shutdown timer for `minutes` (clamped to `1..=60`).
+/// Starts (or reschedules) Cool Shutdown: records the current Power Mode (and optional Custom
+/// fan curve), enables Fan Full Speed, and only if Full Speed succeeds arms the Windows shutdown
+/// timer for `minutes` (clamped to `1..=60`).
 pub fn start_cool_shutdown(
     hw: &HardwareController,
     current_mode: &RwLock<Option<PowerMode>>,
     state_lock: &RwLock<Option<CoolShutdownState>>,
     minutes: u64,
+    restore_custom_curve: Option<(FanCurve, [u16; 10])>,
 ) -> (String, bool) {
     let mins = minutes.clamp(1, 60);
     let total = Duration::from_secs(mins * 60);
+    let prev_mode = hw
+        .get_power_mode_live()
+        .ok()
+        .flatten()
+        .or_else(|| *current_mode.read());
+    let restore_mode = match prev_mode {
+        Some(m @ (PowerMode::Quiet | PowerMode::Balanced | PowerMode::Performance)) => Some(m),
+        _ => None,
+    };
+    let saved_curve = if prev_mode == Some(PowerMode::Custom) {
+        restore_custom_curve
+    } else {
+        None
+    };
+
     match hw.set_fan_full_speed(true) {
         Ok(true) => {
             if let Ok(Some(live_mode)) = hw.get_power_mode_live() {
@@ -162,6 +186,8 @@ pub fn start_cool_shutdown(
             *state_lock.write() = Some(CoolShutdownState {
                 deadline: Instant::now() + total,
                 total,
+                restore_mode,
+                restore_custom_curve: saved_curve,
             });
             (
                 if is_ro() {
@@ -195,23 +221,73 @@ pub fn start_cool_shutdown(
     }
 }
 
-/// Cancels an active Cool Shutdown countdown and turns Fan Full Speed back off.
+fn cleanup_cool_shutdown_hw(
+    hw: &HardwareController,
+    state: Option<&CoolShutdownState>,
+) -> Result<FanFullSpeedResult, HardwareError> {
+    let restore_mode = state.and_then(|s| s.restore_mode);
+    let restore_curve = state
+        .and_then(|s| s.restore_custom_curve.as_ref())
+        .map(|(c, l)| (c, l));
+    hw.set_fan_full_speed_with_limits(false, &[], restore_mode, restore_curve)
+}
+
+/// Releases Fan Full Speed and restores the previous mode / Custom fan curve before executing
+/// Windows shutdown so the laptop never boots back up stuck at 5200 RPM.
+fn finish_cool_shutdown(
+    hw: &HardwareController,
+    current_mode: &RwLock<Option<PowerMode>>,
+    expired: &CoolShutdownState,
+) {
+    match cleanup_cool_shutdown_hw(hw, Some(expired)) {
+        Ok(res) => {
+            if let Some(pm) = res.power_mode {
+                *current_mode.write() = Some(pm);
+            }
+            if let Some(warn) = res.curve_warning {
+                tracing::warn!("Cool Shutdown pre-shutdown fan curve restore warning: {warn}");
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                "Cool Shutdown pre-shutdown Full Speed disable failed (proceeding to shutdown): {err}"
+            );
+        }
+    }
+    trigger_windows_shutdown();
+}
+
+/// Cancels an active Cool Shutdown countdown, turns Fan Full Speed back off, and restores the
+/// previous Power Mode (or Custom Mode fan curve).
 /// Returns `(message, is_err)` so callers only clear `fan_full_speed` when disable succeeds.
 pub fn cancel_cool_shutdown(
     hw: &HardwareController,
     state_lock: &RwLock<Option<CoolShutdownState>>,
 ) -> (String, bool) {
-    *state_lock.write() = None;
-    match hw.set_fan_full_speed(false) {
-        Ok(false) => (
-            tr(
-                "Cool Shutdown cancelled — fans returned to normal.",
-                "Cool Shutdown anulat — ventilatoarele au revenit la normal.",
-            )
-            .into(),
-            false,
-        ),
-        Ok(true) => (
+    let prev_state = state_lock.write().take();
+    match cleanup_cool_shutdown_hw(hw, prev_state.as_ref()) {
+        Ok(res) if !res.full_speed => {
+            if let Some(warn) = res.curve_warning {
+                (
+                    if is_ro() {
+                        format!("Cool Shutdown anulat, dar curba Custom nu s-a restaurat: {warn}")
+                    } else {
+                        format!("Cool Shutdown cancelled, but restoring the Custom fan curve failed: {warn}")
+                    },
+                    true,
+                )
+            } else {
+                (
+                    tr(
+                        "Cool Shutdown cancelled — fans returned to normal.",
+                        "Cool Shutdown anulat — ventilatoarele au revenit la normal.",
+                    )
+                    .into(),
+                    false,
+                )
+            }
+        }
+        Ok(_) => (
             tr(
                 "Cool Shutdown timer cancelled, but BIOS reported Full Speed is still active.",
                 "Temporizatorul Cool Shutdown a fost anulat, dar BIOS raportează că Full Speed este încă activ.",
@@ -351,7 +427,7 @@ fn clamp_tooltip(s: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum NativeTrayEvent {
     LeftClick,
     RightClick,
@@ -362,6 +438,7 @@ enum NativeTrayEvent {
     DisplayPowerChanged { on: bool },
     SystemSuspending,
     SystemResumed,
+    CoolShutdownExpired(CoolShutdownState),
 }
 
 struct TrayWndState {
@@ -371,29 +448,22 @@ struct TrayWndState {
     cool_shutdown_state: Arc<RwLock<Option<CoolShutdownState>>>,
 }
 
-/// Checks Cool Shutdown deadline under one `write()` lock and fires shutdown once released.
-fn poll_cool_shutdown_deadline(
+/// Checks Cool Shutdown deadline under one `write()` lock and returns the expired state once.
+fn take_expired_cool_shutdown(
     state_lock: &RwLock<Option<CoolShutdownState>>,
-) -> Option<Duration> {
-    let (remaining, fire) = {
-        let mut g = state_lock.write();
-        match *g {
-            Some(st) => {
-                let now = Instant::now();
-                if now >= st.deadline {
-                    *g = None;
-                    (None, true)
-                } else {
-                    (Some(st.deadline.saturating_duration_since(now)), false)
-                }
+) -> (Option<Duration>, Option<CoolShutdownState>) {
+    let mut g = state_lock.write();
+    match g.as_ref() {
+        Some(st) => {
+            let now = Instant::now();
+            if now >= st.deadline {
+                (None, g.take())
+            } else {
+                (Some(st.deadline.saturating_duration_since(now)), None)
             }
-            None => (None, false),
         }
-    };
-    if fire {
-        trigger_windows_shutdown();
+        None => (None, None),
     }
-    remaining
 }
 
 unsafe extern "system" fn native_tray_wnd_proc(
@@ -415,7 +485,9 @@ unsafe extern "system" fn native_tray_wnd_proc(
                 return LRESULT(0);
             }
         } else if msg == WM_TIMER && wparam.0 == COOL_SHUTDOWN_TIMER_ID {
-            let _ = poll_cool_shutdown_deadline(&st.cool_shutdown_state);
+            if let Some(expired) = take_expired_cool_shutdown(&st.cool_shutdown_state).1 {
+                let _ = st.tx.send(NativeTrayEvent::CoolShutdownExpired(expired));
+            }
             return LRESULT(0);
         } else if msg == WM_DEVICECHANGE && lparam.0 != 0 {
             let ev = wparam.0 as u32;
@@ -907,8 +979,9 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::io::Result<std::thread::J
                     }
                 }
 
-                // Monitor Cool Shutdown countdown under a single write lock (also checked in WM_TIMER)
-                let cool_remaining = poll_cool_shutdown_deadline(&cfg.cool_shutdown_state);
+                // Monitor Cool Shutdown countdown under a single write lock (cleanup runs off wnd_proc)
+                let (cool_remaining, mut expired_cool) =
+                    take_expired_cool_shutdown(&cfg.cool_shutdown_state);
 
                 let cur_lang = current_language();
                 let lang_changed = cur_lang != last_lang;
@@ -986,7 +1059,13 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::io::Result<std::thread::J
                         }
                         NativeTrayEvent::SystemSuspending => system_suspending = true,
                         NativeTrayEvent::SystemResumed => system_resumed = true,
+                        NativeTrayEvent::CoolShutdownExpired(st) => {
+                            expired_cool = Some(st);
+                        }
                     }
+                }
+                if let Some(ref expired) = expired_cool {
+                    finish_cool_shutdown(&cfg.hw, &cfg.current_mode, expired);
                 }
                 if let Some(on) = display_power_changed {
                     let prev_on = cfg.display_on.swap(on, Ordering::SeqCst);
@@ -1233,6 +1312,14 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::io::Result<std::thread::J
                         if cfg.cool_shutdown_state.read().is_some() {
                             let (msg, is_err) =
                                 cancel_cool_shutdown(&cfg.hw, &cfg.cool_shutdown_state);
+                            if !is_err {
+                                if let Ok(Some(live)) = cfg.hw.get_power_mode_live() {
+                                    *cfg.current_mode.write() = Some(live);
+                                    let _ = cfg
+                                        .ui_tx
+                                        .send(TrayUiNotification::PowerModeChanged(live));
+                                }
+                            }
                             notify_ui(&cfg, &msg, is_err);
                         } else {
                             let mins = cfg
@@ -1244,6 +1331,7 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::io::Result<std::thread::J
                                 &cfg.current_mode,
                                 &cfg.cool_shutdown_state,
                                 mins,
+                                None,
                             );
                             if !is_err {
                                 let mode = cfg

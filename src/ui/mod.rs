@@ -33,7 +33,7 @@ use crate::config::{AppConfig, AutomationConfig, CustomPreset};
 use crate::config_io;
 use crate::hardware::compatibility::SupportTier;
 use crate::hardware::events::{spawn_event_watchers, HardwareEvent};
-use crate::hardware::fan::FanCurve;
+use crate::hardware::fan::{FanCurve, FanTableEncoding};
 use crate::hardware::gamezone::{GpuWorkingMode, PowerMode};
 use crate::hardware::power_limits::{BiosModePresets, PowerLimitSpec};
 use crate::hardware::services::{self, ManagedServiceId, ServiceStatus};
@@ -776,16 +776,45 @@ impl LenovoControlApp {
         }
     }
 
+    /// Resolves the Custom Mode fan curve to restore when disabling Full Speed while staying in
+    /// Custom Mode (prefers the active session curve; falls back to `config.active_preset` when
+    /// the app launched after a Full Speed shutdown/reboot with BIOS defaults loaded).
+    fn custom_curve_for_restore(&self) -> Option<(FanCurve, [u16; 10])> {
+        let ladder = self.snap.bios_default_curve.rpm_points;
+        if self.snap.fan_encoding == FanTableEncoding::Unsupported
+            || self.snap.fan_tables.is_empty()
+        {
+            return None;
+        }
+        if self.snap.active_fan_curve.rpm_points != ladder {
+            return Some((self.snap.active_fan_curve.clone(), ladder));
+        }
+        if let Some(preset) = self.config.active_preset.as_deref().and_then(|active_name| {
+            self.config
+                .custom_presets
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(active_name))
+        }) {
+            let mut c = self.snap.bios_default_curve.clone();
+            c.rpm_points = preset.fan_rpm;
+            c.sanitize_all();
+            return Some((c, ladder));
+        }
+        Some((self.snap.active_fan_curve.clone(), ladder))
+    }
+
     fn trigger_cool_shutdown_for(&mut self, minutes: u64) {
         let mins = minutes.clamp(1, 60);
         self.config.ui.cool_shutdown_minutes = mins;
         self.cool_shutdown_default_mins.store(mins, Ordering::Relaxed);
         let _ = self.config.save();
+        let restore_curve = self.custom_curve_for_restore();
         let (msg, is_err) = start_cool_shutdown(
             &self.hw,
             &self.shared_power_mode,
             &self.cool_shutdown_state,
             mins,
+            restore_curve,
         );
         if !is_err {
             let mode = self
@@ -800,8 +829,12 @@ impl LenovoControlApp {
     fn stop_cool_shutdown(&mut self) {
         let (msg, is_err) = cancel_cool_shutdown(&self.hw, &self.cool_shutdown_state);
         if !is_err {
-            self.snap.gamezone_state.fan_full_speed = false;
-            self.snap.gamezone_state.fan_cooling_boost = false;
+            if let Ok(Some(live_pm)) = self.hw.get_power_mode_live() {
+                self.on_mode_transitioned(live_pm, false);
+            } else {
+                self.snap.gamezone_state.fan_full_speed = false;
+                self.snap.gamezone_state.fan_cooling_boost = false;
+            }
         }
         self.notify(msg, is_err);
     }
@@ -1337,6 +1370,24 @@ impl LenovoControlApp {
                         .collect();
                     (mode_limits, saved)
                 }
+                (None, true) if cur_mode == Some(PowerMode::Custom) => {
+                    // Snapshot applied Custom limits so disabling Full Speed restores them if EC reset them.
+                    let saved: Vec<(PowerLimitSpec, u32)> = self
+                        .snap
+                        .power_limits
+                        .iter()
+                        .map(|spec| {
+                            let val = self
+                                .last_applied_custom_limits
+                                .iter()
+                                .find(|(id, _)| *id == spec.id)
+                                .map(|(_, v)| *v)
+                                .unwrap_or(spec.current_value);
+                            (spec.clone(), val)
+                        })
+                        .collect();
+                    (Vec::new(), saved)
+                }
                 _ => (Vec::new(), Vec::new()),
             };
             let missing_bios_limits =
@@ -1344,7 +1395,7 @@ impl LenovoControlApp {
 
             match self
                 .hw
-                .set_fan_full_speed_with_limits(true, &limits_to_apply, None)
+                .set_fan_full_speed_with_limits(true, &limits_to_apply, None, None)
             {
                 Ok(res) => {
                     self.snap.gamezone_state.fan_full_speed = res.full_speed;
@@ -1356,6 +1407,9 @@ impl LenovoControlApp {
                     if res.full_speed {
                         if let Some(pm) = res.power_mode {
                             self.on_mode_transitioned(pm, true);
+                        }
+                        if non_custom_mode.is_none() && res.power_mode == Some(PowerMode::Custom) {
+                            self.full_speed_saved_custom_limits = saved_custom;
                         }
                         if let Some(prev) = non_custom_mode {
                             if res.power_mode == Some(PowerMode::Custom) {
@@ -1433,10 +1487,23 @@ impl LenovoControlApp {
         } else {
             let restore_mode = self.full_speed_prev_mode.take();
             let restore_custom = std::mem::take(&mut self.full_speed_saved_custom_limits);
-            match self
-                .hw
-                .set_fan_full_speed_with_limits(false, &restore_custom, restore_mode)
-            {
+            let limits_to_restore: Vec<(PowerLimitSpec, u32)> =
+                if crate::hardware::telemetry::read_ac_online() {
+                    restore_custom.clone()
+                } else {
+                    Vec::new()
+                };
+            let curve_to_restore = restore_mode
+                .is_none()
+                .then(|| self.custom_curve_for_restore())
+                .flatten();
+            let curve_ref = curve_to_restore.as_ref().map(|(c, l)| (c, l));
+            match self.hw.set_fan_full_speed_with_limits(
+                false,
+                &limits_to_restore,
+                restore_mode,
+                curve_ref,
+            ) {
                 Ok(res) => {
                     self.snap.gamezone_state.fan_full_speed = res.full_speed;
                     if !res.full_speed {
@@ -1477,6 +1544,32 @@ impl LenovoControlApp {
                                 };
                                 self.notify(msg, false);
                             }
+                            return;
+                        }
+                    }
+                    if !res.full_speed && res.power_mode == Some(PowerMode::Custom) {
+                        if let Some(warn) = res.curve_warning {
+                            let msg = if is_ro() {
+                                format!(
+                                    "Full Speed oprit, dar curba Custom nu s-a restaurat: {warn}"
+                                )
+                            } else {
+                                format!(
+                                    "Full Speed disabled, but re-applying the Custom fan curve failed: {warn}"
+                                )
+                            };
+                            self.notify(msg, true);
+                            return;
+                        }
+                        if let Some((restored_curve, _)) = curve_to_restore {
+                            self.snap.active_fan_curve = restored_curve;
+                            self.notify(
+                                tr(
+                                    "Full Speed disabled — Custom fan curve restored.",
+                                    "Full Speed oprit — curba Custom a fost restaurată.",
+                                ),
+                                false,
+                            );
                             return;
                         }
                     }
@@ -3075,6 +3168,7 @@ impl eframe::App for LenovoControlApp {
                 let cool_remaining = self
                     .cool_shutdown_state
                     .read()
+                    .as_ref()
                     .map(|st| st.deadline.saturating_duration_since(Instant::now()));
                 let cool_mins = self.config.ui.cool_shutdown_minutes_clamped();
 
@@ -3566,7 +3660,7 @@ impl eframe::App for LenovoControlApp {
                 }
 
                 // Active Cool Shutdown countdown banner with instant Cancel button
-                let active_cool = *self.cool_shutdown_state.read();
+                let active_cool = self.cool_shutdown_state.read().clone();
                 if let Some(st) = active_cool {
                     let rem = st.deadline.saturating_duration_since(Instant::now());
                     let secs = rem.as_secs();
@@ -3657,9 +3751,11 @@ impl eframe::App for LenovoControlApp {
                     1.0
                 };
 
+                let viewport_w = ui.available_width();
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.set_max_width(viewport_w);
                         if tab_anim_t < 0.999 {
                             ui.add_space((1.0 - tab_anim_t) * 9.0);
                             ui.multiply_opacity(0.35 + 0.65 * tab_anim_t);

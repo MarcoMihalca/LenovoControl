@@ -87,7 +87,7 @@ pub struct FullHardwareSnapshot {
     pub display: DisplayInfo,
 }
 
-/// Outcome of toggling Fan Full Speed (with optional Custom-mode limit preservation/restoration).
+/// Outcome of toggling Fan Full Speed (with optional Custom-mode limit/curve preservation/restoration).
 #[derive(Debug, Clone)]
 pub struct FanFullSpeedResult {
     pub full_speed: bool,
@@ -95,6 +95,8 @@ pub struct FanFullSpeedResult {
     pub applied_limits: Vec<(u32, u32)>,
     /// Non-GPU power/thermal limits that failed to write (even after one settle retry).
     pub failed_limits: Vec<String>,
+    /// Set if re-applying the Custom Mode fan curve after disabling Full Speed failed.
+    pub curve_warning: Option<String>,
 }
 
 fn record_failed_limit(
@@ -495,23 +497,27 @@ impl HardwareController {
 
     pub fn set_fan_full_speed(&self, enabled: bool) -> Result<bool, HardwareError> {
         Ok(self
-            .set_fan_full_speed_with_limits(enabled, &[], None)?
+            .set_fan_full_speed_with_limits(enabled, &[], None, None)?
             .full_speed)
     }
 
     /// Toggles Fan Full Speed while optionally preserving an active non-Custom mode's BIOS power
-    /// limits (on enable) or restoring previously saved Custom limits and Power Mode (on disable).
+    /// limits (on enable), restoring previously saved Custom limits and Power Mode (on disable),
+    /// or re-applying the Custom Mode fan curve when staying in Custom Mode after disabling.
     pub fn set_fan_full_speed_with_limits(
         &self,
         enabled: bool,
         limits_to_apply: &[(PowerLimitSpec, u32)],
         restore_mode_on_disable: Option<PowerMode>,
+        restore_curve_on_custom: Option<(&FanCurve, &[u16; 10])>,
     ) -> Result<FanFullSpeedResult, HardwareError> {
         if enabled && !telemetry::read_ac_online() {
             return Err(HardwareError::RequiresAc("Fan Full Speed"));
         }
         let custom_code = self.custom_mode_code.load(Ordering::Relaxed);
+        let encoding = decode_fan_encoding(self.fan_encoding.load(Ordering::Relaxed));
         let limits = limits_to_apply.to_vec();
+        let restore_curve = restore_curve_on_custom.map(|(c, l)| (c.clone(), *l));
         self.with_wmi(move |wmi| {
             let other_path = wmi
                 .first_instance_path(power_limits::CLASS_OTHER_METHOD)
@@ -574,6 +580,7 @@ impl HardwareController {
                         power_mode: final_mode,
                         applied_limits,
                         failed_limits,
+                        curve_warning: None,
                     });
                 }
 
@@ -600,6 +607,37 @@ impl HardwareController {
                         }
                     }
                 }
+                // On Gen 8+ firmware, clearing CAP_FAN_FULL_SPEED (0x04020000) while staying in Custom
+                // Mode leaves the EC FanTable reset/stale until it is written again. Wait briefly and re-apply it.
+                let mut curve_warning = None;
+                if disable_res.is_ok()
+                    && restore_mode_on_disable.is_none()
+                    && final_mode == Some(PowerMode::Custom)
+                {
+                    if let Some((ref curve, ref ladder)) = restore_curve {
+                        let eff_encoding = if encoding == FanTableEncoding::Unsupported {
+                            fan::read_fan_table_data(wmi)
+                                .map(|rows| resolve_custom_fan_config(&rows).1)
+                                .unwrap_or(FanTableEncoding::Unsupported)
+                        } else {
+                            encoding
+                        };
+                        if eff_encoding != FanTableEncoding::Unsupported {
+                            std::thread::sleep(Duration::from_millis(150));
+                            if let Err(err) = fan::apply_fan_curve_with_encoding(
+                                wmi,
+                                curve,
+                                ladder,
+                                eff_encoding,
+                            ) {
+                                tracing::warn!(
+                                    "Failed to re-apply Custom fan curve after disabling Full Speed: {err}"
+                                );
+                                curve_warning = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
                 if let Err(err) = disable_res {
                     return Err(HardwareError::Wmi(err));
                 }
@@ -610,6 +648,7 @@ impl HardwareController {
                     power_mode: final_mode,
                     applied_limits,
                     failed_limits,
+                    curve_warning,
                 });
             }
 
@@ -623,6 +662,7 @@ impl HardwareController {
                 power_mode: final_mode,
                 applied_limits,
                 failed_limits,
+                curve_warning: None,
             })
         })
     }

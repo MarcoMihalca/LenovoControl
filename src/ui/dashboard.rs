@@ -59,6 +59,9 @@ pub fn render_dashboard(
     dashboard_cards: &mut Vec<DashboardCardSlot>,
     actions: &mut Vec<DashboardAction>,
 ) {
+    let root_avail_w = ui.available_width();
+    ui.set_max_width(root_avail_w);
+
     // Page header with inline Customize Dashboard Cards toggle
     page_header_with_action(
         ui,
@@ -135,7 +138,7 @@ pub fn render_dashboard(
             TileOutcome::None => {}
         }
     };
-    if ui.available_width() < 680.0 {
+    if power_strip_cols(root_avail_w) == 2 {
         for (row_idx, pair) in modes.chunks(2).enumerate() {
             if row_idx > 0 {
                 ui.add_space(8.0);
@@ -370,8 +373,7 @@ pub fn render_dashboard(
         let mut card_rects: Vec<(usize, Rect)> = Vec::with_capacity(visible_indices.len());
 
         let total_vis = visible_indices.len();
-        let single_col = ui.available_width() < 640.0;
-        let chunk_size = if single_col { 1 } else { 2 };
+        let chunk_size = telemetry_grid_cols(root_avail_w);
         for (row_idx, chunk) in visible_indices.chunks(chunk_size).enumerate() {
             if row_idx > 0 {
                 ui.add_space(10.0);
@@ -886,14 +888,7 @@ pub fn render_dashboard(
         }
 
         let num_cols = toggle_items.len();
-        let avail_w = ui.available_width();
-        let responsive_cols = if avail_w < 680.0 {
-            2
-        } else if avail_w < 860.0 {
-            3
-        } else {
-            num_cols
-        };
+        let responsive_cols = quick_toggle_cols(root_avail_w, num_cols);
 
         for (row_i, row) in toggle_items.chunks(responsive_cols).enumerate() {
             if row_i > 0 {
@@ -2462,7 +2457,7 @@ fn render_battery_card(
         .fold(60.0_f32, f32::max)
         .ceil();
 
-    let bat_narrow = ui.available_width() < 320.0;
+    let bat_narrow = ui.available_width() < 350.0;
     ui.horizontal(|ui| {
         draw_icon(
             ui,
@@ -3004,11 +2999,22 @@ fn power_mode_tile(
                     );
                 }
 
-                ui.label(strong_text(
-                    mode.label(),
-                    14.5,
-                    if blocked { TEXT_DISABLED } else { TEXT_PRIMARY },
-                ));
+                let badge_reserve = if active { 66.0 } else { 0.0 };
+                let label_w = (ui.available_width() - badge_reserve).max(40.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(label_w, 20.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(strong_text(
+                                mode.label(),
+                                14.5,
+                                if blocked { TEXT_DISABLED } else { TEXT_PRIMARY },
+                            ))
+                            .truncate(),
+                        );
+                    },
+                );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if active {
@@ -3018,15 +3024,21 @@ fn power_mode_tile(
             });
 
             ui.add_space(5.0);
-            ui.label(
-                RichText::new(desc)
-                    .size(11.5)
-                    .color(if blocked { TEXT_DISABLED } else { TEXT_MUTED }),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(desc)
+                        .size(11.5)
+                        .color(if blocked { TEXT_DISABLED } else { TEXT_MUTED }),
+                )
+                .wrap(),
             );
-            ui.label(
-                RichText::new(mode.led_hint())
-                    .size(10.5)
-                    .color(if blocked { TEXT_DISABLED } else { TEXT_MUTED }),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(mode.led_hint())
+                        .size(10.5)
+                        .color(if blocked { TEXT_DISABLED } else { TEXT_MUTED }),
+                )
+                .wrap(),
             );
 
             if let Some(reason) = block_reason {
@@ -3116,10 +3128,14 @@ fn power_mode_tile(
                 if icon_button(
                     ui,
                     IconKind::Sliders,
-                    tr("Power Limits & Profiles", "Limite Putere & Profiluri"),
+                    tr("Open Editor", "Editor Custom"),
                     Some(ACCENT_CUSTOM),
                     true,
                 )
+                .on_hover_text(tr(
+                    "Open Custom Mode power limits, fan curves, and saved profiles.",
+                    "Deschide limitele de putere, curbele de ventilatoare și profilurile din Custom Mode.",
+                ))
                 .clicked()
                 {
                     inner_outcome = TileOutcome::OpenCustomEditor;
@@ -3199,6 +3215,32 @@ fn power_mode_tile(
     inner_outcome
 }
 
+fn power_strip_cols(avail_w: f32) -> usize {
+    if avail_w < 860.0 {
+        2
+    } else {
+        4
+    }
+}
+
+fn telemetry_grid_cols(avail_w: f32) -> usize {
+    if avail_w < 640.0 {
+        1
+    } else {
+        2
+    }
+}
+
+fn quick_toggle_cols(avail_w: f32, item_count: usize) -> usize {
+    if avail_w < 720.0 {
+        2
+    } else if avail_w < 940.0 {
+        3
+    } else {
+        item_count.max(1)
+    }
+}
+
 fn temp_badge_color(temp: u32) -> Color32 {
     if temp >= 88 {
         ACCENT_PERFORMANCE
@@ -3206,5 +3248,33 @@ fn temp_badge_color(temp: u32) -> Color32 {
         ACCENT_WARN
     } else {
         ACCENT_OK
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_responsive_breakpoints_avoid_narrow_overflow() {
+        // Min window width (860px - 214px sidebar - ~36px margins ≈ 610px)
+        assert_eq!(power_strip_cols(610.0), 2);
+        assert_eq!(telemetry_grid_cols(610.0), 1);
+        assert_eq!(quick_toggle_cols(610.0, 5), 2);
+
+        // Mid width (e.g. ~934px window ≈ 684px content)
+        assert_eq!(power_strip_cols(684.0), 2);
+        assert_eq!(telemetry_grid_cols(684.0), 2);
+        assert_eq!(quick_toggle_cols(684.0, 5), 2);
+
+        // Default launch width (1040px - 214px - ~36px ≈ 790px)
+        assert_eq!(power_strip_cols(790.0), 2);
+        assert_eq!(telemetry_grid_cols(790.0), 2);
+        assert_eq!(quick_toggle_cols(790.0, 5), 3);
+
+        // Wide window (>= 1110px ≈ 860px+ content)
+        assert_eq!(power_strip_cols(860.0), 4);
+        assert_eq!(telemetry_grid_cols(860.0), 2);
+        assert_eq!(quick_toggle_cols(940.0, 5), 5);
     }
 }
