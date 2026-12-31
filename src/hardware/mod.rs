@@ -99,6 +99,43 @@ pub struct FanFullSpeedResult {
     pub curve_warning: Option<String>,
 }
 
+/// Outcome of a firmware Power Mode transition, including the live readback of Fan Full Speed
+/// (`CAP_FAN_FULL_SPEED` / `SetFanCooling`) so UI state never diverges from BIOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PowerModeTransition {
+    pub mode: PowerMode,
+    pub fan_full_speed: bool,
+    /// True when entering Custom mode from a non-Custom mode cleared a stale latched `0x04020000 = 1`.
+    pub cleared_stale_full_speed: bool,
+}
+
+/// Policy for handling `CAP_FAN_FULL_SPEED` (`0x04020000`) during a `set_power_mode` transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullSpeedTransitionAction {
+    /// Leave `0x04020000` untouched.
+    None,
+    /// Clear `0x04020000 = 0` while still in Custom mode before switching away, so it does not
+    /// stay latched in BIOS NVRAM and spin fans to 5200 RPM the next time Custom mode is entered.
+    ClearBeforeLeavingCustom,
+    /// Clear a stale latched `0x04020000 = 1` after entering Custom mode from a non-Custom mode.
+    ClearStaleAfterEnteringCustom,
+}
+
+pub fn plan_full_speed_on_mode_switch(
+    prev_mode: Option<PowerMode>,
+    target_mode: PowerMode,
+) -> FullSpeedTransitionAction {
+    match (prev_mode, target_mode) {
+        (Some(PowerMode::Custom), m) if m != PowerMode::Custom => {
+            FullSpeedTransitionAction::ClearBeforeLeavingCustom
+        }
+        (prev, PowerMode::Custom) if prev != Some(PowerMode::Custom) => {
+            FullSpeedTransitionAction::ClearStaleAfterEnteringCustom
+        }
+        _ => FullSpeedTransitionAction::None,
+    }
+}
+
 fn record_failed_limit(
     spec: &PowerLimitSpec,
     err: &dyn std::fmt::Display,
@@ -463,18 +500,76 @@ impl HardwareController {
         snap
     }
 
-    pub fn set_power_mode(&self, mode: PowerMode) -> Result<PowerMode, HardwareError> {
-        if matches!(mode, PowerMode::Performance | PowerMode::Custom) && !telemetry::read_ac_online() {
+    /// Switches firmware Power Mode while preventing stale `CAP_FAN_FULL_SPEED` (`0x04020000`)
+    /// latches across Custom <-> non-Custom transitions and returning the live readback of both
+    /// Power Mode and effective Fan Full Speed.
+    pub fn set_power_mode_detailed(
+        &self,
+        mode: PowerMode,
+    ) -> Result<PowerModeTransition, HardwareError> {
+        if matches!(mode, PowerMode::Performance | PowerMode::Custom) && !telemetry::read_ac_online()
+        {
             return Err(HardwareError::RequiresAc(mode.label()));
         }
         let custom_code = self.custom_mode_code.load(Ordering::Relaxed);
         self.with_wmi(move |wmi| {
             let gz = GameZone::open(wmi)?;
+            let has_other = wmi
+                .first_instance_path(power_limits::CLASS_OTHER_METHOD)
+                .is_ok();
+            let prev_mode = gz.get_power_mode().ok().and_then(|(_, m)| m);
+            let plan = plan_full_speed_on_mode_switch(prev_mode, mode);
+
+            if plan == FullSpeedTransitionAction::ClearBeforeLeavingCustom {
+                if has_other && power_limits::get_fan_full_speed_other(wmi).unwrap_or(false) {
+                    let _ = power_limits::set_fan_full_speed_other(wmi, false);
+                    let _ = gz.set_fan_full_speed(false);
+                    std::thread::sleep(Duration::from_millis(50));
+                } else if gz.get_fan_cooling_status().unwrap_or(false) {
+                    let _ = gz.set_fan_full_speed(false);
+                }
+            }
+
             gz.set_power_mode(mode, custom_code)?;
             // Re-read real firmware state so UI never diverges from BIOS
-            let (_, actual) = gz.get_power_mode()?;
-            Ok(actual.unwrap_or(mode))
+            let (_, actual_opt) = gz.get_power_mode()?;
+            let actual = actual_opt.unwrap_or(mode);
+
+            let mut cleared_stale_full_speed = false;
+            if plan == FullSpeedTransitionAction::ClearStaleAfterEnteringCustom
+                && actual == PowerMode::Custom
+                && has_other
+                && power_limits::get_fan_full_speed_other(wmi).unwrap_or(false)
+            {
+                std::thread::sleep(Duration::from_millis(150));
+                if power_limits::set_fan_full_speed_other(wmi, false).is_ok() {
+                    let _ = gz.set_fan_full_speed(false);
+                    cleared_stale_full_speed = true;
+                }
+            }
+
+            let other_fs = if has_other {
+                power_limits::get_fan_full_speed_other(wmi).ok()
+            } else {
+                None
+            };
+            let gamezone_cooling = gz.get_fan_cooling_status().unwrap_or(false);
+            let fan_full_speed =
+                effective_fan_full_speed(Some(actual), other_fs, gamezone_cooling);
+            if fan_full_speed {
+                cleared_stale_full_speed = false;
+            }
+
+            Ok(PowerModeTransition {
+                mode: actual,
+                fan_full_speed,
+                cleared_stale_full_speed,
+            })
         })
+    }
+
+    pub fn set_power_mode(&self, mode: PowerMode) -> Result<PowerMode, HardwareError> {
+        Ok(self.set_power_mode_detailed(mode)?.mode)
     }
 
     pub fn get_fan_full_speed(&self) -> Result<bool, HardwareError> {
@@ -754,7 +849,11 @@ impl HardwareController {
                 .first_instance_path(power_limits::CLASS_OTHER_METHOD)
                 .is_ok()
             {
+                let was_fs = power_limits::get_fan_full_speed_other(wmi).unwrap_or(false);
                 let _ = power_limits::set_fan_full_speed_other(wmi, false);
+                if was_fs {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
             }
             let _ = gz.set_fan_full_speed(false);
             fan::apply_fan_curve_with_encoding(wmi, &curve, &ladder, effective_encoding)?;
@@ -773,9 +872,18 @@ impl HardwareController {
         let spec = spec.clone();
         self.with_wmi(move |wmi| {
             let gz = GameZone::open(wmi)?;
-            if gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) != Some(PowerMode::Custom) {
+            let prev_mode = gz.get_power_mode().map(|(_, m)| m).unwrap_or(None);
+            if prev_mode != Some(PowerMode::Custom) {
                 gz.set_power_mode(PowerMode::Custom, custom_code)?;
                 std::thread::sleep(Duration::from_millis(150));
+                if wmi
+                    .first_instance_path(power_limits::CLASS_OTHER_METHOD)
+                    .is_ok()
+                    && power_limits::get_fan_full_speed_other(wmi).unwrap_or(false)
+                {
+                    let _ = power_limits::set_fan_full_speed_other(wmi, false);
+                    let _ = gz.set_fan_full_speed(false);
+                }
             }
             let applied = power_limits::set_power_limit(wmi, &spec, value)?;
             Ok(applied)
@@ -819,7 +927,8 @@ impl HardwareController {
                 };
 
             let gz = GameZone::open(wmi)?;
-            if gz.get_power_mode().map(|(_, m)| m).unwrap_or(None) != Some(PowerMode::Custom) {
+            let prev_mode = gz.get_power_mode().map(|(_, m)| m).unwrap_or(None);
+            if prev_mode != Some(PowerMode::Custom) {
                 gz.set_power_mode(PowerMode::Custom, effective_custom_code)?;
                 std::thread::sleep(Duration::from_millis(150));
             }
@@ -880,8 +989,13 @@ impl HardwareController {
                         final_full_speed = Some(true);
                     }
                 } else {
+                    let was_fs =
+                        has_other && power_limits::get_fan_full_speed_other(wmi).unwrap_or(false);
                     final_full_speed = clear_full_speed(&mut warnings);
                     if let Some(ref c) = curve {
+                        if was_fs {
+                            std::thread::sleep(Duration::from_millis(150));
+                        }
                         if let Err(err) =
                             fan::apply_fan_curve_with_encoding(wmi, c, &ladder, effective_encoding)
                         {
@@ -890,12 +1004,41 @@ impl HardwareController {
                     }
                 }
             } else if let Some(ref c) = curve {
+                let was_fs =
+                    has_other && power_limits::get_fan_full_speed_other(wmi).unwrap_or(false);
                 final_full_speed = clear_full_speed(&mut warnings);
+                if was_fs {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
                 if let Err(err) =
                     fan::apply_fan_curve_with_encoding(wmi, c, &ladder, effective_encoding)
                 {
                     warnings.push(format!("{curve_label}: {err}"));
                 }
+            } else if prev_mode != Some(PowerMode::Custom)
+                && has_other
+                && power_limits::get_fan_full_speed_other(wmi).unwrap_or(false)
+            {
+                // Entered Custom mode for a limits-only apply while BIOS NVRAM had stale Full
+                // Speed latched: clear it so applying power limits never triggers 5200 RPM.
+                final_full_speed = clear_full_speed(&mut warnings);
+            }
+
+            // Always read live firmware Full Speed state when not explicitly confirmed so UI
+            // never shows Full Speed OFF while CAP_FAN_FULL_SPEED (0x04020000) is active.
+            if final_full_speed.is_none() {
+                let live_mode = gz
+                    .get_power_mode()
+                    .ok()
+                    .and_then(|(_, m)| m)
+                    .or(Some(PowerMode::Custom));
+                let other_fs = if has_other {
+                    power_limits::get_fan_full_speed_other(wmi).ok()
+                } else {
+                    None
+                };
+                let gz_cool = gz.get_fan_cooling_status().unwrap_or(false);
+                final_full_speed = Some(effective_fan_full_speed(live_mode, other_fs, gz_cool));
             }
 
             Ok(CustomProfileApplyResult {
@@ -1434,5 +1577,42 @@ mod tests {
         record_failed_limit(&cpu, &"rejected", &mut failed);
         record_failed_limit(&gpu, &"dGPU sleeping", &mut failed);
         assert_eq!(failed, vec!["CPU SPL".to_string()]);
+    }
+
+    #[test]
+    fn plan_full_speed_on_mode_switch_prevents_stale_nvram_latches() {
+        // Leaving Custom -> non-Custom must clear 0x04020000 before switching modes
+        for target in [PowerMode::Quiet, PowerMode::Balanced, PowerMode::Performance] {
+            assert_eq!(
+                plan_full_speed_on_mode_switch(Some(PowerMode::Custom), target),
+                FullSpeedTransitionAction::ClearBeforeLeavingCustom
+            );
+        }
+        // Entering Custom from non-Custom (or unknown) must clear any stale latched 0x04020000
+        for prev in [
+            None,
+            Some(PowerMode::Quiet),
+            Some(PowerMode::Balanced),
+            Some(PowerMode::Performance),
+        ] {
+            assert_eq!(
+                plan_full_speed_on_mode_switch(prev, PowerMode::Custom),
+                FullSpeedTransitionAction::ClearStaleAfterEnteringCustom
+            );
+        }
+        // Re-selecting Custom while already in Custom preserves intentional Full Speed
+        assert_eq!(
+            plan_full_speed_on_mode_switch(Some(PowerMode::Custom), PowerMode::Custom),
+            FullSpeedTransitionAction::None
+        );
+        // Switching among non-Custom modes does not touch Custom-only 0x04020000
+        assert_eq!(
+            plan_full_speed_on_mode_switch(Some(PowerMode::Balanced), PowerMode::Quiet),
+            FullSpeedTransitionAction::None
+        );
+        assert_eq!(
+            plan_full_speed_on_mode_switch(Some(PowerMode::Quiet), PowerMode::Performance),
+            FullSpeedTransitionAction::None
+        );
     }
 }

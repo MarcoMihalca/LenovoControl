@@ -347,13 +347,14 @@ impl LenovoControlApp {
             snap.on_ac,
             config.automation.on_battery.power_mode,
         ) {
-            if let Ok(actual) = hw.set_power_mode(fallback_mode) {
+            if let Ok(res) = hw.set_power_mode_detailed(fallback_mode) {
                 tracing::info!(
                     "Battery startup guard: BIOS reported {:?} on DC -> switched to {:?}",
                     snap.gamezone_state.power_mode,
-                    actual
+                    res.mode
                 );
-                snap.gamezone_state.power_mode = Some(actual);
+                snap.gamezone_state.power_mode = Some(res.mode);
+                snap.gamezone_state.fan_full_speed = res.fan_full_speed;
             }
         }
 
@@ -2381,7 +2382,9 @@ impl LenovoControlApp {
                 UiHardwareNotification::Raw(evt) => match evt {
                     HardwareEvent::PowerModeChanged(mode) => {
                         let fs = if mode == PowerMode::Custom {
-                            self.snap.gamezone_state.fan_full_speed
+                            self.hw
+                                .get_fan_full_speed()
+                                .unwrap_or(self.snap.gamezone_state.fan_full_speed)
                         } else {
                             false
                         };
@@ -2486,13 +2489,11 @@ impl LenovoControlApp {
                         .unwrap_or(self.snap.gamezone_state.fan_full_speed);
                     self.toggle_fan_full_speed(!live_full);
                 }
-                TrayUiNotification::PowerModeChanged(mode) => {
-                    let fs = if mode == PowerMode::Custom {
-                        self.snap.gamezone_state.fan_full_speed
-                    } else {
-                        false
-                    };
-                    self.on_mode_transitioned(mode, fs);
+                TrayUiNotification::PowerModeChanged {
+                    mode,
+                    fan_full_speed,
+                } => {
+                    self.on_mode_transitioned(mode, fan_full_speed);
                 }
                 TrayUiNotification::CoolShutdownStarted(mode) => {
                     self.on_mode_transitioned(mode, true);
@@ -3779,14 +3780,122 @@ impl eframe::App for LenovoControlApp {
                             for act in actions {
                                 match act {
                                     DashboardAction::SetPowerMode(m) => {
-                                        match self.hw.set_power_mode(m) {
-                                            Ok(actual) => {
-                                                let fs = if actual == PowerMode::Custom {
-                                                    self.snap.gamezone_state.fan_full_speed
+                                        if m != PowerMode::Custom
+                                            && self.full_speed_prev_mode.is_some()
+                                        {
+                                            let prev_mode = self.full_speed_prev_mode.take();
+                                            let restore_custom = std::mem::take(
+                                                &mut self.full_speed_saved_custom_limits,
+                                            );
+                                            let limits_to_restore: Vec<(PowerLimitSpec, u32)> =
+                                                if crate::hardware::telemetry::read_ac_online() {
+                                                    restore_custom.clone()
                                                 } else {
-                                                    false
+                                                    Vec::new()
                                                 };
-                                                self.on_mode_transitioned(actual, fs);
+                                            match self.hw.set_fan_full_speed_with_limits(
+                                                false,
+                                                &limits_to_restore,
+                                                Some(m),
+                                                None,
+                                            ) {
+                                                Ok(res) => {
+                                                    let actual = res.power_mode.unwrap_or(m);
+                                                    for (id, val) in &res.applied_limits {
+                                                        if let Some(s) = self
+                                                            .snap
+                                                            .power_limits
+                                                            .iter_mut()
+                                                            .find(|s| s.id == *id)
+                                                        {
+                                                            s.current_value = *val;
+                                                        }
+                                                        self.update_last_applied_limit(*id, *val);
+                                                    }
+                                                    self.on_mode_transitioned(
+                                                        actual,
+                                                        res.full_speed,
+                                                    );
+                                                    if actual != m {
+                                                        let msg = if is_ro() {
+                                                            format!(
+                                                                "BIOS-ul a păstrat modul {} (modul {} indisponibil acum)",
+                                                                actual.label(),
+                                                                m.label()
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "BIOS kept {} mode ({} mode unavailable right now)",
+                                                                actual.label(),
+                                                                m.label()
+                                                            )
+                                                        };
+                                                        self.notify(msg, true);
+                                                    } else if !res.failed_limits.is_empty() {
+                                                        let list = res.failed_limits.join(", ");
+                                                        let msg = if is_ro() {
+                                                            format!(
+                                                                "Mod Putere → {} (Full Speed oprit), dar unele limite Custom nu s-au restaurat: {list}.",
+                                                                actual.label()
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "Power Mode → {} (Full Speed disabled), but some Custom limits could not be restored: {list}.",
+                                                                actual.label()
+                                                            )
+                                                        };
+                                                        self.notify(msg, true);
+                                                    } else {
+                                                        self.notify(
+                                                            format!(
+                                                                "{} → {}",
+                                                                tr("Power Mode", "Mod Putere"),
+                                                                actual.label()
+                                                            ),
+                                                            false,
+                                                        );
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    self.full_speed_prev_mode = prev_mode;
+                                                    self.full_speed_saved_custom_limits =
+                                                        restore_custom;
+                                                    let friendly =
+                                                        friendly_hw_error(&e.to_string());
+                                                    let msg = if is_ro() {
+                                                        format!("Eroare Mod Putere: {friendly}")
+                                                    } else {
+                                                        format!("Power Mode error: {friendly}")
+                                                    };
+                                                    self.notify(msg, true);
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                        match self.hw.set_power_mode_detailed(m) {
+                                            Ok(res) => {
+                                                let actual = res.mode;
+                                                let mut fan_full_speed = res.fan_full_speed;
+                                                if res.cleared_stale_full_speed
+                                                    && actual == PowerMode::Custom
+                                                {
+                                                    if let Some((curve, ladder)) = self
+                                                        .custom_curve_for_restore()
+                                                        .filter(|(c, l)| c.rpm_points != *l)
+                                                    {
+                                                        if self
+                                                            .hw
+                                                            .apply_custom_fan_curve(
+                                                                &curve, &ladder,
+                                                            )
+                                                            .is_ok()
+                                                        {
+                                                            self.snap.active_fan_curve = curve;
+                                                            fan_full_speed = false;
+                                                        }
+                                                    }
+                                                }
+                                                self.on_mode_transitioned(actual, fan_full_speed);
                                                 if actual != m {
                                                     let msg = if is_ro() {
                                                         format!(
@@ -4323,9 +4432,13 @@ impl eframe::App for LenovoControlApp {
                                     PowerLimitUiAction::ApplyLimit { spec, value } => {
                                         match self.hw.set_power_limit(&spec, value) {
                                             Ok(applied) => {
+                                                let live_fs = self
+                                                    .hw
+                                                    .get_fan_full_speed()
+                                                    .unwrap_or(self.snap.gamezone_state.fan_full_speed);
                                                 self.on_mode_transitioned(
                                                     PowerMode::Custom,
-                                                    self.snap.gamezone_state.fan_full_speed,
+                                                    live_fs,
                                                 );
                                                 if let Some(s) = self
                                                     .snap
@@ -4357,7 +4470,21 @@ impl eframe::App for LenovoControlApp {
                                         }
                                     }
                                     PowerLimitUiAction::ApplyChanges { limits, apply_fans } => {
-                                        self.apply_custom_profile_batch(limits, apply_fans, None);
+                                        let exiting_temp_fs = self.full_speed_prev_mode.is_some();
+                                        let can_apply_curve =
+                                            self.snap.fan_encoding != FanTableEncoding::Unsupported
+                                                && !self.snap.fan_tables.is_empty();
+                                        let (effective_apply_fans, target_fs) =
+                                            resolve_custom_apply_fan_action(
+                                                apply_fans,
+                                                exiting_temp_fs,
+                                                can_apply_curve,
+                                            );
+                                        self.apply_custom_profile_batch(
+                                            limits,
+                                            effective_apply_fans,
+                                            target_fs,
+                                        );
                                     }
                                     PowerLimitUiAction::ResetDefaults => {
                                         let batch: Vec<(PowerLimitSpec, u32)> = self
@@ -4367,7 +4494,21 @@ impl eframe::App for LenovoControlApp {
                                             .map(|s| (s.clone(), s.default_value))
                                             .collect();
                                         self.config.active_preset = None;
-                                        self.apply_custom_profile_batch(batch, false, None);
+                                        let exiting_temp_fs = self.full_speed_prev_mode.is_some();
+                                        let can_apply_curve =
+                                            self.snap.fan_encoding != FanTableEncoding::Unsupported
+                                                && !self.snap.fan_tables.is_empty();
+                                        let (effective_apply_fans, target_fs) =
+                                            resolve_custom_apply_fan_action(
+                                                false,
+                                                exiting_temp_fs,
+                                                can_apply_curve,
+                                            );
+                                        self.apply_custom_profile_batch(
+                                            batch,
+                                            effective_apply_fans,
+                                            target_fs,
+                                        );
                                     }
                                 }
                             }
@@ -6127,9 +6268,34 @@ fn build_mode_limit_overrides(
         .collect()
 }
 
+/// Resolves `(effective_apply_fans, target_full_speed)` when clicking `Apply Changes` or
+/// `Reset Defaults` in Custom Mode. Exiting temporary non-Custom Full Speed explicitly clears
+/// Full Speed and re-applies the Custom fan curve when supported by BIOS.
+fn resolve_custom_apply_fan_action(
+    apply_fans: bool,
+    exiting_temp_full_speed: bool,
+    can_apply_curve: bool,
+) -> (bool, Option<bool>) {
+    let effective_apply_fans = apply_fans || (exiting_temp_full_speed && can_apply_curve);
+    let target_fs = exiting_temp_full_speed.then_some(false);
+    (effective_apply_fans, target_fs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_apply_fan_action_exits_temp_full_speed_cleanly() {
+        // Normal limits-only apply: leaves fan curve & Full Speed preference alone
+        assert_eq!(resolve_custom_apply_fan_action(false, false, true), (false, None));
+        // Normal fan-curve apply: writes fan curve
+        assert_eq!(resolve_custom_apply_fan_action(true, false, true), (true, None));
+        // Exiting temporary non-Custom Full Speed with supported fan table: clears Full Speed + restores curve
+        assert_eq!(resolve_custom_apply_fan_action(false, true, true), (true, Some(false)));
+        // Exiting temporary non-Custom Full Speed without fan table support: clears Full Speed without curve error
+        assert_eq!(resolve_custom_apply_fan_action(false, true, false), (false, Some(false)));
+    }
 
     #[test]
     fn dgpu_eject_policy_covers_igpu_only_and_hybrid_auto_on_battery() {

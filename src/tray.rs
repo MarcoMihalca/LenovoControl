@@ -118,7 +118,10 @@ pub enum TrayUiNotification {
     HideRequested,
     QuitRequested,
     ToggleFullSpeedRequested,
-    PowerModeChanged(PowerMode),
+    PowerModeChanged {
+        mode: PowerMode,
+        fan_full_speed: bool,
+    },
     CoolShutdownStarted(PowerMode),
     Toast { message: String, is_err: bool },
     VisibilityChanged(bool),
@@ -1314,10 +1317,12 @@ pub fn spawn_tray_thread(cfg: TraySpawnConfig) -> std::io::Result<std::thread::J
                                 cancel_cool_shutdown(&cfg.hw, &cfg.cool_shutdown_state);
                             if !is_err {
                                 if let Ok(Some(live)) = cfg.hw.get_power_mode_live() {
+                                    let live_fs = cfg.hw.get_fan_full_speed().unwrap_or(false);
                                     *cfg.current_mode.write() = Some(live);
-                                    let _ = cfg
-                                        .ui_tx
-                                        .send(TrayUiNotification::PowerModeChanged(live));
+                                    let _ = cfg.ui_tx.send(TrayUiNotification::PowerModeChanged {
+                                        mode: live,
+                                        fan_full_speed: live_fs,
+                                    });
                                 }
                             }
                             notify_ui(&cfg, &msg, is_err);
@@ -1646,14 +1651,17 @@ fn toggle_main_window(cfg: &TraySpawnConfig) {
 }
 
 fn apply_tray_power_mode(cfg: &TraySpawnConfig, mode: PowerMode) {
-    match cfg.hw.set_power_mode(mode) {
-        Ok(actual) => {
-            *cfg.current_mode.write() = Some(actual);
+    match cfg.hw.set_power_mode_detailed(mode) {
+        Ok(res) => {
+            *cfg.current_mode.write() = Some(res.mode);
             let _ = cfg.ai_wake.try_send(());
-            let _ = cfg.ui_tx.send(TrayUiNotification::PowerModeChanged(actual));
+            let _ = cfg.ui_tx.send(TrayUiNotification::PowerModeChanged {
+                mode: res.mode,
+                fan_full_speed: res.fan_full_speed,
+            });
             notify_ui(
                 cfg,
-                &format!("{} → {}", tr("Power Mode", "Mod Putere"), actual.label()),
+                &format!("{} → {}", tr("Power Mode", "Mod Putere"), res.mode.label()),
                 false,
             );
         }
